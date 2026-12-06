@@ -18,9 +18,7 @@ class ApiException implements Exception {
 
 class ApiService {
   ApiService.forCurrentPlatform({http.Client? client})
-    : baseUrl = kIsWeb || defaultTargetPlatform != TargetPlatform.android
-          ? 'http://127.0.0.1:8000'
-          : 'http://10.0.2.2:8000',
+    : baseUrl = 'https://onrender.com',
       _client = client ?? http.Client();
 
   ApiService({required this.baseUrl, http.Client? client})

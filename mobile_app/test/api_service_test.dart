@@ -8,6 +8,13 @@ import 'package:image/image.dart' as image;
 import 'package:mobile_app/services/api_service.dart';
 
 void main() {
+  test('uses the production backend URL by default', () async {
+    final api = ApiService.forCurrentPlatform();
+
+    expect(api.baseUrl, 'https://onrender.com');
+    await api.dispose();
+  });
+
   test('requests authenticated ICE server configuration', () async {
     final client = MockClient((request) async {
       if (request.url.path == '/login') {

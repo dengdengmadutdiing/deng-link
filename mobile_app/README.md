@@ -16,9 +16,8 @@ flutter pub get
 flutter run
 ```
 
-The app uses `http://10.0.2.2:8000` on the Android emulator and
-`http://127.0.0.1:8000` on web and desktop. Browser camera/microphone access
-requires HTTPS, except when using localhost.
+The app uses `https://onrender.com` as its default backend. WebSocket
+connections use `wss://onrender.com`.
 
 ## Backend configuration
 
