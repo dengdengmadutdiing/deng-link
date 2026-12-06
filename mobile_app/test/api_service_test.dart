@@ -1,0 +1,914 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:image/image.dart' as image;
+import 'package:mobile_app/services/api_service.dart';
+
+void main() {
+  test('requests authenticated ICE server configuration', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'test-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/calls/ice-servers') {
+        expect(request.headers['Authorization'], 'Bearer test-token');
+        return http.Response(
+          jsonEncode({
+            'ice_servers': [
+              {'urls': 'stun:stun.example.test:3478'},
+            ],
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/me/photos') {
+        expect(request.method, 'POST');
+        expect(request.headers['Authorization'], 'Bearer test-token');
+        return http.Response(
+          jsonEncode({'id': 42, 'profile_photo': '/uploads/avatar.jpg'}),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+    final iceServers = await api.getCallIceServers();
+
+    expect(iceServers, [
+      {'urls': 'stun:stun.example.test:3478'},
+    ]);
+    final profile = await api.uploadPhotos(
+      profilePhoto: Uint8List.fromList(
+        image.encodePng(image.Image(width: 1, height: 1)),
+      ),
+      profilePhotoName: 'avatar.png',
+    );
+    expect(profile['profile_photo'], '/uploads/avatar.jpg');
+    await api.dispose();
+  });
+
+  test('uses authenticated Link Hub and Connections endpoints', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'test-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      expect(request.headers['Authorization'], 'Bearer test-token');
+      if (request.url.path == '/saved-posts') {
+        return http.Response(jsonEncode({'posts': []}), 200);
+      }
+      if (request.url.path == '/posts/23/save') {
+        expect(request.method, 'POST');
+        return http.Response(jsonEncode({'post_id': 23, 'saved': true}), 200);
+      }
+      if (request.url.path == '/messages/conversations') {
+        return http.Response(jsonEncode({'conversations': []}), 200);
+      }
+      if (request.url.path == '/connections/suggestions') {
+        return http.Response(jsonEncode({'users': []}), 200);
+      }
+      if (request.url.path == '/connections/requests') {
+        return http.Response(jsonEncode({'requests': []}), 200);
+      }
+      if (request.url.path == '/connections/request/19') {
+        expect(request.method, 'POST');
+        return http.Response(
+          jsonEncode({'request_id': 19, 'status': 'pending'}),
+          201,
+        );
+      }
+      if (request.url.path == '/connections/accept/20') {
+        expect(request.method, 'POST');
+        return http.Response(
+          jsonEncode({'request_id': 20, 'status': 'accepted'}),
+          200,
+        );
+      }
+      if (request.url.path == '/connections/decline/17') {
+        expect(request.method, 'POST');
+        return http.Response(
+          jsonEncode({'request_id': 17, 'status': 'declined'}),
+          200,
+        );
+      }
+      if (request.url.path == '/friends/18') {
+        expect(request.method, 'DELETE');
+        return http.Response(
+          jsonEncode({'removed': true, 'friend_id': 18}),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+
+    expect(await api.getSavedPosts(), isEmpty);
+    expect((await api.toggleSavedPost(23))['saved'], isTrue);
+    expect(await api.getConversations(), isEmpty);
+    expect(await api.getConnectionSuggestions(), isEmpty);
+    expect(await api.getFriendRequests(), isEmpty);
+    expect((await api.sendFriendRequest(19))['status'], 'pending');
+    expect((await api.acceptFriendRequest(20))['status'], 'accepted');
+    expect((await api.declineFriendRequest(17))['status'], 'declined');
+    expect((await api.removeFriend(18))['removed'], isTrue);
+    await api.dispose();
+  });
+
+  test('uses authenticated Quick Hub community endpoints', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'test-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      expect(request.headers['Authorization'], 'Bearer test-token');
+      if (request.url.path == '/community/events') {
+        if (request.method == 'GET') {
+          return http.Response(jsonEncode({'events': []}), 200);
+        }
+        expect(jsonDecode(request.body), {
+          'title': 'Juba gathering',
+          'description': 'Community meetup',
+          'location': 'Juba',
+          'starts_at': '2025-01-01T12:00:00.000Z',
+        });
+        return http.Response(jsonEncode({'id': 4}), 201);
+      }
+      if (request.url.path == '/community/events/4/rsvp') {
+        expect(request.method, 'POST');
+        expect(jsonDecode(request.body), {'status': 'going'});
+        return http.Response(jsonEncode({'status': 'going'}), 200);
+      }
+      if (request.url.path == '/community/listings') {
+        if (request.method == 'GET') {
+          return http.Response(jsonEncode({'listings': []}), 200);
+        }
+        expect(jsonDecode(request.body), {
+          'title': 'Bicycle',
+          'description': 'Used bicycle',
+          'category': 'items',
+          'price': 100.0,
+          'currency': 'USD',
+          'location': 'Juba',
+        });
+        return http.Response(jsonEncode({'id': 5}), 201);
+      }
+      if (request.url.path == '/community/polls') {
+        if (request.method == 'GET') {
+          return http.Response(jsonEncode({'polls': []}), 200);
+        }
+        expect(jsonDecode(request.body), {
+          'question': 'Community meeting?',
+          'options': ['Friday', 'Saturday'],
+        });
+        return http.Response(jsonEncode({'id': 6}), 201);
+      }
+      if (request.url.path == '/community/polls/6/vote') {
+        expect(request.method, 'POST');
+        expect(jsonDecode(request.body), {'option_id': 9});
+        return http.Response(jsonEncode({'voted': true}), 200);
+      }
+      if (request.url.path == '/community/exchange-rate') {
+        return http.Response(jsonEncode({'configured': false}), 200);
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+    expect(await api.getCommunityEvents(), isEmpty);
+    expect(
+      (await api.createCommunityEvent(
+        title: 'Juba gathering',
+        description: 'Community meetup',
+        location: 'Juba',
+        startsAt: DateTime.utc(2025, 1, 1, 12),
+      ))['id'],
+      4,
+    );
+    expect((await api.rsvpCommunityEvent(4, 'going'))['status'], 'going');
+    expect(await api.getMarketplaceListings(), isEmpty);
+    expect(
+      (await api.createMarketplaceListing(
+        title: 'Bicycle',
+        description: 'Used bicycle',
+        category: 'items',
+        price: 100,
+        currency: 'USD',
+        location: 'Juba',
+      ))['id'],
+      5,
+    );
+    expect(await api.getCommunityPolls(), isEmpty);
+    expect(
+      (await api.createCommunityPoll(
+        question: 'Community meeting?',
+        options: ['Friday', 'Saturday'],
+      ))['id'],
+      6,
+    );
+    expect((await api.voteOnCommunityPoll(6, 9))['voted'], isTrue);
+    expect((await api.getSspExchangeRate())['configured'], isFalse);
+    await api.dispose();
+  });
+
+  test('updates Chronicle post audience and pin state', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'test-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      expect(request.headers['Authorization'], 'Bearer test-token');
+      if (request.url.path == '/me/logout') {
+        return http.Response(jsonEncode({'status': 'logged_out'}), 200);
+      }
+      expect(request.method, 'PUT');
+      if (request.url.path == '/posts/23/audience') {
+        expect(jsonDecode(request.body), {'audience': 'connections'});
+        return http.Response(
+          jsonEncode({'id': 23, 'audience': 'connections'}),
+          200,
+        );
+      }
+      if (request.url.path == '/posts/23/pin') {
+        expect(jsonDecode(request.body), {'pinned': true});
+        return http.Response(jsonEncode({'id': 23, 'is_pinned': true}), 200);
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+    expect(
+      (await api.setPostAudience(23, 'connections'))['audience'],
+      'connections',
+    );
+    expect((await api.setPostPinned(23, true))['is_pinned'], isTrue);
+    await api.dispose();
+  });
+
+  test('submits authenticated support tickets', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'test-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/me/logout') {
+        return http.Response(jsonEncode({'status': 'logged_out'}), 200);
+      }
+      expect(request.url.path, '/support/tickets');
+      expect(request.method, 'POST');
+      expect(request.headers['Authorization'], 'Bearer test-token');
+      expect(jsonDecode(request.body), {
+        'contact': 'test@example.test',
+        'subject': 'Account & Password Reset: Sign-in help',
+        'message': 'I cannot sign in to my account.',
+      });
+      return http.Response(
+        jsonEncode({'ticket_id': 31, 'status': 'received'}),
+        201,
+      );
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+    final ticket = await api.submitSupportRequest(
+      contact: 'test@example.test',
+      subject: 'Account & Password Reset: Sign-in help',
+      message: 'I cannot sign in to my account.',
+    );
+    expect(ticket, {'ticket_id': 31, 'status': 'received'});
+    await api.dispose();
+  });
+
+  test('registers a named account with optional address details', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/me/logout') {
+        return http.Response(jsonEncode({'status': 'logged_out'}), 200);
+      }
+      expect(request.url.path, '/register');
+      expect(jsonDecode(request.body), {
+        'full_name': 'Deng Madut Diing',
+        'phone_or_email': 'deng@example.test',
+        'password': 'password-123',
+        'dob': '1990-01-02',
+        'address': 'Block 4',
+        'city': 'Juba',
+        'country': 'South Sudan',
+      });
+      return http.Response(
+        jsonEncode({
+          'token': 'registered-token',
+          'user': {'id': 42, 'full_name': 'Deng Madut Diing'},
+        }),
+        201,
+      );
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    final profile = await api.register(
+      fullName: 'Deng Madut Diing',
+      phoneOrEmail: 'deng@example.test',
+      password: 'password-123',
+      dob: '1990-01-02',
+      address: 'Block 4',
+      city: 'Juba',
+      country: 'South Sudan',
+    );
+
+    expect(profile['full_name'], 'Deng Madut Diing');
+    expect(api.isAuthenticated, isTrue);
+    await api.dispose();
+  });
+
+  test('admin service desk lists and updates support tickets', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'admin-token',
+            'user': {'id': 42, 'full_name': 'Test Admin'},
+          }),
+          200,
+        );
+      }
+      expect(request.headers['Authorization'], 'Bearer admin-token');
+      if (request.url.path == '/me/logout') {
+        return http.Response(jsonEncode({'status': 'logged_out'}), 200);
+      }
+      if (request.url.path == '/admin/support-tickets' &&
+          request.method == 'GET') {
+        return http.Response(
+          jsonEncode({
+            'tickets': [
+              {'id': 31, 'status': 'open', 'subject': 'Sign-in help'},
+            ],
+          }),
+          200,
+        );
+      }
+      expect(request.url.path, '/admin/support-tickets/31/reply');
+      expect(request.method, 'POST');
+      expect(jsonDecode(request.body), {
+        'reply': 'Please try resetting your password.',
+        'resolved': true,
+      });
+      return http.Response(
+        jsonEncode({'ticket_id': 31, 'status': 'resolved'}),
+        200,
+      );
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    await api.logIn(phoneOrEmail: 'admin@example.test', password: 'password');
+    expect((await api.getAdminSupportTickets()).single['id'], 31);
+    final result = await api.replyToSupportTicket(
+      31,
+      reply: 'Please try resetting your password.',
+      resolved: true,
+    );
+
+    expect(result['status'], 'resolved');
+    await api.dispose();
+  });
+
+  test('records an authenticated post spread', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'member-token',
+            'user': {'id': 42, 'full_name': 'Test Member'},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/me/logout') {
+        return http.Response(jsonEncode({'status': 'logged_out'}), 200);
+      }
+      expect(request.url.path, '/posts/25/share');
+      expect(request.method, 'POST');
+      expect(request.headers['Authorization'], 'Bearer member-token');
+      return http.Response(
+        jsonEncode({'post_id': 25, 'spreads_count': 4}),
+        201,
+      );
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    await api.logIn(phoneOrEmail: 'member@example.test', password: 'password');
+    final result = await api.recordPostShare(25);
+
+    expect(result['spreads_count'], 4);
+    await api.dispose();
+  });
+
+  test('uses authenticated post and comment moderation endpoints', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'test-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      expect(request.headers['Authorization'], 'Bearer test-token');
+      if (request.url.path == '/posts/23/reaction') {
+        expect(request.method, 'POST');
+        expect(jsonDecode(request.body), {'reaction': 'love'});
+        return http.Response(
+          jsonEncode({
+            'post_id': 23,
+            'user_id': 42,
+            'reaction': 'love',
+            'likes_count': 3,
+            'reactions': {'love': 2, 'like': 1},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/comments/61') {
+        if (request.method == 'PUT') {
+          expect(jsonDecode(request.body), {'content': 'Updated'});
+          return http.Response(
+            jsonEncode({'id': 61, 'content': 'Updated', 'edited': true}),
+            200,
+          );
+        }
+        if (request.method == 'DELETE') {
+          return http.Response(
+            jsonEncode({
+              'deleted': true,
+              'comment_id': 61,
+              'comments_count': 2,
+            }),
+            200,
+          );
+        }
+      }
+      if (request.url.path == '/posts/23' && request.method == 'DELETE') {
+        return http.Response(jsonEncode({'deleted': true, 'post_id': 23}), 200);
+      }
+      if (request.url.path == '/posts/23' && request.method == 'PUT') {
+        expect(
+          request.headers['content-type'],
+          startsWith('multipart/form-data'),
+        );
+        expect(request.body, contains('name="content"'));
+        expect(request.body, contains('Edited body'));
+        expect(request.body, contains('name="mood"'));
+        expect(request.body, contains('Coding 🚀'));
+        expect(request.body, contains('name="tagged_user_ids"'));
+        expect(request.body, contains('[18]'));
+        return http.Response(
+          jsonEncode({'id': 23, 'content': 'Edited body', 'edited': true}),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+    expect((await api.setPostReaction(23, 'love'))['reaction'], 'love');
+    expect((await api.updateComment(61, 'Updated'))['edited'], isTrue);
+    expect((await api.deleteComment(61))['comments_count'], 2);
+    expect(
+      (await api.updatePost(
+        postId: 23,
+        content: 'Edited body',
+        mood: 'Coding 🚀',
+        taggedUserIds: [18],
+      ))['content'],
+      'Edited body',
+    );
+    await api.deletePost(23);
+    await api.dispose();
+  });
+
+  test('uses authenticated live broadcast and comment endpoints', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'test-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      expect(request.headers['Authorization'], 'Bearer test-token');
+      if (request.url.path == '/live/active') {
+        return http.Response(jsonEncode({'broadcasts': []}), 200);
+      }
+      if (request.url.path == '/live/start') {
+        expect(request.method, 'POST');
+        return http.Response(
+          jsonEncode({'id': 31, 'host_id': 42, 'viewer_count': 0}),
+          201,
+        );
+      }
+      if (request.url.path == '/live/31/comments' && request.method == 'GET') {
+        return http.Response(jsonEncode({'comments': []}), 200);
+      }
+      if (request.url.path == '/live/31/comments' && request.method == 'POST') {
+        expect(request.body, jsonEncode({'content': 'Hello live'}));
+        return http.Response(
+          jsonEncode({'id': 5, 'content': 'Hello live'}),
+          201,
+        );
+      }
+      if (request.url.path == '/live/31/end') {
+        expect(request.method, 'POST');
+        return http.Response(
+          jsonEncode({
+            'broadcast_id': 31,
+            'post': {'id': 90, 'post_type': 'post'},
+          }),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+    expect(await api.getActiveLiveBroadcasts(), isEmpty);
+    expect((await api.startLiveBroadcast())['id'], 31);
+    expect(await api.getLiveComments(31), isEmpty);
+    expect((await api.addLiveComment(31, 'Hello live'))['id'], 5);
+    expect(
+      (await api.endLiveBroadcast(
+        broadcastId: 31,
+        content: 'Live ended',
+      ))['post'],
+      {'id': 90, 'post_type': 'post'},
+    );
+    await api.dispose();
+  });
+
+  test(
+    'password reset requires a verified code and does not sign in',
+    () async {
+      final client = MockClient((request) async {
+        if (request.url.path == '/reset-password/request') {
+          expect(jsonDecode(request.body), {
+            'phone_or_email': 'member@example.test',
+          });
+          return http.Response(jsonEncode({'message': 'Code sent'}), 200);
+        }
+        if (request.url.path == '/reset-password/verify') {
+          expect(jsonDecode(request.body), {
+            'phone_or_email': 'member@example.test',
+            'code': '123456',
+          });
+          return http.Response(
+            jsonEncode({'reset_token': 'verified-token'}),
+            200,
+          );
+        }
+        expect(request.url.path, '/reset-password');
+        expect(jsonDecode(request.body), {
+          'phone_or_email': 'member@example.test',
+          'new_password': 'new-password-123',
+          'reset_token': 'verified-token',
+        });
+        return http.Response(
+          jsonEncode({'message': 'Password reset successfully'}),
+          200,
+        );
+      });
+      final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+      await api.requestPasswordResetCode(phoneOrEmail: 'member@example.test');
+      final token = await api.verifyPasswordResetCode(
+        phoneOrEmail: 'member@example.test',
+        code: '123456',
+      );
+      await api.resetPassword(
+        phoneOrEmail: 'member@example.test',
+        newPassword: 'new-password-123',
+        resetToken: token,
+      );
+
+      expect(api.isAuthenticated, isFalse);
+      await api.dispose();
+    },
+  );
+
+  test('admin login authenticates through the dedicated endpoint', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/me/logout') {
+        expect(request.headers['Authorization'], 'Bearer admin-token');
+        return http.Response(jsonEncode({'status': 'logged_out'}), 200);
+      }
+      expect(request.url.path, '/admin/login');
+      expect(request.method, 'POST');
+      expect(jsonDecode(request.body), {
+        'phone_or_email': 'admin@example.test',
+        'password': 'admin-password',
+        'developer_secret_key': 'server-only-secret',
+      });
+      return http.Response(
+        jsonEncode({
+          'token': 'admin-token',
+          'user': {'id': 42, 'full_name': 'Admin', 'is_admin': true},
+        }),
+        200,
+      );
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    final profile = await api.adminLogIn(
+      phoneOrEmail: 'admin@example.test',
+      password: 'admin-password',
+      developerSecretKey: 'server-only-secret',
+    );
+
+    expect(profile['is_admin'], isTrue);
+    expect(api.isAuthenticated, isTrue);
+    await api.dispose();
+  });
+
+  test(
+    'persists account settings, verification, reports, and sessions',
+    () async {
+      final client = MockClient((request) async {
+        if (request.url.path == '/login') {
+          return http.Response(
+            jsonEncode({
+              'token': 'settings-token',
+              'user': {'id': 42, 'full_name': 'Test User'},
+            }),
+            200,
+          );
+        }
+        expect(request.headers['Authorization'], 'Bearer settings-token');
+        if (request.url.path == '/me/settings' && request.method == 'GET') {
+          return http.Response(jsonEncode({'language': 'English'}), 200);
+        }
+        if (request.url.path == '/me/settings' && request.method == 'PUT') {
+          expect(jsonDecode(request.body), {
+            'settings': {'profile_locked': true},
+          });
+          return http.Response(
+            jsonEncode({
+              'settings': {'profile_locked': true},
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/me/verification') {
+          expect(jsonDecode(request.body), {'reason': 'Public figure request'});
+          return http.Response(
+            jsonEncode({'request_id': 3, 'status': 'pending'}),
+            201,
+          );
+        }
+        if (request.url.path == '/me/sessions' && request.method == 'GET') {
+          return http.Response(
+            jsonEncode({
+              'sessions': [
+                {'session_id': 'session-1', 'is_current': true},
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/me/sessions/session-2' &&
+            request.method == 'DELETE') {
+          return http.Response(
+            jsonEncode({'session_id': 'session-2', 'status': 'revoked'}),
+            200,
+          );
+        }
+        if (request.url.path == '/me/security-alerts') {
+          return http.Response(
+            jsonEncode({
+              'alerts': [
+                {'alert_type': 'failed_login', 'detail': 'Failed sign-in'},
+              ],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/reports') {
+          expect(jsonDecode(request.body), {
+            'content_type': 'post',
+            'content_id': '25',
+            'reason': 'Spam',
+            'details': null,
+          });
+          return http.Response(
+            jsonEncode({'report_id': 9, 'status': 'received'}),
+            201,
+          );
+        }
+        if (request.url.path == '/me/logout') {
+          return http.Response(jsonEncode({'status': 'logged_out'}), 200);
+        }
+        return http.Response('Not found', 404);
+      });
+      final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+      await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+      expect(await api.getUserSettings(), {'language': 'English'});
+      expect(await api.updateUserSettings({'profile_locked': true}), {
+        'profile_locked': true,
+      });
+      expect(
+        (await api.requestVerification('Public figure request'))['status'],
+        'pending',
+      );
+      expect((await api.getSessions()).single['session_id'], 'session-1');
+      expect(
+        (await api.getSecurityAlerts()).single['alert_type'],
+        'failed_login',
+      );
+      await api.revokeSession('session-2');
+      expect(
+        (await api.submitContentReport(
+          contentType: 'post',
+          contentId: '25',
+          reason: 'Spam',
+        ))['report_id'],
+        9,
+      );
+      await api.dispose();
+    },
+  );
+
+  test('uses authenticated chat timers and admin review endpoints', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'admin-token',
+            'user': {'id': 42, 'full_name': 'Test Admin'},
+          }),
+          200,
+        );
+      }
+      expect(request.headers['Authorization'], 'Bearer admin-token');
+      if (request.url.path == '/me' && request.method == 'GET') {
+        return http.Response(jsonEncode({'id': 42, 'is_admin': true}), 200);
+      }
+      if (request.url.path == '/messages/unread-count') {
+        return http.Response(jsonEncode({'unread_count': 3}), 200);
+      }
+      if (request.url.path == '/notifications' && request.method == 'GET') {
+        return http.Response(
+          jsonEncode({
+            'notifications': [
+              {'id': 2, 'event_type': 'message'},
+            ],
+            'unread_count': 1,
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/notifications/read' &&
+          request.method == 'POST') {
+        return http.Response(jsonEncode({'read_count': 1}), 200);
+      }
+      if (request.url.path == '/messages/18/timer' && request.method == 'GET') {
+        return http.Response(jsonEncode({'duration_seconds': 30}), 200);
+      }
+      if (request.url.path == '/messages/18/timer' && request.method == 'PUT') {
+        expect(jsonDecode(request.body), {'duration_seconds': 300});
+        return http.Response(jsonEncode({'duration_seconds': 300}), 200);
+      }
+      if (request.url.path == '/messages/19' && request.method == 'GET') {
+        return http.Response(jsonEncode({'messages': []}), 200);
+      }
+      if (request.url.path == '/messages/18/read' && request.method == 'POST') {
+        return http.Response(jsonEncode({'read_count': 0}), 200);
+      }
+      if (request.url.path == '/messages/24' && request.method == 'DELETE') {
+        expect(request.url.queryParameters['action'], 'delete_for_me');
+        return http.Response(jsonEncode({'deleted': true}), 200);
+      }
+      if (request.url.path == '/messages/25' && request.method == 'DELETE') {
+        expect(request.url.queryParameters['action'], 'unsend');
+        return http.Response(jsonEncode({'deleted': true}), 200);
+      }
+      if (request.url.path == '/admin/verification-requests') {
+        return http.Response(
+          jsonEncode({
+            'requests': [
+              {'id': 7, 'user_id': 9, 'status': 'pending'},
+            ],
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/admin/verification-requests/7' &&
+          request.method == 'PUT') {
+        expect(jsonDecode(request.body), {'status': 'approved'});
+        return http.Response(
+          jsonEncode({'request_id': 7, 'status': 'approved'}),
+          200,
+        );
+      }
+      if (request.url.path == '/admin/users' && request.method == 'GET') {
+        expect(request.url.queryParameters['search'], 'Member');
+        return http.Response(
+          jsonEncode({
+            'users': [
+              {'id': 9, 'is_verified': false, 'is_suspended': false},
+            ],
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/admin/users/9/status' &&
+          request.method == 'PUT') {
+        expect(jsonDecode(request.body), {
+          'is_verified': true,
+          'is_suspended': false,
+        });
+        return http.Response(
+          jsonEncode({
+            'user_id': 9,
+            'is_verified': true,
+            'is_suspended': false,
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/admin/audit-messages') {
+        expect(request.url.queryParameters['limit'], '500');
+        return http.Response(
+          jsonEncode({
+            'messages': [
+              {'id': 24, 'is_deleted_by_user': true},
+            ],
+          }),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    await api.logIn(phoneOrEmail: 'admin@example.test', password: 'password');
+    expect((await api.getCurrentUser())['is_admin'], isTrue);
+    expect(await api.getUnreadMessageCount(), 3);
+    expect((await api.getNotifications())['unread_count'], 1);
+    await api.markNotificationsRead();
+    expect(await api.getConversationTimer(18), 30);
+    expect(await api.updateConversationTimer(18, 300), 300);
+    expect(await api.getMessages(19), isEmpty);
+    await api.markMessagesRead(18);
+    await api.deleteMessage(24, action: 'delete_for_me');
+    await api.deleteMessage(25);
+    expect((await api.getAdminVerificationRequests()).single['id'], 7);
+    expect(
+      (await api.decideVerificationRequest(7, 'approved'))['status'],
+      'approved',
+    );
+    expect((await api.getAdminUsers(search: 'Member')).single['id'], 9);
+    final updatedUser = await api.updateAdminUserStatus(
+      9,
+      isVerified: true,
+      isSuspended: false,
+    );
+    expect(updatedUser['is_verified'], isTrue);
+    expect((await api.getAdminAuditMessages()).single['id'], 24);
+    await api.dispose();
+  });
+}

@@ -1,0 +1,595 @@
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+
+import 'package:mobile_app/main.dart';
+import 'package:mobile_app/screens/auth_screen.dart';
+import 'package:mobile_app/screens/home_screen.dart';
+import 'package:mobile_app/screens/link_hub_screen.dart';
+import 'package:mobile_app/screens/messenger_screen.dart';
+import 'package:mobile_app/screens/settings_screen.dart';
+import 'package:mobile_app/services/api_service.dart';
+import 'package:mobile_app/widgets/input_language_picker.dart';
+
+void main() {
+  testWidgets('shows Deng Link login and sign-up entry point', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(const DengLinkApp());
+
+    expect(find.text('Deng Link'), findsOneWidget);
+    expect(
+      find.text('Connect South Sudan with friends around the world'),
+      findsOneWidget,
+    );
+    expect(find.text('Create New Account'), findsOneWidget);
+    expect(
+      find.text('Deng Link © 2026 • Developed by Eng. Deng Deng Madut Diing'),
+      findsNothing,
+    );
+    expect(find.byType(ClipPath), findsNothing);
+    final logoEmblem = find.image(
+      const AssetImage('assets/images/logo_monogram.png'),
+    );
+    expect(logoEmblem, findsOneWidget);
+    final monogramSize = tester.getSize(logoEmblem);
+    expect(monogramSize.width, closeTo(39.2, 0.001));
+    expect(monogramSize.height, closeTo(39.2, 0.001));
+    final logoBadge = find
+        .ancestor(of: logoEmblem, matching: find.byType(ClipRRect))
+        .first;
+    expect(
+      tester.widget<ClipRRect>(logoBadge).borderRadius,
+      BorderRadius.circular(14),
+    );
+    final badgeSize = tester.getSize(logoBadge);
+    expect(badgeSize.width, closeTo(56, 0.001));
+    expect(badgeSize.height, closeTo(56, 0.001));
+    expect(
+      tester.widget<Scaffold>(find.byType(Scaffold).first).backgroundColor,
+      const Color(0xFFF0F2F5),
+    );
+    final theme = tester.widget<MaterialApp>(find.byType(MaterialApp)).theme!;
+    expect(theme.colorScheme.primary, const Color(0xFF0D47A1));
+    expect(theme.colorScheme.secondary, const Color(0xFFF59E0B));
+    expect(
+      (theme.cardTheme.shape! as RoundedRectangleBorder).borderRadius,
+      BorderRadius.circular(16),
+    );
+  });
+
+  testWidgets('input language picker inserts local characters and phrases', (
+    WidgetTester tester,
+  ) async {
+    final controller = TextEditingController(text: 'Hello');
+    controller.selection = const TextSelection.collapsed(offset: 5);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TextField(
+            controller: controller,
+            decoration: InputDecoration(
+              suffixIcon: InputLanguagePickerButton(controller: controller),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.byTooltip('Input & keyboard language'));
+    await tester.pumpAndSettle();
+    expect(find.text('Input & Keyboard Language Picker'), findsOneWidget);
+    expect(find.text('Dinka (Thuɔŋjäŋ / Thong Muonyjang)'), findsNothing);
+    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.pumpAndSettle();
+    expect(find.text('Dinka (Thuɔŋjäŋ / Thong Muonyjang)'), findsOneWidget);
+    await tester.tap(find.text('Dinka (Thuɔŋjäŋ / Thong Muonyjang)').last);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('ŋ'));
+    await tester.pumpAndSettle();
+    expect(controller.text, 'Helloŋ');
+    await tester.tap(find.text('Ci bak'));
+    await tester.pumpAndSettle();
+    expect(controller.text, 'HelloŋCi bak ');
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+  });
+
+  testWidgets('keeps the login header free of a language chip', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(const DengLinkApp());
+    expect(find.text('English'), findsNothing);
+    expect(find.byTooltip('Choose language'), findsNothing);
+    expect(find.text('Log In'), findsOneWidget);
+  });
+
+  testWidgets('opens the account creation form', (WidgetTester tester) async {
+    await tester.pumpWidget(const DengLinkApp());
+    await tester.ensureVisible(find.text('Create New Account'));
+    await tester.tap(find.text('Create New Account'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('First Name'), findsOneWidget);
+    expect(find.text('Second Name'), findsOneWidget);
+    expect(find.text('Third Name'), findsOneWidget);
+    expect(find.text('Address (optional)'), findsOneWidget);
+    expect(find.text('City (optional)'), findsOneWidget);
+    expect(find.text('Country (optional)'), findsOneWidget);
+    expect(find.text('Phone or Email'), findsOneWidget);
+    expect(find.text('Date of Birth'), findsOneWidget);
+  });
+
+  testWidgets('resets password only after verifying the registered email', (
+    WidgetTester tester,
+  ) async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/reset-password/request') {
+        expect(request.method, 'POST');
+        expect(jsonDecode(request.body), {
+          'phone_or_email': 'member@example.test',
+        });
+        return http.Response(
+          jsonEncode({
+            'message': 'If an account matches, a code has been sent.',
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/reset-password/verify') {
+        expect(request.method, 'POST');
+        expect(jsonDecode(request.body), {
+          'phone_or_email': 'member@example.test',
+          'code': '123456',
+        });
+        return http.Response(
+          jsonEncode({'reset_token': 'verified-token'}),
+          200,
+        );
+      }
+      expect(request.url.path, '/reset-password');
+      expect(request.method, 'POST');
+      expect(jsonDecode(request.body), {
+        'phone_or_email': 'member@example.test',
+        'new_password': 'new-password-123',
+        'reset_token': 'verified-token',
+      });
+      return http.Response(
+        jsonEncode({
+          'message': 'Password reset successfully. Please sign in again.',
+        }),
+        200,
+      );
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AuthScreen(api: api, onAuthenticated: (_) async {}),
+      ),
+    );
+
+    await tester.tap(find.text('Forgot password?'));
+    await tester.pumpAndSettle();
+    expect(find.text('Reset Password'), findsOneWidget);
+    expect(find.text('Registered Phone or Email'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const ValueKey('reset-phone-or-email')),
+      'member@example.test',
+    );
+    await tester.tap(find.text('Send Verification Code'));
+    await tester.pumpAndSettle();
+    expect(find.text('Registered Full Name'), findsNothing);
+    await tester.enterText(
+      find.byKey(const ValueKey('reset-verification-code')),
+      '123456',
+    );
+    await tester.tap(find.text('Verify Code'));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm New Password'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(ResetPasswordSheet),
+        matching: find.byType(TextFormField),
+      ),
+      findsNWidgets(3),
+    );
+    expect(find.text('Registered Full Name'), findsNothing);
+    await tester.enterText(
+      find.byKey(const ValueKey('reset-new-password')),
+      'new-password-123',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('reset-confirm-password')),
+      'different-password',
+    );
+    await tester.ensureVisible(
+      find.widgetWithText(FilledButton, 'Reset Password'),
+    );
+    await tester.tap(find.widgetWithText(FilledButton, 'Reset Password'));
+    await tester.pumpAndSettle();
+    expect(find.text('Passwords do not match'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('reset-confirm-password')),
+      'new-password-123',
+    );
+    await tester.ensureVisible(
+      find.widgetWithText(FilledButton, 'Reset Password'),
+    );
+    await tester.tap(find.widgetWithText(FilledButton, 'Reset Password'));
+    await tester.pumpAndSettle();
+
+    expect(api.isAuthenticated, isFalse);
+    expect(
+      find.text('Password reset. Log in with your new password.'),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('keeps the public developer and admin login hidden', (
+    WidgetTester tester,
+  ) async {
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AuthScreen(api: api, onAuthenticated: (_) async {}),
+      ),
+    );
+
+    expect(find.text('Developer / Admin Login'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('shows home tabs and Help Desk', (WidgetTester tester) async {
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HomeScreen(
+          api: api,
+          profile: const {'id': 1, 'full_name': 'Test User'},
+          isDarkMode: false,
+          connectionError: null,
+          onToggleDarkMode: () {},
+          onLogOut: () async {},
+        ),
+      ),
+    );
+
+    expect(find.text('Deng Link'), findsOneWidget);
+    final homeAppBar = find.byType(AppBar).first;
+    expect(
+      find.descendant(
+        of: homeAppBar,
+        matching: find.image(
+          const AssetImage('assets/images/logo_monogram.png'),
+        ),
+      ),
+      findsNothing,
+    );
+    await tester.tap(find.text("What's happening in your world?"));
+    await tester.pumpAndSettle();
+    expect(find.text('Create Post'), findsOneWidget);
+    expect(find.text('Local greetings & phrases'), findsNothing);
+    expect(find.byTooltip('Input & keyboard language'), findsOneWidget);
+    expect(find.text('Photo/Video'), findsWidgets);
+    await tester.tap(find.byType(DropdownButton<String>));
+    await tester.pumpAndSettle();
+    expect(find.text('Daily Moment'), findsOneWidget);
+    expect(find.text('Event'), findsOneWidget);
+    await tester.tap(find.text('Daily Moment'));
+    await tester.pumpAndSettle();
+    Navigator.of(tester.element(find.text('Share a Daily Moment'))).pop();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Connections'));
+    await tester.pumpAndSettle();
+    expect(find.text('Find Friends'), findsOneWidget);
+    expect(find.text('My Friends'), findsWidgets);
+
+    await tester.tap(find.text('Link Hub'));
+    await tester.pumpAndSettle();
+    expect(find.text('Your Link Hub'), findsOneWidget);
+    expect(find.text('Community Circles'), findsOneWidget);
+    final hubList = find.descendant(
+      of: find.byType(LinkHubTab),
+      matching: find.byType(ListView),
+    );
+    await tester.drag(hubList, const Offset(0, -520));
+    await tester.pumpAndSettle();
+    expect(find.text('Local Market'), findsOneWidget);
+    await tester.drag(hubList, const Offset(0, -520));
+    await tester.pumpAndSettle();
+    expect(find.text('Saved Vault'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Open menu'));
+    await tester.pumpAndSettle();
+    expect(find.text('Saved Vault'), findsWidgets);
+    expect(find.text('My Chronicle'), findsWidgets);
+    expect(find.text('Connections'), findsWidgets);
+    expect(find.text('Link Clips'), findsWidgets);
+    expect(find.text('Creator Display'), findsOneWidget);
+    expect(find.text('Language & South Sudanese Keyboard'), findsOneWidget);
+    await tester.tap(find.text('Settings & Privacy').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Deng Link'), findsOneWidget);
+    expect(find.text('Your Deng Link Profile'), findsOneWidget);
+    final settingsList = find.byType(ListView).last;
+    final settingsScrollable = find.descendant(
+      of: settingsList,
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      find.text('Feed & Stream Preferences'),
+      300,
+      scrollable: settingsScrollable,
+    );
+    expect(find.text('Feed & Stream Preferences'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Audience & Shield'),
+      300,
+      scrollable: settingsScrollable,
+    );
+    expect(find.text('Audience & Shield'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Creator & Partner Studio'),
+      300,
+      scrollable: settingsScrollable,
+    );
+    expect(find.text('Creator & Partner Studio'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Deng Link Charter & Help'),
+      300,
+      scrollable: settingsScrollable,
+    );
+    expect(find.text('Deng Link Charter & Help'), findsOneWidget);
+
+    final helpDesk = find.text('Help Desk');
+    await tester.ensureVisible(helpDesk);
+    await tester.pumpAndSettle();
+    await tester.tap(helpDesk);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Account & Password Reset'), findsWidgets);
+    expect(find.text('Verification Badge'), findsWidgets);
+    expect(find.text('Send Support Ticket'), findsWidgets);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('shows Quick Hub tools in the top-right menu', (
+    WidgetTester tester,
+  ) async {
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HomeScreen(
+          api: api,
+          profile: const {'id': 1, 'full_name': 'Test User'},
+          isDarkMode: false,
+          connectionError: null,
+          onToggleDarkMode: () {},
+          onLogOut: () async {},
+        ),
+      ),
+    );
+
+    await tester.tap(find.byTooltip('Deng Link Quick Hub'));
+    await tester.pumpAndSettle();
+    expect(find.text('Saved Vault'), findsOneWidget);
+    expect(find.text('Juba & Diaspora Community Events'), findsOneWidget);
+    expect(find.text('Marketplace / Classifieds'), findsOneWidget);
+    expect(find.text('Polls & Community Pulse'), findsOneWidget);
+    expect(find.text('South Sudan Weather & Exchange Rates'), findsOneWidget);
+    expect(find.text('Invite Friends to Deng Link'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('opens My Chronicle from the left drawer profile card', (
+    WidgetTester tester,
+  ) async {
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HomeScreen(
+          api: api,
+          profile: const {'id': 1, 'full_name': 'Test User'},
+          isDarkMode: false,
+          connectionError: null,
+          onToggleDarkMode: () {},
+          onLogOut: () async {},
+        ),
+      ),
+    );
+
+    await tester.tap(find.byTooltip('Open menu'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(Drawer),
+        matching: find.text('Test User'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('My Chronicle'), findsWidgets);
+    expect(find.text('Edit Profile'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('returns from My Chronicle to an interactive home screen', (
+    WidgetTester tester,
+  ) async {
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HomeScreen(
+          api: api,
+          profile: const {'id': 1, 'full_name': 'Test User'},
+          isDarkMode: false,
+          connectionError: null,
+          onToggleDarkMode: () {},
+          onLogOut: () async {},
+        ),
+      ),
+    );
+
+    await tester.tap(find.byTooltip('Open menu'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find
+          .descendant(
+            of: find.byType(Drawer),
+            matching: find.text('My Chronicle'),
+          )
+          .last,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(BackButton).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Deng Link Quick Hub'));
+    await tester.pumpAndSettle();
+    expect(find.text('Invite Friends to Deng Link'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('opens the dedicated Live Studio from the feed composer', (
+    WidgetTester tester,
+  ) async {
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HomeScreen(
+          api: api,
+          profile: const {'id': 1, 'full_name': 'Test User'},
+          isDarkMode: false,
+          connectionError: null,
+          onToggleDarkMode: () {},
+          onLogOut: () async {},
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Go Live').first);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Live Studio'), findsOneWidget);
+    expect(find.text('Start Live Stream'), findsOneWidget);
+    expect(find.text('Flip camera'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('shows a clean empty first-time chat', (
+    WidgetTester tester,
+  ) async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'member-token',
+            'user': {'id': 10, 'full_name': 'Member'},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/messages/11' && request.method == 'GET') {
+        return http.Response(jsonEncode({'messages': []}), 200);
+      }
+      if (request.url.path == '/messages/11/timer' && request.method == 'GET') {
+        return http.Response(jsonEncode({'duration_seconds': null}), 200);
+      }
+      if (request.url.path == '/messages/11/read' && request.method == 'POST') {
+        return http.Response(jsonEncode({'read_count': 0}), 200);
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'member@example.test', password: 'pass');
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ChatScreen(
+          api: api,
+          currentUserId: 10,
+          friend: const {'id': 11, 'full_name': 'Friend'},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Say hello to start chatting.'), findsOneWidget);
+    expect(find.text('Unable to load messages'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('About stacks the wordmark and opens the Service Desk form', (
+    WidgetTester tester,
+  ) async {
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SettingsScreen(
+          api: api,
+          profile: const {'id': 10, 'full_name': 'Member'},
+          isDarkMode: false,
+          onToggleDarkMode: () {},
+          onProfileUpdated: (_) {},
+          initialSection: 'About Deng Link',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final logo = find.image(
+      const AssetImage('assets/images/logo_monogram.png'),
+    );
+    final wordmark = find.text('Deng Link');
+    expect(logo, findsOneWidget);
+    expect(
+      tester.getTopLeft(wordmark).dy,
+      greaterThan(tester.getTopLeft(logo).dy),
+    );
+    expect(find.text('Founder & Lead Developer'), findsOneWidget);
+
+    await tester.tap(find.text('Deng Link Service Desk').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Send Support Ticket'), findsWidgets);
+    final contactLabel = find.text('Contact information').last;
+    final contactField = find.ancestor(
+      of: contactLabel,
+      matching: find.byType(TextFormField),
+    );
+    expect(
+      tester.widget<TextFormField>(contactField.first).controller!.text,
+      isEmpty,
+    );
+    final contactDecoration = tester.widget<InputDecorator>(
+      find
+          .ancestor(of: contactLabel, matching: find.byType(InputDecorator))
+          .first,
+    );
+    expect(
+      contactDecoration.decoration.hintText,
+      'Your phone or email (optional)',
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+}

@@ -1,0 +1,218 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import 'services/api_service.dart';
+import 'screens/auth_screen.dart';
+import 'screens/home_screen.dart';
+import 'l10n/deng_link_strings.dart';
+
+void main() {
+  runApp(const DengLinkApp());
+}
+
+class DengLinkApp extends StatefulWidget {
+  const DengLinkApp({super.key});
+
+  @override
+  State<DengLinkApp> createState() => _DengLinkAppState();
+}
+
+class _DengLinkAppState extends State<DengLinkApp> {
+  final ApiService _api = ApiService.forCurrentPlatform();
+  final GlobalKey<ScaffoldMessengerState> _messengerKey =
+      GlobalKey<ScaffoldMessengerState>();
+  Map<String, dynamic>? _profile;
+  ThemeMode _themeMode = ThemeMode.light;
+  String? _connectionError;
+  String _language = 'English';
+
+  Future<void> _handleAuthenticated(Map<String, dynamic> profile) async {
+    String? connectionError;
+    var language = _language;
+    try {
+      await _api.connectWebSocket(profile);
+    } catch (error) {
+      connectionError = error.toString();
+    }
+    if (_api.isAuthenticated) {
+      try {
+        final settings = await _api.getUserSettings();
+        final savedLanguage = settings['language'];
+        const legacyLanguages = {
+          'Arabic': 'Arabic (العربية)',
+          'Bari': 'Bari (Kutuk na Bari)',
+          'Dinka': 'Dinka (Thuɔŋjäŋ / Thong Muonyjang)',
+          'Dinka (Thuɔŋjäŋ)': 'Dinka (Thuɔŋjäŋ / Thong Muonyjang)',
+          'Nuer': 'Nuer (Thok Naath)',
+          'Swahili': 'Kiswahili',
+        };
+        final normalizedLanguage =
+            legacyLanguages[savedLanguage] ??
+            (savedLanguage is String ? savedLanguage : null);
+        if (normalizedLanguage != null &&
+            DengLinkLanguages.all.contains(normalizedLanguage)) {
+          language = normalizedLanguage;
+          if (language != savedLanguage) {
+            await _api.updateUserSettings({'language': language});
+          }
+        } else {
+          await _api.updateUserSettings({'language': language});
+        }
+      } catch (error) {
+        _messengerKey.currentState?.showSnackBar(
+          SnackBar(content: Text('Could not load language preference: $error')),
+        );
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _profile = profile;
+      _language = language;
+      _themeMode = profile['dark_mode'] == true
+          ? ThemeMode.dark
+          : ThemeMode.light;
+      _connectionError = connectionError;
+    });
+  }
+
+  void _applyLanguage(String language) {
+    if (!DengLinkLanguages.all.contains(language)) return;
+    setState(() => _language = language);
+  }
+
+  Future<void> _logOut() async {
+    await _api.logOut();
+    if (!mounted) return;
+    setState(() {
+      _profile = null;
+      _connectionError = null;
+    });
+  }
+
+  void _toggleDarkMode() {
+    final darkMode = _themeMode != ThemeMode.dark;
+    setState(() {
+      _themeMode = darkMode ? ThemeMode.dark : ThemeMode.light;
+    });
+    if (_api.isAuthenticated) unawaited(_saveDarkMode(darkMode));
+  }
+
+  Future<void> _saveDarkMode(bool darkMode) async {
+    try {
+      final profile = await _api.updateMe(darkMode: darkMode);
+      if (mounted) setState(() => _profile?.addAll(profile));
+    } catch (error) {
+      _messengerKey.currentState?.showSnackBar(
+        SnackBar(content: Text('Could not save appearance: $error')),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_api.dispose());
+    super.dispose();
+  }
+
+  ThemeData _theme(Brightness brightness) {
+    final appBarForeground = brightness == Brightness.light
+        ? const Color(0xFF0D47A1)
+        : const Color(0xFFF9FAFB);
+    final scheme =
+        ColorScheme.fromSeed(
+          seedColor: const Color(0xFF0D47A1),
+          brightness: brightness,
+        ).copyWith(
+          primary: const Color(0xFF0D47A1),
+          secondary: const Color(0xFFF59E0B),
+          onSecondary: const Color(0xFF1F2937),
+        );
+    return ThemeData(
+      useMaterial3: true,
+      colorScheme: scheme,
+      badgeTheme: BadgeThemeData(
+        backgroundColor: scheme.secondary,
+        textColor: scheme.onSecondary,
+      ),
+      cardTheme: CardThemeData(
+        elevation: 1,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      ),
+      appBarTheme: AppBarTheme(
+        backgroundColor: brightness == Brightness.light
+            ? const Color(0xFFF0F2F5)
+            : const Color(0xFF101318),
+        foregroundColor: appBarForeground,
+        titleTextStyle: TextStyle(
+          color: appBarForeground,
+          fontSize: 20,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        indicatorColor: scheme.secondary.withValues(alpha: 0.24),
+        iconTheme: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) {
+            return IconThemeData(color: scheme.primary);
+          }
+          return IconThemeData(color: scheme.onSurfaceVariant);
+        }),
+      ),
+      scaffoldBackgroundColor: brightness == Brightness.light
+          ? const Color(0xFFF0F2F5)
+          : const Color(0xFF101318),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: brightness == Brightness.light
+            ? const Color(0xFFF0F2F5)
+            : const Color(0xFF252A33),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide.none,
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide.none,
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: scheme.primary, width: 1.5),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Deng Link',
+      debugShowCheckedModeBanner: false,
+      scaffoldMessengerKey: _messengerKey,
+      theme: _theme(Brightness.light),
+      darkTheme: _theme(Brightness.dark),
+      themeMode: _themeMode,
+      builder: (context, child) {
+        final isRtl = DengLinkLanguages.isRtl(_language);
+        return DengLinkLocale(
+          language: _language,
+          child: Directionality(
+            textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
+            child: child!,
+          ),
+        );
+      },
+      home: _profile == null
+          ? AuthScreen(api: _api, onAuthenticated: _handleAuthenticated)
+          : HomeScreen(
+              api: _api,
+              profile: _profile!,
+              isDarkMode: _themeMode == ThemeMode.dark,
+              connectionError: _connectionError,
+              onToggleDarkMode: _toggleDarkMode,
+              onLogOut: _logOut,
+              onLanguageChanged: _applyLanguage,
+            ),
+    );
+  }
+}

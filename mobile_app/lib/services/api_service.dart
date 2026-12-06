@@ -1,0 +1,1454 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+import 'package:http_parser/http_parser.dart';
+import 'package:image/image.dart' as image;
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+class ApiException implements Exception {
+  const ApiException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+class ApiService {
+  ApiService.forCurrentPlatform({http.Client? client})
+    : baseUrl = kIsWeb || defaultTargetPlatform != TargetPlatform.android
+          ? 'http://127.0.0.1:8000'
+          : 'http://10.0.2.2:8000',
+      _client = client ?? http.Client();
+
+  ApiService({required this.baseUrl, http.Client? client})
+    : _client = client ?? http.Client();
+
+  final String baseUrl;
+  final http.Client _client;
+  final StreamController<Map<String, dynamic>> _events =
+      StreamController<Map<String, dynamic>>.broadcast();
+  String? _token;
+  WebSocketChannel? _channel;
+  StreamSubscription<dynamic>? _socketSubscription;
+  Timer? _reconnectTimer;
+  String? _socketUserId;
+  int _reconnectAttempts = 0;
+  bool _shouldReconnect = false;
+
+  Stream<Map<String, dynamic>> get events => _events.stream;
+  bool get isAuthenticated => _token != null;
+
+  String resolveUrl(String path) {
+    final uri = Uri.parse(path);
+    return uri.hasScheme ? path : Uri.parse(baseUrl).resolve(path).toString();
+  }
+
+  Future<Map<String, dynamic>> getCurrentUser() async {
+    return _mapFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/me'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> logIn({
+    required String phoneOrEmail,
+    required String password,
+  }) async {
+    final response = await _postJson('/login', {
+      'phone_or_email': phoneOrEmail,
+      'password': password,
+    });
+    _token = response['token'] as String?;
+    return _asProfile(response['user']);
+  }
+
+  Future<List<Map<String, dynamic>>> getRtcIceServers() async {
+    final response = await _client.get(
+      Uri.parse('$baseUrl/rtc/ice-servers'),
+      headers: _authorizedHeaders(),
+    );
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic> || decoded['ice_servers'] is! List) {
+      throw const ApiException('The server returned invalid call settings.');
+    }
+    return (decoded['ice_servers'] as List)
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> toggleAdminRole(int userId) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/admin/users/$userId/toggle-admin'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> adminLogIn({
+    required String phoneOrEmail,
+    required String password,
+    required String developerSecretKey,
+  }) async {
+    final response = await _postJson('/admin/login', {
+      'phone_or_email': phoneOrEmail,
+      'password': password,
+      'developer_secret_key': developerSecretKey,
+    });
+    _token = response['token'] as String?;
+    return _asProfile(response['user']);
+  }
+
+  Future<Map<String, dynamic>> exportAccountData() async {
+    return _mapFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/account/export'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<void> deleteAccount(String password) async {
+    final response = await _client.delete(
+      Uri.parse('$baseUrl/account/me'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'password': password}),
+    );
+    _decodeResponse(response);
+    _token = null;
+    _shouldReconnect = false;
+    _socketUserId = null;
+    await _closeWebSocket();
+  }
+
+  Future<Map<String, dynamic>> requestPasswordResetCode({
+    required String phoneOrEmail,
+  }) async {
+    return await _postJson('/reset-password/request', {
+      'phone_or_email': phoneOrEmail,
+    });
+  }
+
+  Future<String> verifyPasswordResetCode({
+    required String phoneOrEmail,
+    required String code,
+  }) async {
+    final response = await _postJson('/reset-password/verify', {
+      'phone_or_email': phoneOrEmail,
+      'code': code,
+    });
+    final token = response['reset_token'];
+    if (token is! String || token.isEmpty) {
+      throw const ApiException(
+        'The server did not return a password reset token.',
+      );
+    }
+    return token;
+  }
+
+  Future<void> resetPassword({
+    required String phoneOrEmail,
+    required String newPassword,
+    required String resetToken,
+  }) async {
+    await _postJson('/reset-password', {
+      'phone_or_email': phoneOrEmail,
+      'new_password': newPassword,
+      'reset_token': resetToken,
+    });
+  }
+
+  Future<Map<String, dynamic>> register({
+    required String fullName,
+    required String phoneOrEmail,
+    required String password,
+    required String dob,
+    String address = '',
+    String city = '',
+    String country = '',
+  }) async {
+    final response = await _postJson('/register', {
+      'full_name': fullName,
+      'phone_or_email': phoneOrEmail,
+      'password': password,
+      'dob': dob,
+      'address': address,
+      'city': city,
+      'country': country,
+    });
+    _token = response['token'] as String?;
+    return _asProfile(response['user']);
+  }
+
+  Future<Map<String, dynamic>> _postJson(
+    String path,
+    Map<String, String> body,
+  ) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl$path'),
+      headers: const {'Content-Type': 'application/json'},
+      body: jsonEncode(body),
+    );
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic>) {
+      throw const ApiException('The server returned an invalid response.');
+    }
+    return decoded;
+  }
+
+  dynamic _decodeResponse(http.Response response) {
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(response.body);
+    } on FormatException {
+      throw ApiException(
+        'The server returned an invalid response (${response.statusCode}).',
+      );
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final detail = decoded is Map ? decoded['detail'] : null;
+      throw ApiException(
+        detail is String ? detail : 'Request failed (${response.statusCode}).',
+      );
+    }
+    return decoded;
+  }
+
+  Map<String, dynamic> _asProfile(dynamic user) {
+    if (user is Map<String, dynamic>) return user;
+    throw const ApiException('The server did not return a user profile.');
+  }
+
+  Map<String, String> _authorizedHeaders() {
+    final token = _token;
+    if (token == null) {
+      throw const ApiException('Sign in to access posts.');
+    }
+    return {'Authorization': 'Bearer $token'};
+  }
+
+  Future<List<Map<String, dynamic>>> getPosts({
+    String? postType,
+    int? authorId,
+    int limit = 50,
+  }) async {
+    final queryParameters = <String, String>{'limit': '$limit'};
+    if (postType != null) queryParameters['post_type'] = postType;
+    if (authorId != null) queryParameters['author_id'] = '$authorId';
+    final uri = Uri.parse('$baseUrl/posts')
+        .replace(queryParameters: queryParameters);
+    final response = await _client.get(uri, headers: _authorizedHeaders());
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic> || decoded['posts'] is! List) {
+      throw const ApiException('The server returned an invalid feed.');
+    }
+    return (decoded['posts'] as List)
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  Future<List<Map<String, dynamic>>> getSavedPosts() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/saved-posts'),
+        headers: _authorizedHeaders(),
+      ),
+      'posts',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getCommunityEvents() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/community/events'),
+        headers: _authorizedHeaders(),
+      ),
+      'events',
+    );
+  }
+
+  Future<Map<String, dynamic>> createCommunityEvent({
+    required String title,
+    required String description,
+    required String location,
+    required DateTime startsAt,
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/community/events'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'title': title,
+          'description': description,
+          'location': location,
+          'starts_at': startsAt.toUtc().toIso8601String(),
+        }),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> rsvpCommunityEvent(
+    int eventId,
+    String status,
+  ) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/community/events/$eventId/rsvp'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'status': status}),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getMarketplaceListings() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/community/listings'),
+        headers: _authorizedHeaders(),
+      ),
+      'listings',
+    );
+  }
+
+  Future<Map<String, dynamic>> createMarketplaceListing({
+    required String title,
+    required String description,
+    required String category,
+    required double price,
+    required String currency,
+    required String location,
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/community/listings'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'title': title,
+          'description': description,
+          'category': category,
+          'price': price,
+          'currency': currency,
+          'location': location,
+        }),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getCommunityPolls() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/community/polls'),
+        headers: _authorizedHeaders(),
+      ),
+      'polls',
+    );
+  }
+
+  Future<Map<String, dynamic>> createCommunityPoll({
+    required String question,
+    required List<String> options,
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/community/polls'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'question': question, 'options': options}),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> voteOnCommunityPoll(
+    int pollId,
+    int optionId,
+  ) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/community/polls/$pollId/vote'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'option_id': optionId}),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> getSspExchangeRate() async {
+    return _mapFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/community/exchange-rate'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> getJubaWeather() async {
+    final uri = Uri.https('api.open-meteo.com', '/v1/forecast', {
+      'latitude': '4.85',
+      'longitude': '31.58',
+      'current': 'temperature_2m,relative_humidity_2m,wind_speed_10m',
+      'timezone': 'Africa/Juba',
+    });
+    final response = await _client.get(uri);
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic> ||
+        decoded['current'] is! Map<String, dynamic>) {
+      throw const ApiException('The weather service returned invalid data.');
+    }
+    return decoded;
+  }
+
+  Future<Map<String, dynamic>> createPost({
+    required String content,
+    required String postType,
+    String? headline,
+    String? mood,
+    List<int> taggedUserIds = const [],
+    Uint8List? mediaBytes,
+    String? mediaName,
+  }) async {
+    final request = http.MultipartRequest('POST', Uri.parse('$baseUrl/posts'))
+      ..headers.addAll(_authorizedHeaders());
+    request.fields['post_type'] = postType;
+    request.fields['tagged_user_ids'] = jsonEncode(taggedUserIds);
+    if (headline != null && headline.trim().isNotEmpty) {
+      request.fields['headline'] = headline.trim();
+    }
+    if (content.trim().isNotEmpty) request.fields['content'] = content.trim();
+    if (mood != null && mood.isNotEmpty) request.fields['mood'] = mood;
+    if (mediaBytes != null) {
+      final filename = mediaName;
+      if (filename == null || filename.isEmpty) {
+        throw const ApiException('The selected media has no filename.');
+      }
+      final mediaType = _mediaContentType(filename);
+      if (mediaType.type == 'image') {
+        final compressed = await _compressImage(mediaBytes, filename);
+        request.files.add(
+          http.MultipartFile.fromBytes(
+            'media',
+            compressed.$1,
+            filename: compressed.$2,
+            contentType: MediaType('image', 'jpeg'),
+          ),
+        );
+      } else {
+        request.files.add(
+          http.MultipartFile.fromBytes(
+            'media',
+            mediaBytes,
+            filename: filename,
+            contentType: mediaType,
+          ),
+        );
+      }
+    }
+    final streamedResponse = await _client.send(request);
+    final response = await http.Response.fromStream(streamedResponse);
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic>) {
+      throw const ApiException('The server returned an invalid post.');
+    }
+    return decoded;
+  }
+
+  Future<Map<String, dynamic>> updatePost({
+    required int postId,
+    String? content,
+    String? headline,
+    String? mood,
+    List<int>? taggedUserIds,
+    Uint8List? mediaBytes,
+    String? mediaName,
+    bool removeMedia = false,
+  }) async {
+    final request = http.MultipartRequest(
+      'PUT',
+      Uri.parse('$baseUrl/posts/$postId'),
+    )..headers.addAll(_authorizedHeaders());
+    if (content != null) request.fields['content'] = content;
+    if (headline != null) request.fields['headline'] = headline;
+    if (mood != null) request.fields['mood'] = mood;
+    if (taggedUserIds != null) {
+      request.fields['tagged_user_ids'] = jsonEncode(taggedUserIds);
+    }
+    if (removeMedia) request.fields['remove_media'] = 'true';
+    if (mediaBytes != null) {
+      if (mediaName == null || mediaName.isEmpty) {
+        throw const ApiException('The selected media has no filename.');
+      }
+      request.files.add(
+        http.MultipartFile.fromBytes(
+          'media',
+          mediaBytes,
+          filename: mediaName,
+          contentType: _mediaContentType(mediaName),
+        ),
+      );
+    }
+    final response = await http.Response.fromStream(
+      await _client.send(request),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<void> deletePost(int postId) async {
+    _mapFromResponse(
+      await _client.delete(
+        Uri.parse('$baseUrl/posts/$postId'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> setPostAudience(
+    int postId,
+    String audience,
+  ) async {
+    final response = await _client.put(
+      Uri.parse('$baseUrl/posts/$postId/audience'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'audience': audience}),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<Map<String, dynamic>> setPostPinned(int postId, bool pinned) async {
+    final response = await _client.put(
+      Uri.parse('$baseUrl/posts/$postId/pin'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'pinned': pinned}),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<Map<String, dynamic>> recordPostShare(int postId) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/posts/$postId/share'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  MediaType _mediaContentType(String filename) {
+    final extension = filename.split('.').last.toLowerCase();
+    return switch (extension) {
+      'jpg' || 'jpeg' => MediaType('image', 'jpeg'),
+      'png' => MediaType('image', 'png'),
+      'gif' => MediaType('image', 'gif'),
+      'webp' => MediaType('image', 'webp'),
+      'mp4' => MediaType('video', 'mp4'),
+      'm4v' => MediaType('video', 'x-m4v'),
+      'mov' => MediaType('video', 'quicktime'),
+      'webm' => MediaType('video', 'webm'),
+      _ => throw const ApiException('Choose a supported photo or video.'),
+    };
+  }
+
+  Future<Map<String, dynamic>> toggleLike(int postId) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/posts/$postId/like'),
+      headers: _authorizedHeaders(),
+    );
+    final decoded = _decodeResponse(response);
+    if (decoded is Map<String, dynamic>) return decoded;
+    throw const ApiException('The server returned an invalid like response.');
+  }
+
+  Future<Map<String, dynamic>> setPostReaction(
+    int postId,
+    String reaction,
+  ) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/posts/$postId/reaction'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'reaction': reaction}),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<Map<String, dynamic>> toggleSavedPost(int postId) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/posts/$postId/save'),
+      headers: _authorizedHeaders(),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<List<Map<String, dynamic>>> getComments(int postId) async {
+    final response = await _client.get(
+      Uri.parse('$baseUrl/posts/$postId/comments'),
+      headers: _authorizedHeaders(),
+    );
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic> || decoded['comments'] is! List) {
+      throw const ApiException('The server returned invalid comments.');
+    }
+    return (decoded['comments'] as List)
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> addComment(int postId, String content) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/posts/$postId/comments'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'content': content}),
+    );
+    final decoded = _decodeResponse(response);
+    if (decoded is Map<String, dynamic>) return decoded;
+    throw const ApiException(
+      'The server returned an invalid comment response.',
+    );
+  }
+
+  Future<Map<String, dynamic>> updateComment(
+    int commentId,
+    String content,
+  ) async {
+    final response = await _client.put(
+      Uri.parse('$baseUrl/comments/$commentId'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'content': content}),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<Map<String, dynamic>> deleteComment(int commentId) async {
+    return _mapFromResponse(
+      await _client.delete(
+        Uri.parse('$baseUrl/comments/$commentId'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getActiveLiveBroadcasts() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/live/active'),
+        headers: _authorizedHeaders(),
+      ),
+      'broadcasts',
+    );
+  }
+
+  Future<Map<String, dynamic>> startLiveBroadcast({
+    String title = 'Deng Link Live',
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/live/start'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'title': title}),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getLiveComments(int broadcastId) async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/live/$broadcastId/comments'),
+        headers: _authorizedHeaders(),
+      ),
+      'comments',
+    );
+  }
+
+  Future<Map<String, dynamic>> addLiveComment(
+    int broadcastId,
+    String content,
+  ) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/live/$broadcastId/comments'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'content': content}),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> endLiveBroadcast({
+    required int broadcastId,
+    required String content,
+    Uint8List? replayBytes,
+    String? replayName,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('$baseUrl/live/$broadcastId/end'),
+    )..headers.addAll(_authorizedHeaders());
+    if (content.trim().isNotEmpty) request.fields['content'] = content.trim();
+    if (replayBytes != null) {
+      if (replayName == null || replayName.isEmpty) {
+        throw const ApiException('The live replay has no filename.');
+      }
+      request.files.add(
+        http.MultipartFile.fromBytes(
+          'replay',
+          replayBytes,
+          filename: replayName,
+          contentType: _mediaContentType(replayName),
+        ),
+      );
+    }
+    final streamedResponse = await _client.send(request);
+    return _mapFromResponse(await http.Response.fromStream(streamedResponse));
+  }
+
+  Future<List<Map<String, dynamic>>> getUsers({String search = ''}) async {
+    final uri = Uri.parse('$baseUrl/users').replace(
+      queryParameters: search.trim().isEmpty ? null : {'search': search.trim()},
+    );
+    return _listFromResponse(
+      await _client.get(uri, headers: _authorizedHeaders()),
+      'users',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getConnectionSuggestions() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/connections/suggestions'),
+        headers: _authorizedHeaders(),
+      ),
+      'users',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getFriends() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/friends'),
+        headers: _authorizedHeaders(),
+      ),
+      'friends',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getConversations() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/messages/conversations'),
+        headers: _authorizedHeaders(),
+      ),
+      'conversations',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getFriendRequests() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/connections/requests'),
+        headers: _authorizedHeaders(),
+      ),
+      'requests',
+    );
+  }
+
+  Future<Map<String, dynamic>> sendFriendRequest(int userId) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/connections/request/$userId'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> acceptFriendRequest(int requestId) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/connections/accept/$requestId'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> declineFriendRequest(int requestId) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/connections/decline/$requestId'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> removeFriend(int friendId) async {
+    return _mapFromResponse(
+      await _client.delete(
+        Uri.parse('$baseUrl/friends/$friendId'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getMessages(int otherUserId) async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/messages/$otherUserId'),
+        headers: _authorizedHeaders(),
+      ),
+      'messages',
+    );
+  }
+
+  Future<int> getUnreadMessageCount() async {
+    final response = await _client.get(
+      Uri.parse('$baseUrl/messages/unread-count'),
+      headers: _authorizedHeaders(),
+    );
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic> || decoded['unread_count'] is! int) {
+      throw const ApiException('The server returned an invalid unread count.');
+    }
+    return decoded['unread_count'] as int;
+  }
+
+  Future<Map<String, dynamic>> getNotifications() async {
+    return _mapFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/notifications'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<void> markNotificationsRead() async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/notifications/read'),
+      headers: _authorizedHeaders(),
+    );
+    _decodeResponse(response);
+  }
+
+  Future<void> markMessagesRead(int otherUserId) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/messages/$otherUserId/read'),
+      headers: _authorizedHeaders(),
+    );
+    _decodeResponse(response);
+  }
+
+  Future<int?> getConversationTimer(int otherUserId) async {
+    final response = await _client.get(
+      Uri.parse('$baseUrl/messages/$otherUserId/timer'),
+      headers: _authorizedHeaders(),
+    );
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic>) {
+      throw const ApiException('The server returned invalid chat settings.');
+    }
+    final duration = decoded['duration_seconds'];
+    if (duration == null) return null;
+    if (duration is! int) {
+      throw const ApiException('The server returned invalid chat settings.');
+    }
+    return duration;
+  }
+
+  Future<int?> updateConversationTimer(
+    int otherUserId,
+    int? durationSeconds,
+  ) async {
+    final response = await _client.put(
+      Uri.parse('$baseUrl/messages/$otherUserId/timer'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'duration_seconds': durationSeconds}),
+    );
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic>) {
+      throw const ApiException('The server returned invalid chat settings.');
+    }
+    final duration = decoded['duration_seconds'];
+    if (duration == null) return null;
+    if (duration is! int) {
+      throw const ApiException('The server returned invalid chat settings.');
+    }
+    return duration;
+  }
+
+  Future<Map<String, dynamic>> deleteMessage(
+    int messageId, {
+    String action = 'unsend',
+  }) async {
+    if (!const {'unsend', 'delete_for_me'}.contains(action)) {
+      throw const ApiException('Choose a valid message deletion option.');
+    }
+    return _mapFromResponse(
+      await _client.delete(
+        Uri.parse('$baseUrl/messages/$messageId')
+            .replace(queryParameters: {'action': action}),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getAdminVerificationRequests() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/admin/verification-requests?status=pending'),
+        headers: _authorizedHeaders(),
+      ),
+      'requests',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getAdminUsers({String search = ''}) async {
+    final uri = Uri.parse('$baseUrl/admin/users').replace(
+      queryParameters: search.trim().isEmpty ? null : {'search': search.trim()},
+    );
+    return _listFromResponse(
+      await _client.get(uri, headers: _authorizedHeaders()),
+      'users',
+    );
+  }
+
+  Future<Map<String, dynamic>> updateAdminUserStatus(
+    int userId, {
+    bool? isVerified,
+    bool? isSuspended,
+    bool? isAdmin,
+  }) async {
+    if (isVerified == null && isSuspended == null && isAdmin == null) {
+      throw const ApiException('Choose an account status to update.');
+    }
+    final status = <String, dynamic>{};
+    if (isVerified != null) status['is_verified'] = isVerified;
+    if (isSuspended != null) status['is_suspended'] = isSuspended;
+    if (isAdmin != null) status['is_admin'] = isAdmin;
+    return _mapFromResponse(
+      await _client.put(
+        Uri.parse('$baseUrl/admin/users/$userId/status'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode(status),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> decideVerificationRequest(
+    int requestId,
+    String decision,
+  ) async {
+    if (!const {'approved', 'declined'}.contains(decision)) {
+      throw const ApiException('Choose an approved or declined decision.');
+    }
+    return _mapFromResponse(
+      await _client.put(
+        Uri.parse('$baseUrl/admin/verification-requests/$requestId'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'status': decision}),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getAdminAuditMessages() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/admin/audit-messages?limit=500'),
+        headers: _authorizedHeaders(),
+      ),
+      'messages',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getCallIceServers() async {
+    final response = await _client.get(
+      Uri.parse('$baseUrl/calls/ice-servers'),
+      headers: _authorizedHeaders(),
+    );
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic> || decoded['ice_servers'] is! List) {
+      throw const ApiException('The server returned invalid call settings.');
+    }
+    return (decoded['ice_servers'] as List)
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> sendMessage(int toUserId, String content) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/messages'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'to_user_id': toUserId, 'content': content}),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<Map<String, dynamic>> sendVoiceMessage(
+    int toUserId,
+    Uint8List audioBytes,
+  ) async {
+    final request =
+        http.MultipartRequest('POST', Uri.parse('$baseUrl/messages/voice'))
+          ..headers.addAll(_authorizedHeaders())
+          ..fields['to_user_id'] = '$toUserId'
+          ..files.add(
+            http.MultipartFile.fromBytes(
+              'audio',
+              audioBytes,
+              filename: 'voice_note.wav',
+              contentType: MediaType('audio', 'wav'),
+            ),
+          );
+    final streamedResponse = await _client.send(request);
+    return _mapFromResponse(await http.Response.fromStream(streamedResponse));
+  }
+
+  Future<Map<String, dynamic>> updateMe({
+    String? fullName,
+    String? phoneOrEmail,
+    String? residence,
+    String? education,
+    String? workplace,
+    String? dob,
+    String? bio,
+    String? currentPassword,
+    String? password,
+    String? postVisibility,
+    bool? showOnline,
+    bool? darkMode,
+  }) async {
+    final request = http.MultipartRequest('PUT', Uri.parse('$baseUrl/me'))
+      ..headers.addAll(_authorizedHeaders());
+    final fields = <String, String?>{
+      'full_name': fullName,
+      'phone_or_email': phoneOrEmail,
+      'residence': residence,
+      'education': education,
+      'workplace': workplace,
+      'dob': dob,
+      'bio': bio,
+      'current_password': currentPassword,
+      'password': password,
+      'post_visibility': postVisibility,
+      'show_online': showOnline?.toString(),
+      'dark_mode': darkMode?.toString(),
+    };
+    request.fields.addAll({
+      for (final entry in fields.entries)
+        if (entry.value != null) entry.key: entry.value!,
+    });
+    final streamedResponse = await _client.send(request);
+    return _mapFromResponse(await http.Response.fromStream(streamedResponse));
+  }
+
+  Future<Map<String, dynamic>> getUserSettings() async {
+    final response = await _client.get(
+      Uri.parse('$baseUrl/me/settings'),
+      headers: _authorizedHeaders(),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<Map<String, dynamic>> updateUserSettings(
+    Map<String, dynamic> settings,
+  ) async {
+    final response = await _client.put(
+      Uri.parse('$baseUrl/me/settings'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'settings': settings}),
+    );
+    final result = _mapFromResponse(response);
+    final saved = result['settings'];
+    if (saved is! Map<String, dynamic>) {
+      throw const ApiException('The server returned invalid settings.');
+    }
+    return saved;
+  }
+
+  Future<Map<String, dynamic>> requestVerification(String reason) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/me/verification'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'reason': reason}),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<List<Map<String, dynamic>>> getSessions() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/me/sessions'),
+        headers: _authorizedHeaders(),
+      ),
+      'sessions',
+    );
+  }
+
+  Future<void> revokeSession(String sessionId) async {
+    final response = await _client.delete(
+      Uri.parse('$baseUrl/me/sessions/${Uri.encodeComponent(sessionId)}'),
+      headers: _authorizedHeaders(),
+    );
+    _decodeResponse(response);
+  }
+
+  Future<Map<String, dynamic>> submitContentReport({
+    required String contentType,
+    required String contentId,
+    required String reason,
+    String? details,
+  }) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/reports'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'content_type': contentType,
+        'content_id': contentId,
+        'reason': reason,
+        'details': details,
+      }),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<List<Map<String, dynamic>>> getUserHistory() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/me/history'),
+        headers: _authorizedHeaders(),
+      ),
+      'history',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getSecurityAlerts() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/me/security-alerts'),
+        headers: _authorizedHeaders(),
+      ),
+      'alerts',
+    );
+  }
+
+  Future<void> recordActivity({
+    required String activityType,
+    required String detail,
+  }) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/me/history'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'activity_type': activityType, 'detail': detail}),
+    );
+    _decodeResponse(response);
+  }
+
+  Future<Map<String, dynamic>> getCreatorDashboard() async {
+    final response = await _client.get(
+      Uri.parse('$baseUrl/me/creator-dashboard'),
+      headers: _authorizedHeaders(),
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<List<Map<String, dynamic>>> getAdminSupportTickets() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/admin/support-tickets'),
+        headers: _authorizedHeaders(),
+      ),
+      'tickets',
+    );
+  }
+
+  Future<Map<String, dynamic>> replyToSupportTicket(
+    int ticketId, {
+    String? reply,
+    required bool resolved,
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/admin/support-tickets/$ticketId/reply'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'reply': reply, 'resolved': resolved}),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> getWallet() async {
+    return _mapFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/wallet'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> savePayoutMethod({
+    required String provider,
+    required String accountName,
+    required String accountReference,
+  }) async {
+    return _mapFromResponse(
+      await _client.put(
+        Uri.parse('$baseUrl/wallet/payout-method'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'provider': provider,
+          'account_name': accountName,
+          'account_reference': accountReference,
+        }),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> uploadPhotos({
+    Uint8List? profilePhoto,
+    String? profilePhotoName,
+    Uint8List? coverPhoto,
+    String? coverPhotoName,
+  }) async {
+    if (profilePhoto == null && coverPhoto == null) {
+      throw const ApiException('Select a profile or cover photo to upload.');
+    }
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('$baseUrl/me/photos'),
+    )..headers.addAll(_authorizedHeaders());
+    if (profilePhoto != null) {
+      request.files.add(
+        await _imageFile(
+          field: 'profile_photo',
+          bytes: profilePhoto,
+          filename: profilePhotoName,
+        ),
+      );
+    }
+    if (coverPhoto != null) {
+      request.files.add(
+        await _imageFile(
+          field: 'cover_photo',
+          bytes: coverPhoto,
+          filename: coverPhotoName,
+        ),
+      );
+    }
+    final streamedResponse = await _client.send(request);
+    return _mapFromResponse(await http.Response.fromStream(streamedResponse));
+  }
+
+  Future<http.MultipartFile> _imageFile({
+    required String field,
+    required Uint8List bytes,
+    required String? filename,
+  }) async {
+    if (filename == null || filename.isEmpty) {
+      throw const ApiException('The selected photo has no filename.');
+    }
+    final compressed = await _compressImage(bytes, filename);
+    return http.MultipartFile.fromBytes(
+      field,
+      compressed.$1,
+      filename: compressed.$2,
+      contentType: MediaType('image', 'jpeg'),
+    );
+  }
+
+  Future<(Uint8List, String)> _compressImage(
+    Uint8List bytes,
+    String filename,
+  ) async {
+    final extension = filename.split('.').last.toLowerCase();
+    if (!const {'jpg', 'jpeg', 'png', 'gif', 'webp'}.contains(extension)) {
+      throw const ApiException('Choose a supported image format.');
+    }
+    try {
+      final decoded = image.decodeImage(bytes);
+      if (decoded == null) {
+        throw const ApiException('The selected file is not a valid image.');
+      }
+      final oriented = image.bakeOrientation(decoded);
+      final compressed = oriented.width > 1600
+          ? image.copyResize(oriented, width: 1600)
+          : oriented;
+      return (
+        Uint8List.fromList(image.encodeJpg(compressed, quality: 82)),
+        '${filename.substring(0, filename.lastIndexOf('.'))}.jpg',
+      );
+    } on ApiException {
+      rethrow;
+    } catch (error) {
+      throw ApiException('Unable to decode the selected image: $error');
+    }
+  }
+
+  Future<Map<String, dynamic>> submitSupportRequest({
+    required String contact,
+    required String subject,
+    required String message,
+  }) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/support/tickets'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'contact': contact,
+        'subject': subject,
+        'message': message,
+      }),
+    );
+    return _mapFromResponse(response);
+  }
+
+  List<Map<String, dynamic>> _listFromResponse(
+    http.Response response,
+    String key,
+  ) {
+    final decoded = _decodeResponse(response);
+    if (decoded is! Map<String, dynamic> || decoded[key] is! List) {
+      throw const ApiException('The server returned an invalid list response.');
+    }
+    return (decoded[key] as List).whereType<Map<String, dynamic>>().toList();
+  }
+
+  Map<String, dynamic> _mapFromResponse(http.Response response) {
+    final decoded = _decodeResponse(response);
+    if (decoded is Map<String, dynamic>) return decoded;
+    throw const ApiException('The server returned an invalid response.');
+  }
+
+  Future<void> connectWebSocket(Map<String, dynamic> profile) async {
+    final token = _token;
+    final userId = profile['id'];
+    if (token == null || userId == null) {
+      throw const ApiException('Sign in before connecting to live updates.');
+    }
+
+    _shouldReconnect = false;
+    await _closeWebSocket();
+    _socketUserId = '$userId';
+    _shouldReconnect = true;
+    try {
+      await _openWebSocket();
+    } catch (_) {
+      _scheduleReconnect();
+      rethrow;
+    }
+  }
+
+  Future<void> _openWebSocket() async {
+    final token = _token;
+    final userId = _socketUserId;
+    if (token == null || userId == null || !_shouldReconnect) return;
+    final baseUri = Uri.parse(baseUrl);
+    final uri = baseUri.replace(
+      scheme: baseUri.scheme == 'https' ? 'wss' : 'ws',
+      path: '/ws/$userId',
+      queryParameters: {'token': token},
+    );
+    final channel = WebSocketChannel.connect(uri);
+    _channel = channel;
+    try {
+      await channel.ready;
+    } catch (error) {
+      if (identical(_channel, channel)) _channel = null;
+      _events.add({'type': 'connection_error', 'detail': error.toString()});
+      await channel.sink.close();
+      _scheduleReconnect();
+      rethrow;
+    }
+    _reconnectAttempts = 0;
+    _socketSubscription = channel.stream.listen(
+      _handleSocketEvent,
+      onError: (Object error, StackTrace stackTrace) {
+        _events.add({'type': 'connection_error', 'detail': error.toString()});
+        _scheduleReconnect();
+      },
+      onDone: () {
+        if (!identical(_channel, channel)) return;
+        _channel = null;
+        _socketSubscription = null;
+        _events.add({'type': 'connection', 'connected': false});
+        _scheduleReconnect();
+      },
+    );
+    _events.add({'type': 'connection', 'connected': true});
+  }
+
+  void _scheduleReconnect() {
+    if (!_shouldReconnect ||
+        _token == null ||
+        _socketUserId == null ||
+        _reconnectTimer?.isActive == true) {
+      return;
+    }
+    final delaySeconds = _reconnectAttempts >= 5 ? 30 : 1 << _reconnectAttempts;
+    _reconnectAttempts++;
+    _reconnectTimer = Timer(Duration(seconds: delaySeconds), () {
+      unawaited(_retryWebSocket());
+    });
+  }
+
+  Future<void> _retryWebSocket() async {
+    await _closeWebSocket();
+    try {
+      await _openWebSocket();
+    } on Object catch (error) {
+      debugPrint('WebSocket reconnect failed: $error');
+    }
+  }
+
+  void _handleSocketEvent(dynamic event) {
+    try {
+      final decoded = jsonDecode(event as String);
+      if (decoded is Map<String, dynamic>) {
+        _events.add(decoded);
+      }
+    } on FormatException {
+      _events.add({
+        'type': 'connection_error',
+        'detail': 'The server sent an unreadable live update.',
+      });
+    } on TypeError {
+      _events.add({
+        'type': 'connection_error',
+        'detail': 'The server sent an unsupported live update.',
+      });
+    }
+  }
+
+  Future<void> _closeWebSocket() async {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    await _socketSubscription?.cancel();
+    _socketSubscription = null;
+    final channel = _channel;
+    _channel = null;
+    await channel?.sink.close();
+  }
+
+  Future<void> logOut() async {
+    _shouldReconnect = false;
+    _socketUserId = null;
+    await _closeWebSocket();
+    final token = _token;
+    if (token != null) {
+      try {
+        await _client.post(
+          Uri.parse('$baseUrl/me/logout'),
+          headers: {'Authorization': 'Bearer $token'},
+        );
+      } on Object catch (error) {
+        debugPrint('Server logout failed: $error');
+      }
+    }
+    _token = null;
+  }
+
+  void sendSocketEvent(Map<String, dynamic> event) {
+    final channel = _channel;
+    if (channel == null) {
+      throw const ApiException('Live connection is unavailable.');
+    }
+    channel.sink.add(jsonEncode(event));
+  }
+
+  Future<void> dispose() async {
+    await logOut();
+    await _events.close();
+    _client.close();
+  }
+}

@@ -1,0 +1,585 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+
+import '../services/api_service.dart';
+import '../widgets/responsive_app_frame.dart';
+
+class CallScreen extends StatefulWidget {
+  const CallScreen({
+    required this.api,
+    required this.otherUserId,
+    required this.otherUserName,
+    required this.callId,
+    required this.isVideo,
+    required this.isIncoming,
+    this.initialSignal,
+    this.initialCandidates = const [],
+    this.onSignalingReady,
+    super.key,
+  });
+
+  final ApiService api;
+  final int otherUserId;
+  final String otherUserName;
+  final String callId;
+  final bool isVideo;
+  final bool isIncoming;
+  final Map<String, dynamic>? initialSignal;
+  final List<Map<String, dynamic>> initialCandidates;
+  final VoidCallback? onSignalingReady;
+
+  @override
+  State<CallScreen> createState() => _CallScreenState();
+}
+
+class _CallScreenState extends State<CallScreen> {
+  late final StreamSubscription<Map<String, dynamic>> _subscription;
+  final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
+  final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
+  final List<RTCIceCandidate> _pendingCandidates = [];
+  final Set<String> _candidateKeys = {};
+  Timer? _durationTimer;
+  Timer? _ringTimer;
+  RTCPeerConnection? _peerConnection;
+  MediaStream? _localStream;
+  MediaStream? _remoteStream;
+  Duration _duration = Duration.zero;
+  bool _localRendererInitialized = false;
+  bool _remoteRendererInitialized = false;
+  bool _remoteDescriptionSet = false;
+  bool _connected = false;
+  bool _muted = false;
+  bool _speaker = false;
+  bool _cameraEnabled = true;
+  bool _ended = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _subscription = widget.api.events.listen(_handleEvent);
+    widget.onSignalingReady?.call();
+    unawaited(_prepareCall());
+  }
+
+  @override
+  void dispose() {
+    _subscription.cancel();
+    _durationTimer?.cancel();
+    _ringTimer?.cancel();
+    unawaited(_releaseMedia(disposeRenderers: true));
+    super.dispose();
+  }
+
+  Future<void> _prepareCall() async {
+    try {
+      await _localRenderer.initialize();
+      _localRendererInitialized = true;
+      await _remoteRenderer.initialize();
+      _remoteRendererInitialized = true;
+      if (!mounted || _ended) {
+        await _releaseMedia(disposeRenderers: true);
+        return;
+      }
+      final stream = await navigator.mediaDevices.getUserMedia({
+        'audio': true,
+        'video': widget.isVideo
+            ? {
+                'facingMode': 'user',
+                'width': {'ideal': 1280},
+                'height': {'ideal': 720},
+              }
+            : false,
+      });
+      if (!mounted || _ended) {
+        await stream.dispose();
+        return;
+      }
+      _localStream = stream;
+      if (widget.isVideo) _localRenderer.srcObject = stream;
+
+      final connection = await createPeerConnection({
+        'iceServers': await widget.api.getRtcIceServers(),
+        'sdpSemantics': 'unified-plan',
+      });
+      if (!mounted || _ended) {
+        await connection.close();
+        if (identical(_localStream, stream)) {
+          _localStream = null;
+          await stream.dispose();
+        }
+        return;
+      }
+      _peerConnection = connection;
+      for (final track in stream.getTracks()) {
+        connection.addTrack(track, stream);
+      }
+      connection.onIceCandidate = _sendIceCandidate;
+      connection.onTrack = _handleRemoteTrack;
+      connection.onConnectionState = _handleConnectionState;
+      connection.onIceConnectionState = (state) {
+        if (state.toString().toLowerCase().contains('failed')) {
+          _showError(
+            'Could not connect the call. A TURN server may be required on this network.',
+          );
+        }
+      };
+
+      final initialSignal = widget.initialSignal;
+      if (widget.isIncoming) {
+        if (initialSignal == null) {
+          throw const ApiException('The incoming call offer was lost.');
+        }
+        for (final candidate
+            in widget.initialCandidates
+                .map(_candidateFromSignal)
+                .whereType<RTCIceCandidate>()) {
+          if (_rememberCandidate(candidate)) {
+            _pendingCandidates.add(candidate);
+          }
+        }
+        await _acceptOffer(initialSignal);
+      } else {
+        await _createOffer();
+        _ringTimer = Timer(const Duration(seconds: 45), () {
+          if (_connected || _ended || !mounted) return;
+          _showError('No answer. Please try calling again.');
+          setState(() => _ended = true);
+          _sendSignal('hangup');
+        });
+      }
+    } catch (error) {
+      await _releaseMedia();
+      if (!_ended) {
+        _showError(error is ApiException ? error.message : '$error');
+      }
+    }
+  }
+
+  Future<void> _createOffer() async {
+    final connection = _peerConnection!;
+    final offer = await connection.createOffer();
+    await connection.setLocalDescription(offer);
+    _sendSignal('offer', sdp: offer.sdp);
+  }
+
+  Future<void> _acceptOffer(Map<String, dynamic> signal) async {
+    final sdp = signal['sdp'];
+    if (sdp is! String || sdp.isEmpty) {
+      throw const ApiException('The incoming call did not include media data.');
+    }
+    await _peerConnection!.setRemoteDescription(
+      RTCSessionDescription(sdp, 'offer'),
+    );
+    _remoteDescriptionSet = true;
+    await _applyPendingCandidates();
+    final answer = await _peerConnection!.createAnswer();
+    await _peerConnection!.setLocalDescription(answer);
+    _sendSignal('answer', sdp: answer.sdp);
+  }
+
+  Future<void> _handleSignal(Map<String, dynamic> event) async {
+    final connection = _peerConnection;
+    try {
+      if (event['action'] == 'reject' ||
+          event['action'] == 'busy' ||
+          event['action'] == 'hangup') {
+        _ringTimer?.cancel();
+        await _releaseMedia();
+        if (mounted) setState(() => _ended = true);
+        return;
+      }
+      if (event['action'] == 'ice_candidate') {
+        final iceCandidate = _candidateFromSignal(event);
+        if (iceCandidate == null || !_rememberCandidate(iceCandidate)) return;
+        if (connection == null || !_remoteDescriptionSet) {
+          _pendingCandidates.add(iceCandidate);
+        } else {
+          await connection.addCandidate(iceCandidate);
+        }
+        return;
+      }
+      if (connection == null) return;
+      if (event['action'] == 'answer') {
+        final sdp = event['sdp'];
+        if (sdp is! String || sdp.isEmpty) {
+          throw const ApiException('The answer did not include media data.');
+        }
+        await connection.setRemoteDescription(
+          RTCSessionDescription(sdp, 'answer'),
+        );
+        _remoteDescriptionSet = true;
+        await _applyPendingCandidates();
+      }
+    } catch (error) {
+      _showError('Call setup failed: $error');
+    }
+  }
+
+  RTCIceCandidate? _candidateFromSignal(Map<String, dynamic> signal) {
+    final candidate = signal['candidate'];
+    if (candidate is! String || candidate.isEmpty) return null;
+    final mid = signal['sdp_mid'];
+    final lineIndex = signal['sdp_mline_index'];
+    return RTCIceCandidate(
+      candidate,
+      mid is String ? mid : null,
+      lineIndex is num ? lineIndex.toInt() : null,
+    );
+  }
+
+  bool _rememberCandidate(RTCIceCandidate candidate) {
+    final key =
+        '${candidate.candidate}|${candidate.sdpMid}|${candidate.sdpMLineIndex}';
+    return _candidateKeys.add(key);
+  }
+
+  void _handleEvent(Map<String, dynamic> event) {
+    if (event['type'] != 'call_signal' ||
+        event['call_id'] != widget.callId ||
+        event['sender_id'] != widget.otherUserId) {
+      return;
+    }
+    unawaited(_handleSignal(event));
+  }
+
+  void _sendIceCandidate(RTCIceCandidate candidate) {
+    final value = candidate.candidate;
+    if (value == null || value.isEmpty) return;
+    _sendSignal(
+      'ice_candidate',
+      candidate: value,
+      sdpMid: candidate.sdpMid,
+      sdpMlineIndex: candidate.sdpMLineIndex,
+    );
+  }
+
+  void _sendSignal(
+    String action, {
+    String? sdp,
+    String? candidate,
+    String? sdpMid,
+    int? sdpMlineIndex,
+  }) {
+    try {
+      final event = <String, dynamic>{
+        'type': 'call_signal',
+        'action': action,
+        'call_id': widget.callId,
+        'call_type': widget.isVideo ? 'video' : 'audio',
+        'to_user_id': widget.otherUserId,
+      };
+      if (sdp != null) event['sdp'] = sdp;
+      if (candidate != null) event['candidate'] = candidate;
+      if (sdpMid != null) event['sdp_mid'] = sdpMid;
+      if (sdpMlineIndex != null) event['sdp_mline_index'] = sdpMlineIndex;
+      widget.api.sendSocketEvent(event);
+    } catch (error) {
+      _showError(error.toString());
+    }
+  }
+
+  Future<void> _applyPendingCandidates() async {
+    final connection = _peerConnection;
+    if (connection == null) return;
+    for (final candidate in _pendingCandidates) {
+      await connection.addCandidate(candidate);
+    }
+    _pendingCandidates.clear();
+  }
+
+  void _handleRemoteTrack(RTCTrackEvent event) {
+    final stream = event.streams.isNotEmpty
+        ? event.streams.first
+        : _remoteStream;
+    if (stream == null) return;
+    _remoteStream = stream;
+    if (widget.isVideo && _remoteRendererInitialized) {
+      _remoteRenderer.srcObject = stream;
+    }
+  }
+
+  void _handleConnectionState(RTCPeerConnectionState state) {
+    if (state.toString().toLowerCase().contains('connected')) {
+      _ringTimer?.cancel();
+      _startCallTimer();
+    } else if (state.toString().toLowerCase().contains('failed')) {
+      _showError(
+        'Could not connect the call. A TURN server may be required on this network.',
+      );
+    }
+  }
+
+  void _startCallTimer() {
+    if (_connected || !mounted) return;
+    setState(() => _connected = true);
+    _durationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() => _duration += const Duration(seconds: 1));
+    });
+  }
+
+  void _showError(String message) {
+    if (mounted) setState(() => _error = message);
+  }
+
+  String get _status {
+    if (_ended) return 'Call ended';
+    if (_connected) {
+      final minutes = _duration.inMinutes.toString().padLeft(2, '0');
+      final seconds = (_duration.inSeconds % 60).toString().padLeft(2, '0');
+      return '$minutes:$seconds';
+    }
+    return widget.isIncoming ? 'Connecting...' : 'Calling...';
+  }
+
+  Future<void> _toggleMute() async {
+    final muted = !_muted;
+    for (final track
+        in _localStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+      track.enabled = !muted;
+    }
+    if (mounted) setState(() => _muted = muted);
+  }
+
+  Future<void> _toggleCamera() async {
+    final enabled = !_cameraEnabled;
+    for (final track
+        in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
+      track.enabled = enabled;
+    }
+    if (mounted) setState(() => _cameraEnabled = enabled);
+  }
+
+  Future<void> _toggleSpeaker() async {
+    final enabled = !_speaker;
+    try {
+      await Helper.setSpeakerphoneOn(enabled);
+      if (mounted) setState(() => _speaker = enabled);
+    } catch (error) {
+      _showError('Could not change audio output: $error');
+    }
+  }
+
+  Future<void> _closeCall() async {
+    if (!_ended) {
+      _sendSignal(widget.isIncoming && !_connected ? 'reject' : 'hangup');
+    }
+    if (mounted) Navigator.pop(context);
+  }
+
+  Future<void> _releaseMedia({bool disposeRenderers = false}) async {
+    _ringTimer?.cancel();
+    _durationTimer?.cancel();
+    final connection = _peerConnection;
+    _peerConnection = null;
+    await connection?.close();
+    final localStream = _localStream;
+    _localStream = null;
+    final remoteStream = _remoteStream;
+    _remoteStream = null;
+    if (_localRendererInitialized && _localRenderer.srcObject == localStream) {
+      _localRenderer.srcObject = null;
+    }
+    if (_remoteRendererInitialized &&
+        _remoteRenderer.srcObject == remoteStream) {
+      _remoteRenderer.srcObject = null;
+    }
+    await localStream?.dispose();
+    await remoteStream?.dispose();
+    if (disposeRenderers) {
+      if (_localRendererInitialized) {
+        _localRendererInitialized = false;
+        await _localRenderer.dispose();
+      }
+      if (_remoteRendererInitialized) {
+        _remoteRendererInitialized = false;
+        await _remoteRenderer.dispose();
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ResponsiveAppFrame(
+      child: PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) unawaited(_closeCall());
+        },
+        child: Scaffold(
+          backgroundColor: const Color(0xFF111827),
+          appBar: AppBar(
+            backgroundColor: Colors.transparent,
+            foregroundColor: Colors.white,
+            title: Text(widget.isVideo ? 'Video call' : 'Audio call'),
+          ),
+          body: SafeArea(
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: widget.isVideo && _remoteRenderer.srcObject != null
+                      ? RTCVideoView(_remoteRenderer, mirror: false)
+                      : const ColoredBox(color: Color(0xFF111827)),
+                ),
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (!widget.isVideo || _remoteRenderer.srcObject == null)
+                        CircleAvatar(
+                          radius: 64,
+                          backgroundColor: Colors.white.withValues(alpha: 0.14),
+                          child: Text(
+                            widget.otherUserName.isEmpty
+                                ? '?'
+                                : widget.otherUserName[0].toUpperCase(),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 44,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      const SizedBox(height: 22),
+                      Text(
+                        widget.otherUserName,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 24,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _status,
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.76),
+                        ),
+                      ),
+                      if (!_connected && !_ended && _error == null) ...[
+                        const SizedBox(height: 12),
+                        const CircularProgressIndicator(color: Colors.white),
+                      ],
+                      if (_error != null) ...[
+                        const SizedBox(height: 16),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 28),
+                          child: Text(
+                            _error!,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: Colors.redAccent),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (widget.isVideo && _localRenderer.srcObject != null)
+                  Positioned(
+                    top: 16,
+                    right: 16,
+                    width: 112,
+                    height: 160,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: RTCVideoView(
+                        _localRenderer,
+                        mirror: true,
+                        objectFit:
+                            RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                      ),
+                    ),
+                  ),
+                Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        _CallControl(
+                          icon: _muted ? Icons.mic_off : Icons.mic,
+                          label: _muted ? 'Unmute' : 'Mute',
+                          selected: _muted,
+                          onTap: _toggleMute,
+                        ),
+                        if (widget.isVideo)
+                          _CallControl(
+                            icon: _cameraEnabled
+                                ? Icons.videocam
+                                : Icons.videocam_off,
+                            label: _cameraEnabled ? 'Camera' : 'Camera off',
+                            selected: !_cameraEnabled,
+                            onTap: _toggleCamera,
+                          )
+                        else if (!kIsWeb &&
+                            (defaultTargetPlatform == TargetPlatform.android ||
+                                defaultTargetPlatform == TargetPlatform.iOS))
+                          _CallControl(
+                            icon: _speaker
+                                ? Icons.volume_up
+                                : Icons.volume_down,
+                            label: 'Speaker',
+                            selected: _speaker,
+                            onTap: _toggleSpeaker,
+                          ),
+                        _CallControl(
+                          icon: Icons.call_end,
+                          label: 'End',
+                          background: const Color(0xFFE53935),
+                          onTap: _closeCall,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CallControl extends StatelessWidget {
+  const _CallControl({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.selected = false,
+    this.background,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool selected;
+  final Color? background;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton.filled(
+          onPressed: onTap,
+          style: IconButton.styleFrom(
+            backgroundColor:
+                background ?? (selected ? Colors.white : Colors.white24),
+            foregroundColor: selected && background == null
+                ? const Color(0xFF111827)
+                : Colors.white,
+            fixedSize: const Size(58, 58),
+          ),
+          icon: Icon(icon),
+        ),
+        const SizedBox(height: 6),
+        Text(label, style: const TextStyle(color: Colors.white)),
+      ],
+    );
+  }
+}
