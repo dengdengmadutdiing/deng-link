@@ -16,8 +16,9 @@ flutter pub get
 flutter run
 ```
 
-The app uses `https://onrender.com` as its default backend. WebSocket
-connections use `wss://onrender.com`.
+The app uses `https://deng-link-api.onrender.com` as its default backend.
+WebSocket connections derive the secure `wss://deng-link-api.onrender.com`
+address from that API URL and reconnect with periodic keep-alive messages.
 
 ## Backend configuration
 
@@ -43,6 +44,13 @@ credential provider rather than committed to the project.
 
 Profile and account information is saved through `PUT /me`; profile and cover
 photos use the authenticated multipart endpoint `POST /me/photos`.
+The Edit Profile sheet can add or update phone and email independently.
+
+Successful sign-ins and registrations save the auth token in
+`shared_preferences`. On launch, the app validates saved sessions with `GET /me`
+and opens the Link Stream when the session is valid; **Log Out** removes the
+saved token. The app also checks `GET /app-version` in the background without
+interrupting startup.
 
 The login screen's **Forgot password?** flow sends an expiring verification code
 to the registered email, exchanges the verified code for a short-lived reset
@@ -51,8 +59,9 @@ the user signs in again with the new password. Configure email delivery in the
 backend process using the settings above. Phone-based reset is unavailable until
 an SMS delivery provider is configured.
 
-On backend startup, the account matching the configured `FOUNDER_EMAIL` is
-promoted and verified. Public registration always creates a non-admin account.
+On backend startup, accounts matching `FOUNDER_EMAILS` or `FOUNDER_PHONES` are
+promoted to founder and verified; `/me` also ensures the authenticated founder
+account has those roles. Other public registrations are regular members.
 Startup clears admin flags without a current explicit grant in the admin action
 history; grants made through the founder-only controls remain active.
 
@@ -81,17 +90,19 @@ control.
   **Link Clips** are vertical video posts.
 - **Connections** is the people and requests area; **Link Chat** contains
   real-time conversations, voice notes, and calls.
-- **Link Hub** brings together Community Circles, a sample Juba Local Market,
+- **Link Hub** brings together Community Circles, real Juba Local Market listings,
   and **Saved Links**. Saved posts are stored in MySQL.
 - The top-left menu opens **My Chronicle**. Wallet, Help Desk, privacy policy,
   account export, and password-confirmed account deletion are available from
   Settings & Privacy.
 
-On startup, the backend adds Achol Kuol, Garang Mabior, and Nyibol Atem with
-sample Link Stream, Daily Moment, Link Clip, and chat content when the database
-has fewer than four users. These demo profiles are shown as active; when they are present, new
-registrations are connected to them so the feed, Connections, and Link Chat
-have content immediately.
+The backend no longer creates demo accounts or links new registrations to
+sample users. On the first startup after this update, legacy accounts using the
+`@denglink.demo` domain and their associated sample content are removed; real
+registered accounts are preserved.
+
+The GitHub Actions APK workflow publishes `DengLink-v1.1.apk` to the `latest`
+GitHub Release.
 
 ## Audio and video calls
 

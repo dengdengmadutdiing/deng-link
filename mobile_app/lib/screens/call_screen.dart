@@ -145,10 +145,7 @@ class _CallScreenState extends State<CallScreen> {
       } else {
         await _createOffer();
         _ringTimer = Timer(const Duration(seconds: 45), () {
-          if (_connected || _ended || !mounted) return;
-          _showError('No answer. Please try calling again.');
-          setState(() => _ended = true);
-          _sendSignal('hangup');
+          unawaited(_finishUnansweredCall());
         });
       }
     } catch (error) {
@@ -184,6 +181,18 @@ class _CallScreenState extends State<CallScreen> {
   Future<void> _handleSignal(Map<String, dynamic> event) async {
     final connection = _peerConnection;
     try {
+      if (_ended) return;
+      if (event['action'] == 'unavailable') {
+        _ringTimer?.cancel();
+        await _releaseMedia();
+        if (mounted) {
+          setState(() {
+            _ended = true;
+            _error = 'This person is unavailable right now.';
+          });
+        }
+        return;
+      }
       if (event['action'] == 'reject' ||
           event['action'] == 'busy' ||
           event['action'] == 'hangup') {
@@ -279,6 +288,19 @@ class _CallScreenState extends State<CallScreen> {
       widget.api.sendSocketEvent(event);
     } catch (error) {
       _showError(error.toString());
+    }
+  }
+
+  Future<void> _finishUnansweredCall() async {
+    if (_connected || _ended || !mounted) return;
+    _ended = true;
+    _sendSignal('hangup');
+    await _releaseMedia();
+    if (mounted) {
+      setState(() {
+        _ended = true;
+        _error = 'No answer. Please try calling again.';
+      });
     }
   }
 

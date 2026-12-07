@@ -25,6 +25,11 @@ from urllib.error import URLError
 from urllib.request import Request as UrlRequest, urlopen
 from uuid import uuid4
 
+if __package__:
+    from .app.config import FOUNDER_EMAILS, FOUNDER_PHONES
+else:
+    from app.config import FOUNDER_EMAILS, FOUNDER_PHONES
+
 import jwt
 import pymysql
 from fastapi import (
@@ -69,6 +74,15 @@ FOUNDER_EMAIL = os.getenv(
     "FOUNDER_EMAIL",
     "dengdengmadutdiing@gmail.com",
 ).strip().lower()
+FOUNDER_IDENTIFIERS = tuple(
+    sorted(
+        {
+            FOUNDER_EMAIL,
+            *(email.strip().lower() for email in FOUNDER_EMAILS),
+            *(phone.strip().lower() for phone in FOUNDER_PHONES),
+        }
+    )
+)
 FOUNDER_BOOTSTRAP_SECRET = os.getenv("FOUNDER_BOOTSTRAP_SECRET")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_POST_MEDIA_BYTES = 50 * 1024 * 1024
@@ -114,11 +128,13 @@ def add_column_if_missing(
 
 
 def synchronize_admin_roles(cursor: Any) -> None:
+    identifiers = FOUNDER_IDENTIFIERS
+    placeholders = ", ".join(["%s"] * len(identifiers))
     cursor.execute(
-        """
+        f"""
         UPDATE users AS u
         SET u.is_admin = FALSE
-        WHERE LOWER(TRIM(u.phone_or_email)) <> %s
+        WHERE LOWER(TRIM(u.phone_or_email)) NOT IN ({placeholders})
         AND NOT EXISTS (
             SELECT 1
             FROM deng_link_admin_actions AS a
@@ -133,16 +149,76 @@ def synchronize_admin_roles(cursor: Any) -> None:
               AND a.detail = 'is_admin=True'
         )
         """,
-        (FOUNDER_EMAIL,),
+        identifiers,
+    )
+    promote_founder_accounts(cursor)
+
+
+def promote_founder_accounts(cursor: Any, user_id: int | None = None) -> int:
+    identifiers = FOUNDER_IDENTIFIERS
+    placeholders = ", ".join(["%s"] * len(identifiers))
+    user_filter = " AND id = %s" if user_id is not None else ""
+    founder_match = " OR ".join(
+        f"LOWER(TRIM({column_name})) IN ({placeholders})"
+        for column_name in ("phone_or_email", "email", "phone")
+    )
+    parameters: tuple[Any, ...] = identifiers * 3
+    if user_id is not None:
+        parameters += (user_id,)
+    cursor.execute(
+        f"""
+        UPDATE users
+        SET role = 'founder', is_founder = TRUE,
+            is_admin = TRUE, is_verified = TRUE
+        WHERE ({founder_match}){user_filter}
+        """,
+        parameters,
+    )
+    return cursor.rowcount
+
+
+def ensure_user_contact_columns(cursor: Any) -> None:
+    cursor.execute("SHOW COLUMNS FROM `users`")
+    columns = {row[0] for row in cursor.fetchall()}
+    for column_name in ("email", "phone"):
+        if column_name not in columns:
+            add_column_if_missing(
+                cursor,
+                "users",
+                column_name,
+                "VARCHAR(255) NULL",
+            )
+            columns.add(column_name)
+
+    cursor.execute(
+        """
+        UPDATE users
+        SET email = LOWER(TRIM(phone_or_email))
+        WHERE email IS NULL AND phone_or_email LIKE '%@%'
+        """
     )
     cursor.execute(
         """
         UPDATE users
-        SET is_admin = TRUE, is_verified = TRUE
-        WHERE LOWER(TRIM(phone_or_email)) = %s
-        """,
-        (FOUNDER_EMAIL,),
+        SET phone = TRIM(phone_or_email)
+        WHERE phone IS NULL AND phone_or_email NOT LIKE '%@%'
+        """
     )
+
+    for column_name, index_name in (
+        ("email", "uq_users_email"),
+        ("phone", "uq_users_phone"),
+    ):
+        cursor.execute("SHOW INDEX FROM `users`")
+        unique_columns = {
+            row[4]
+            for row in cursor.fetchall()
+            if row[2] == index_name and row[1] == 0
+        }
+        if column_name not in unique_columns:
+            cursor.execute(
+                f"CREATE UNIQUE INDEX `{index_name}` ON `users` (`{column_name}`)"
+            )
 
 
 def ensure_message_columns(cursor: Any) -> None:
@@ -188,6 +264,155 @@ def ensure_message_columns(cursor: Any) -> None:
             )
 
 
+def ensure_notification_columns(cursor: Any) -> None:
+    cursor.execute("SHOW COLUMNS FROM `deng_link_notifications`")
+    columns = {row[0] for row in cursor.fetchall()}
+    for column_name, definition in (
+        ("id", "BIGINT UNSIGNED NOT NULL AUTO_INCREMENT UNIQUE"),
+        ("recipient_id", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),
+        ("actor_id", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),
+        ("event_type", "VARCHAR(40) NOT NULL DEFAULT 'notification'"),
+        ("target_id", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),
+        ("detail", "VARCHAR(500) NULL"),
+        ("created_at", "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP"),
+        ("read_at", "DATETIME NULL DEFAULT NULL"),
+    ):
+        if column_name not in columns:
+            add_column_if_missing(
+                cursor,
+                "deng_link_notifications",
+                column_name,
+                definition,
+            )
+            columns.add(column_name)
+
+
+def cleanup_demo_accounts(cursor: Any) -> None:
+    migration_key = "remove_seeded_demo_accounts_v1"
+    cursor.execute(
+        "SELECT migration_key FROM deng_link_migrations WHERE migration_key = %s",
+        (migration_key,),
+    )
+    if cursor.fetchone() is not None:
+        return
+
+    founder_placeholders = ", ".join(["%s"] * len(FOUNDER_IDENTIFIERS))
+    cursor.execute(
+        f"""
+        SELECT id FROM users
+        WHERE LOWER(TRIM(phone_or_email)) LIKE %s
+          AND LOWER(TRIM(phone_or_email)) NOT IN ({founder_placeholders})
+        """,
+        ("%@denglink.demo", *FOUNDER_IDENTIFIERS),
+    )
+    demo_user_ids = [int(row[0]) for row in cursor.fetchall()]
+
+    def delete_by_ids(table_name: str, column_name: str, ids: list[int]) -> None:
+        if not ids:
+            return
+        placeholders = ", ".join(["%s"] * len(ids))
+        cursor.execute(
+            f"DELETE FROM `{table_name}` WHERE `{column_name}` IN ({placeholders})",
+            ids,
+        )
+
+    if demo_user_ids:
+        user_placeholders = ", ".join(["%s"] * len(demo_user_ids))
+        cursor.execute(
+            f"SELECT id FROM deng_link_posts WHERE author_id IN ({user_placeholders})",
+            demo_user_ids,
+        )
+        demo_post_ids = [int(row[0]) for row in cursor.fetchall()]
+        for table_name in (
+            "deng_link_post_likes",
+            "deng_link_post_comments",
+            "deng_link_saved_posts",
+            "deng_link_post_tags",
+            "deng_link_post_views",
+            "deng_link_post_shares",
+        ):
+            delete_by_ids(table_name, "post_id", demo_post_ids)
+        delete_by_ids("deng_link_posts", "id", demo_post_ids)
+
+        cursor.execute(
+            f"""
+            SELECT id FROM deng_link_live_broadcasts
+            WHERE host_id IN ({user_placeholders})
+            """,
+            demo_user_ids,
+        )
+        demo_broadcast_ids = [int(row[0]) for row in cursor.fetchall()]
+        delete_by_ids("deng_link_live_comments", "broadcast_id", demo_broadcast_ids)
+        delete_by_ids("deng_link_live_broadcasts", "id", demo_broadcast_ids)
+
+        cursor.execute(
+            f"""
+            SELECT id FROM deng_link_community_events
+            WHERE host_id IN ({user_placeholders})
+            """,
+            demo_user_ids,
+        )
+        demo_event_ids = [int(row[0]) for row in cursor.fetchall()]
+        delete_by_ids("deng_link_event_rsvps", "event_id", demo_event_ids)
+        delete_by_ids("deng_link_community_events", "id", demo_event_ids)
+
+        cursor.execute(
+            f"""
+            SELECT id FROM deng_link_community_polls
+            WHERE creator_id IN ({user_placeholders})
+            """,
+            demo_user_ids,
+        )
+        demo_poll_ids = [int(row[0]) for row in cursor.fetchall()]
+        delete_by_ids("deng_link_poll_votes", "poll_id", demo_poll_ids)
+        delete_by_ids("deng_link_poll_options", "poll_id", demo_poll_ids)
+        delete_by_ids("deng_link_community_polls", "id", demo_poll_ids)
+
+        for table_name, column_name in (
+            ("deng_link_post_likes", "user_id"),
+            ("deng_link_post_comments", "author_id"),
+            ("deng_link_saved_posts", "user_id"),
+            ("deng_link_friendships", "requester_id"),
+            ("deng_link_friendships", "addressee_id"),
+            ("deng_link_messages", "sender_id"),
+            ("deng_link_messages", "recipient_id"),
+            ("deng_link_notifications", "recipient_id"),
+            ("deng_link_notifications", "actor_id"),
+            ("deng_link_conversation_settings", "user_low_id"),
+            ("deng_link_conversation_settings", "user_high_id"),
+            ("deng_link_conversation_settings", "updated_by"),
+            ("deng_link_post_tags", "tagged_user_id"),
+            ("deng_link_user_preferences", "user_id"),
+            ("deng_link_user_settings", "user_id"),
+            ("deng_link_verification_requests", "user_id"),
+            ("deng_link_admin_actions", "admin_id"),
+            ("deng_link_admin_actions", "target_user_id"),
+            ("deng_link_content_reports", "reporter_id"),
+            ("deng_link_sessions", "user_id"),
+            ("deng_link_password_resets", "user_id"),
+            ("deng_link_activity_history", "user_id"),
+            ("deng_link_security_alerts", "user_id"),
+            ("deng_link_support_messages", "user_id"),
+            ("support_tickets", "user_id"),
+            ("support_tickets", "replied_by"),
+            ("deng_link_post_views", "viewer_id"),
+            ("deng_link_post_shares", "user_id"),
+            ("deng_link_wallet_transactions", "user_id"),
+            ("deng_link_event_rsvps", "user_id"),
+            ("deng_link_market_listings", "author_id"),
+            ("deng_link_poll_votes", "user_id"),
+            ("deng_link_live_comments", "author_id"),
+        ):
+            delete_by_ids(table_name, column_name, demo_user_ids)
+        delete_by_ids("users", "id", demo_user_ids)
+        logger.info("Removed %s seeded demo accounts", len(demo_user_ids))
+
+    cursor.execute(
+        "INSERT IGNORE INTO deng_link_migrations (migration_key) VALUES (%s)",
+        (migration_key,),
+    )
+
+
 def initialize_database() -> None:
     connection = connect_to_mysql(database=None)
     try:
@@ -223,6 +448,8 @@ def initialize_database() -> None:
                     is_verified BOOLEAN NOT NULL DEFAULT FALSE,
                     is_suspended BOOLEAN NOT NULL DEFAULT FALSE,
                     is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+                    is_founder BOOLEAN NOT NULL DEFAULT FALSE,
+                    role VARCHAR(32) NOT NULL DEFAULT 'member',
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
@@ -714,7 +941,13 @@ def initialize_database() -> None:
                     cursor.execute(
                         f"ALTER TABLE `{table_name}` ADD COLUMN `{column_name}` {definition}"
                     )
-            for column_name in ("is_verified", "is_suspended", "is_admin"):
+            for column_name, definition in (
+                ("is_verified", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("is_suspended", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("is_admin", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("is_founder", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("role", "VARCHAR(32) NOT NULL DEFAULT 'member'"),
+            ):
                 cursor.execute(
                     """
                     SELECT COUNT(*) FROM information_schema.COLUMNS
@@ -726,7 +959,7 @@ def initialize_database() -> None:
                 if cursor.fetchone()[0] == 0:
                     cursor.execute(
                         f"ALTER TABLE users ADD COLUMN `{column_name}` "
-                        "BOOLEAN NOT NULL DEFAULT FALSE"
+                        f"{definition}"
                     )
             for column_name, definition in (
                 ("address", "VARCHAR(500) NULL"),
@@ -734,7 +967,9 @@ def initialize_database() -> None:
                 ("country", "VARCHAR(255) NULL"),
             ):
                 add_column_if_missing(cursor, "users", column_name, definition)
+            ensure_user_contact_columns(cursor)
             ensure_message_columns(cursor)
+            ensure_notification_columns(cursor)
             cursor.execute(
                 """
                 UPDATE deng_link_messages
@@ -796,142 +1031,9 @@ def initialize_database() -> None:
                 """
             )
         with connection.cursor() as cursor:
+            cleanup_demo_accounts(cursor)
             synchronize_admin_roles(cursor)
         connection.commit()
-    finally:
-        connection.close()
-    seed_demo_community()
-
-
-def seed_demo_community() -> None:
-    connection = connect_to_mysql()
-    demo_members = (
-        (
-            "Achol Kuol",
-            "achol.kuol@denglink.demo",
-            "Juba, South Sudan",
-            "University of Juba",
-            "Community storyteller",
-        ),
-        (
-            "Garang Mabior",
-            "garang.mabior@denglink.demo",
-            "Juba, South Sudan",
-            "Juba Technical Institute",
-            "Local entrepreneur",
-        ),
-        (
-            "Nyibol Atem",
-            "nyibol.atem@denglink.demo",
-            "Juba, South Sudan",
-            "University of Juba",
-            "Software developer",
-        ),
-    )
-    try:
-        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
-            cursor.execute("SELECT COUNT(*) AS user_count FROM users")
-            if cursor.fetchone()["user_count"] >= 4:
-                return
-
-            demo_ids: list[int] = []
-            for name, contact, residence, education, workplace in demo_members:
-                cursor.execute(
-                    """
-                    INSERT IGNORE INTO users
-                        (full_name, phone_or_email, password_hash, residence,
-                         education, workplace, is_online)
-                    VALUES (%s, %s, %s, %s, %s, %s, TRUE)
-                    """,
-                    (
-                        name,
-                        contact,
-                        password_context.hash(secrets.token_urlsafe(32)),
-                        residence,
-                        education,
-                        workplace,
-                    ),
-                )
-                cursor.execute("SELECT id FROM users WHERE phone_or_email = %s", (contact,))
-                demo_id = cursor.fetchone()["id"]
-                demo_ids.append(demo_id)
-                cursor.execute(
-                    "UPDATE users SET is_online = TRUE WHERE id = %s",
-                    (demo_id,),
-                )
-                cursor.execute(
-                    """
-                    INSERT INTO deng_link_user_preferences (user_id, show_online)
-                    VALUES (%s, TRUE)
-                    ON DUPLICATE KEY UPDATE show_online = TRUE
-                    """,
-                    (demo_id,),
-                )
-
-            cursor.execute("SELECT id, full_name FROM users")
-            user_names = {row["id"]: row["full_name"] for row in cursor.fetchall()}
-            all_user_ids = set(user_names)
-
-            welcome_content = {
-                "post": "Welcome to Link Stream — a place to share what matters and find your people.",
-                "story": "A little moment from Juba: sunshine, familiar faces, and a fresh start.",
-                "reel": "Link Clip from Juba: sharing ideas, culture, and everyday life.",
-            }
-            for demo_id in demo_ids:
-                for post_type, content in welcome_content.items():
-                    cursor.execute(
-                        """
-                        SELECT id FROM deng_link_posts
-                        WHERE author_id = %s AND post_type = %s AND content = %s
-                        LIMIT 1
-                        """,
-                        (demo_id, post_type, content),
-                    )
-                    if cursor.fetchone() is None:
-                        cursor.execute(
-                            """
-                            INSERT INTO deng_link_posts
-                                (author_id, content, post_type)
-                            VALUES (%s, %s, %s)
-                            """,
-                            (demo_id, content, post_type),
-                        )
-
-            for demo_id in demo_ids:
-                for other_id in all_user_ids - {demo_id}:
-                    cursor.execute(
-                        """
-                        SELECT id FROM deng_link_friendships
-                        WHERE (requester_id = %s AND addressee_id = %s)
-                           OR (requester_id = %s AND addressee_id = %s)
-                        LIMIT 1
-                        """,
-                        (demo_id, other_id, other_id, demo_id),
-                    )
-                    friendship = cursor.fetchone()
-                    if friendship is None:
-                        requester_id, addressee_id = sorted((demo_id, other_id))
-                        cursor.execute(
-                            """
-                            INSERT INTO deng_link_friendships
-                                (requester_id, addressee_id, status)
-                            VALUES (%s, %s, 'accepted')
-                            """,
-                            (requester_id, addressee_id),
-                        )
-                    else:
-                        cursor.execute(
-                            """
-                            UPDATE deng_link_friendships
-                            SET status = 'accepted'
-                            WHERE id = %s
-                            """,
-                            (friendship["id"],),
-                        )
-        connection.commit()
-    except pymysql.MySQLError:
-        connection.rollback()
-        raise
     finally:
         connection.close()
 
@@ -1038,12 +1140,34 @@ async def limit_auth_attempts(request: Request, call_next):
 
 class RegisterRequest(BaseModel):
     full_name: str = Field(min_length=1, max_length=255)
-    phone_or_email: str = Field(min_length=1, max_length=255)
+    phone_or_email: str | None = Field(default=None, max_length=255)
+    phone: str | None = Field(default=None, max_length=255)
+    email: str | None = Field(default=None, max_length=255)
     password: str = Field(min_length=8, max_length=128)
     dob: date | None = None
     address: str | None = Field(default=None, max_length=500)
     city: str | None = Field(default=None, max_length=255)
     country: str | None = Field(default=None, max_length=255)
+
+
+def resolve_registration_contacts(
+    payload: RegisterRequest,
+) -> tuple[str, str | None, str | None]:
+    phone_or_email = (payload.phone_or_email or "").strip()
+    phone = (payload.phone or "").strip()
+    email = (payload.email or "").strip().lower()
+    if phone_or_email:
+        if "@" in phone_or_email:
+            email = email or phone_or_email.lower()
+        else:
+            phone = phone or phone_or_email
+    if not phone and not email:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Provide a phone number or email address.",
+        )
+    identifier = phone_or_email or email or phone
+    return identifier, email or None, phone or None
 
 
 class SupportTicketReplyRequest(BaseModel):
@@ -1213,10 +1337,12 @@ def get_user_by_id(connection: pymysql.Connection, user_id: int) -> dict[str, An
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT id, full_name, phone_or_email, dob, address, city, country,
+            SELECT id, full_name, phone_or_email, email, phone,
+                   dob, address, city, country,
                    residence, education,
                    workplace, profile_photo, cover_photo, is_online,
-                   is_verified, is_suspended, is_admin, created_at,
+                   is_verified, is_suspended, is_admin, is_founder, role,
+                   created_at,
                    COALESCE((
                        SELECT post_visibility FROM deng_link_user_preferences
                        WHERE user_id = users.id
@@ -1254,6 +1380,7 @@ def profile_response(user: dict[str, Any]) -> dict[str, Any]:
     profile["is_verified"] = bool(profile["is_verified"])
     profile["is_suspended"] = bool(profile["is_suspended"])
     profile["is_admin"] = bool(profile["is_admin"])
+    profile["is_founder"] = bool(profile["is_founder"])
     return profile
 
 
@@ -1379,6 +1506,14 @@ def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/app-version")
+def get_app_version() -> dict[str, str]:
+    return {
+        "latest_version": "1.1.0",
+        "download_url": "https://github.com",
+    }
+
+
 @app.get("/invite", response_class=HTMLResponse)
 def invite_page() -> HTMLResponse:
     download_url = os.getenv("DENG_LINK_APP_DOWNLOAD_URL")
@@ -1491,19 +1626,22 @@ def get_call_ice_servers(user_id: int = Depends(current_user_id)) -> dict[str, A
 
 @app.post("/register", status_code=status.HTTP_201_CREATED)
 def register(payload: RegisterRequest, connection: pymysql.Connection = Depends(get_db)):
+    identifier, email, phone = resolve_registration_contacts(payload)
     try:
         with connection.cursor() as cursor:
             cursor.execute(
                 """
                 INSERT INTO users (
-                    full_name, phone_or_email, password_hash, dob,
+                    full_name, phone_or_email, email, phone, password_hash, dob,
                     address, city, country, is_admin, is_verified
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     payload.full_name.strip(),
-                    payload.phone_or_email.strip(),
+                    identifier,
+                    email,
+                    phone,
                     password_context.hash(payload.password),
                     payload.dob,
                     (payload.address or "").strip() or None,
@@ -1514,22 +1652,7 @@ def register(payload: RegisterRequest, connection: pymysql.Connection = Depends(
                 ),
             )
             user_id = cursor.lastrowid
-            cursor.execute(
-                """
-                SELECT id FROM users
-                WHERE phone_or_email LIKE %s
-                """,
-                ("%@denglink.demo",),
-            )
-            for (demo_id,) in cursor.fetchall():
-                cursor.execute(
-                    """
-                    INSERT IGNORE INTO deng_link_friendships
-                        (requester_id, addressee_id, status)
-                    VALUES (%s, %s, 'accepted')
-                    """,
-                    (demo_id, user_id),
-                )
+            promote_founder_accounts(cursor, user_id)
         connection.commit()
     except pymysql.err.IntegrityError as exc:
         connection.rollback()
@@ -1577,9 +1700,16 @@ def login(payload: LoginRequest, connection: pymysql.Connection = Depends(get_db
         cursor.execute(
             """
             SELECT id, password_hash, is_suspended
-            FROM users WHERE phone_or_email = %s
+            FROM users
+            WHERE LOWER(TRIM(phone_or_email)) = LOWER(TRIM(%s))
+               OR LOWER(TRIM(email)) = LOWER(TRIM(%s))
+               OR phone = %s
             """,
-            (payload.phone_or_email.strip(),),
+            (
+                payload.phone_or_email.strip(),
+                payload.phone_or_email.strip(),
+                payload.phone_or_email.strip(),
+            ),
         )
         account = cursor.fetchone()
     if account is None:
@@ -1656,9 +1786,16 @@ def admin_login(
         cursor.execute(
             """
             SELECT id, full_name, password_hash, is_suspended, is_admin
-            FROM users WHERE phone_or_email = %s
+            FROM users
+            WHERE LOWER(TRIM(phone_or_email)) = LOWER(TRIM(%s))
+               OR LOWER(TRIM(email)) = LOWER(TRIM(%s))
+               OR phone = %s
             """,
-            (payload.phone_or_email.strip(),),
+            (
+                payload.phone_or_email.strip(),
+                payload.phone_or_email.strip(),
+                payload.phone_or_email.strip(),
+            ),
         )
         account = cursor.fetchone()
     if (
@@ -1823,11 +1960,13 @@ def request_password_reset_code(
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT id, phone_or_email FROM users
-            WHERE LOWER(phone_or_email) = LOWER(%s)
+            SELECT id, phone_or_email, email, phone FROM users
+            WHERE LOWER(TRIM(phone_or_email)) = LOWER(TRIM(%s))
+               OR LOWER(TRIM(email)) = LOWER(TRIM(%s))
+               OR phone = %s
             LIMIT 1
             """,
-            (phone_or_email,),
+            (phone_or_email, phone_or_email, phone_or_email),
         )
         account = cursor.fetchone()
     if account is None:
@@ -1836,7 +1975,7 @@ def request_password_reset_code(
         }
 
     user_id = account["id"]
-    is_email = "@" in account["phone_or_email"]
+    is_email = "@" in phone_or_email
     email_settings = _password_reset_email_settings() if is_email else None
     code = f"{secrets.randbelow(1_000_000):06d}"
     try:
@@ -1884,10 +2023,10 @@ def request_password_reset_code(
         ) from exc
 
     if is_email and email_settings is not None:
-        _send_password_reset_email(account["phone_or_email"], code, email_settings)
+        _send_password_reset_email(phone_or_email, code, email_settings)
         code_delivered = True
     elif not is_email:
-        code_delivered = _send_password_reset_sms(account["phone_or_email"], code)
+        code_delivered = _send_password_reset_sms(phone_or_email, code)
     else:
         code_delivered = False
 
@@ -1917,10 +2056,12 @@ def verify_password_reset_code(
                        r.expires_at > NOW() AS code_is_valid
                 FROM users u
                 JOIN deng_link_password_resets r ON r.user_id = u.id
-                WHERE LOWER(u.phone_or_email) = LOWER(%s)
+                WHERE LOWER(TRIM(u.phone_or_email)) = LOWER(TRIM(%s))
+                   OR LOWER(TRIM(u.email)) = LOWER(TRIM(%s))
+                   OR u.phone = %s
                 FOR UPDATE
                 """,
-                (phone_or_email,),
+                (phone_or_email, phone_or_email, phone_or_email),
             )
             account = cursor.fetchone()
             if (
@@ -1987,11 +2128,13 @@ def reset_password(
             cursor.execute(
                 """
                 SELECT id, is_suspended FROM users
-                WHERE LOWER(phone_or_email) = LOWER(%s)
+                WHERE LOWER(TRIM(phone_or_email)) = LOWER(TRIM(%s))
+                   OR LOWER(TRIM(email)) = LOWER(TRIM(%s))
+                   OR phone = %s
                 LIMIT 1
                 FOR UPDATE
                 """,
-                (phone_or_email,),
+                (phone_or_email, phone_or_email, phone_or_email),
             )
             account = cursor.fetchone()
             if account is None:
@@ -2069,6 +2212,9 @@ def get_me(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ):
+    with connection.cursor() as cursor:
+        if promote_founder_accounts(cursor, user_id):
+            connection.commit()
     user = get_user_by_id(connection, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -3005,15 +3151,11 @@ def toggle_admin_role(
     require_admin(connection, user_id)
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
-            "SELECT id, phone_or_email FROM users WHERE id = %s",
+            "SELECT id, phone_or_email, is_founder, role FROM users WHERE id = %s",
             (user_id,),
         )
         actor = cursor.fetchone()
-    if (
-        actor is None
-        or actor["id"] != 1
-        or actor["phone_or_email"].strip().lower() != FOUNDER_EMAIL
-    ):
+    if actor is None or not actor["is_founder"] or actor["role"] != "founder":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the founder can toggle administrator roles",
@@ -3022,7 +3164,7 @@ def toggle_admin_role(
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             cursor.execute(
                 """
-                SELECT id, is_admin, phone_or_email
+                SELECT id, is_admin, is_founder, role, phone_or_email
                 FROM users WHERE id = %s FOR UPDATE
                 """,
                 (target_user_id,),
@@ -3033,10 +3175,7 @@ def toggle_admin_role(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Account not found",
                 )
-            if (
-                target["id"] == 1
-                and target["phone_or_email"].strip().lower() == FOUNDER_EMAIL
-            ):
+            if target["is_founder"] or target["role"] == "founder":
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="The founder account cannot be demoted",
@@ -3457,6 +3596,8 @@ def _store_uploaded_media(
 async def update_me(
     full_name: str | None = Form(default=None, max_length=255),
     phone_or_email: str | None = Form(default=None, max_length=255),
+    phone: str | None = Form(default=None, max_length=255),
+    email: str | None = Form(default=None, max_length=255),
     residence: str | None = Form(default=None, max_length=255),
     education: str | None = Form(default=None, max_length=255),
     workplace: str | None = Form(default=None, max_length=255),
@@ -3483,7 +3624,32 @@ async def update_me(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="phone_or_email cannot be empty",
             )
-        updates["phone_or_email"] = phone_or_email.strip()
+        identifier = phone_or_email.strip()
+        updates["phone_or_email"] = identifier
+        if "@" in identifier and email is None:
+            updates["email"] = identifier.lower()
+        elif "@" not in identifier and phone is None:
+            updates["phone"] = identifier
+    if email is not None:
+        if not email.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="email cannot be empty",
+            )
+        updates["email"] = email.strip().lower()
+        updates["phone_or_email"] = updates.get("phone_or_email", email.strip().lower())
+    if phone is not None:
+        if not phone.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="phone cannot be empty",
+            )
+        updates["phone"] = phone.strip()
+        if email is None:
+            updates["phone_or_email"] = updates.get(
+                "phone_or_email",
+                phone.strip(),
+            )
     for field, value in (
         ("residence", residence),
         ("education", education),
@@ -3764,7 +3930,7 @@ class ConnectionManager:
         self,
         event: dict[str, Any],
         recipient_id: int | set[int] | None = None,
-    ) -> None:
+    ) -> bool:
         async with self.lock:
             if recipient_id is None:
                 sockets = [socket for group in self.active.values() for socket in group]
@@ -3776,11 +3942,14 @@ class ConnectionManager:
                 ]
             else:
                 sockets = list(self.active.get(recipient_id, set()))
+        delivered = False
         for socket in sockets:
             try:
                 await socket.send_json(event)
-            except (RuntimeError, WebSocketDisconnect):
+                delivered = True
+            except (OSError, RuntimeError, WebSocketDisconnect):
                 continue
+        return delivered
 
 
 connection_manager = ConnectionManager()
@@ -6473,34 +6642,50 @@ def get_notifications(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
-    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
-        cursor.execute(
-            """
-            SELECT n.id, n.actor_id, n.event_type, n.target_id, n.detail,
-                   n.created_at, n.read_at, u.full_name AS actor_name
-            FROM deng_link_notifications n
-            LEFT JOIN users u ON u.id = n.actor_id
-            WHERE n.recipient_id = %s
-            ORDER BY n.created_at DESC, n.id DESC
-            LIMIT %s
-            """,
-            (user_id, limit),
-        )
-        notifications = cursor.fetchall()
-        cursor.execute(
-            """
-            SELECT COUNT(*) FROM deng_link_notifications
-            WHERE recipient_id = %s AND read_at IS NULL
-            """,
-            (user_id,),
-        )
-        unread_count = int(cursor.fetchone()[0])
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT n.id, n.actor_id, n.event_type, n.target_id, n.detail,
+                       n.created_at, n.read_at, u.full_name AS actor_name
+                FROM deng_link_notifications n
+                LEFT JOIN users u ON u.id = n.actor_id
+                WHERE n.recipient_id = %s
+                ORDER BY n.created_at IS NULL ASC, n.created_at DESC, n.id DESC
+                LIMIT %s
+                """,
+                (user_id, limit),
+            )
+            notifications = cursor.fetchall() or []
+            cursor.execute(
+                """
+                SELECT COUNT(*) AS unread_count FROM deng_link_notifications
+                WHERE recipient_id = %s AND read_at IS NULL
+                """,
+                (user_id,),
+            )
+            unread_row = cursor.fetchone()
+            unread_count = int((unread_row or {}).get("unread_count") or 0)
+    except pymysql.MySQLError as exc:
+        if exc.args and exc.args[0] in {1054, 1146}:
+            logger.warning(
+                "Notifications schema is unavailable; returning an empty list: %s",
+                exc,
+            )
+            return {"notifications": [], "unread_count": 0}
+        logger.exception("Unable to load notifications")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load notifications",
+        ) from exc
     for notification in notifications:
-        notification["created_at"] = notification["created_at"].isoformat()
+        created_at = notification.get("created_at")
+        read_at = notification.get("read_at")
+        notification["created_at"] = (
+            created_at.isoformat() if hasattr(created_at, "isoformat") else created_at
+        )
         notification["read_at"] = (
-            notification["read_at"].isoformat()
-            if notification["read_at"] is not None
-            else None
+            read_at.isoformat() if hasattr(read_at, "isoformat") else read_at
         )
     return {"notifications": notifications, "unread_count": unread_count}
 
@@ -7467,6 +7652,10 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                 await websocket.send_json({"type": "error", "detail": "Unsupported event type"})
                 continue
 
+            if event.get("type") == "ping":
+                await websocket.send_json({"type": "pong"})
+                continue
+
             if event.get("type") in {"live_viewer_join", "live_viewer_leave"}:
                 try:
                     broadcast_id = int(event.get("broadcast_id"))
@@ -7624,7 +7813,18 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                 for key in ("sdp", "candidate", "sdp_mid", "sdp_mline_index"):
                     if key in event:
                         outgoing[key] = event[key]
-                await connection_manager.broadcast(outgoing, recipient_id=target_id)
+                delivered = await connection_manager.broadcast(
+                    outgoing,
+                    recipient_id=target_id,
+                )
+                if not delivered:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "broadcast_id": broadcast_id,
+                            "detail": "The live participant is unavailable.",
+                        }
+                    )
                 continue
 
             if event.get("type") == "call_signal":
@@ -7663,7 +7863,20 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                 for key in ("sdp", "candidate", "sdp_mid", "sdp_mline_index"):
                     if key in event:
                         outgoing[key] = event[key]
-                await connection_manager.broadcast(outgoing, recipient_id=recipient_id)
+                delivered = await connection_manager.broadcast(
+                    outgoing,
+                    recipient_id=recipient_id,
+                )
+                if not delivered and action in {"offer", "answer", "ice_candidate"}:
+                    await websocket.send_json(
+                        {
+                            "type": "call_signal",
+                            "action": "unavailable",
+                            "call_id": outgoing["call_id"],
+                            "call_type": outgoing["call_type"],
+                            "sender_id": recipient_id,
+                        }
+                    )
                 continue
 
             if event.get("type") not in {"chat_message", "notification"}:

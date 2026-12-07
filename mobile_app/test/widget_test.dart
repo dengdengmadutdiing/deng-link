@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:mobile_app/main.dart';
 import 'package:mobile_app/screens/auth_screen.dart';
@@ -14,11 +15,45 @@ import 'package:mobile_app/screens/settings_screen.dart';
 import 'package:mobile_app/services/api_service.dart';
 import 'package:mobile_app/widgets/input_language_picker.dart';
 
+ApiService _createMockApi() => ApiService(
+  baseUrl: 'https://deng-link-api.onrender.com',
+  client: MockClient((request) async {
+    if (request.url.path == '/app-version') {
+      return http.Response(
+        jsonEncode({
+          'latest_version': '1.1.0',
+          'download_url': 'https://github.com',
+        }),
+        200,
+      );
+    }
+    return http.Response(jsonEncode({'detail': 'Not found'}), 404);
+  }),
+);
+
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
   testWidgets('shows Deng Link login and sign-up entry point', (
     WidgetTester tester,
   ) async {
-    await tester.pumpWidget(const DengLinkApp());
+    final api = ApiService(
+      baseUrl: 'https://deng-link-api.onrender.com',
+      client: MockClient((request) async {
+        if (request.url.path == '/app-version') {
+          return http.Response(
+            jsonEncode({
+              'latest_version': '1.1.0',
+              'download_url': 'https://github.com',
+            }),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'detail': 'Not found'}), 404);
+      }),
+    );
+    await tester.pumpWidget(DengLinkApp(api: api));
+    await tester.pumpAndSettle();
 
     expect(find.text('Deng Link'), findsOneWidget);
     expect(
@@ -59,6 +94,8 @@ void main() {
       (theme.cardTheme.shape! as RoundedRectangleBorder).borderRadius,
       BorderRadius.circular(16),
     );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
   });
 
   testWidgets('input language picker inserts local characters and phrases', (
@@ -102,14 +139,20 @@ void main() {
   testWidgets('keeps the login header free of a language chip', (
     WidgetTester tester,
   ) async {
-    await tester.pumpWidget(const DengLinkApp());
+    final api = _createMockApi();
+    await tester.pumpWidget(DengLinkApp(api: api));
+    await tester.pumpAndSettle();
     expect(find.text('English'), findsNothing);
     expect(find.byTooltip('Choose language'), findsNothing);
     expect(find.text('Log In'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
   });
 
   testWidgets('opens the account creation form', (WidgetTester tester) async {
-    await tester.pumpWidget(const DengLinkApp());
+    final api = _createMockApi();
+    await tester.pumpWidget(DengLinkApp(api: api));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('Create New Account'));
     await tester.tap(find.text('Create New Account'));
     await tester.pumpAndSettle();
@@ -122,6 +165,8 @@ void main() {
     expect(find.text('Country (optional)'), findsOneWidget);
     expect(find.text('Phone or Email'), findsOneWidget);
     expect(find.text('Date of Birth'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
   });
 
   testWidgets('resets password only after verifying the registered email', (
@@ -243,6 +288,78 @@ void main() {
     );
 
     expect(find.text('Developer / Admin Login'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('shows developer controls for founder and admin profiles', (
+    WidgetTester tester,
+  ) async {
+    for (final accessFields in const <Map<String, dynamic>>[
+      {'is_founder': true},
+      {'is_admin': true},
+      {'role': 'founder'},
+    ]) {
+      final api = ApiService(
+        baseUrl: 'http://127.0.0.1:8000',
+        client: MockClient((_) async => http.Response('{}', 404)),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomeScreen(
+            api: api,
+            profile: {'id': 1, 'full_name': 'Founder', ...accessFields},
+            isDarkMode: false,
+            connectionError: null,
+            onToggleDarkMode: () {},
+            onLogOut: () async {},
+          ),
+        ),
+      );
+      await tester.tap(find.byTooltip('Open menu'));
+      await tester.pumpAndSettle();
+      await tester.drag(find.byType(Drawer), const Offset(0, -500));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Developer / Admin Controls'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await api.dispose();
+    }
+  });
+
+  testWidgets('fits Link Stream label on a narrow screen', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: MockClient((_) async => http.Response('{}', 404)),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HomeScreen(
+          api: api,
+          profile: const {'id': 1, 'full_name': 'Test User'},
+          isDarkMode: false,
+          connectionError: null,
+          onToggleDarkMode: () {},
+          onLogOut: () async {},
+        ),
+      ),
+    );
+
+    final label = find.text('Link Stream');
+    expect(label, findsOneWidget);
+    final labelBounds = tester.getRect(label);
+    expect(labelBounds.left, greaterThanOrEqualTo(0));
+    expect(labelBounds.right, lessThanOrEqualTo(320));
+    expect(tester.takeException(), isNull);
+
     await tester.pumpWidget(const SizedBox.shrink());
     await api.dispose();
   });
@@ -497,7 +614,7 @@ void main() {
     WidgetTester tester,
   ) async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'member-token',

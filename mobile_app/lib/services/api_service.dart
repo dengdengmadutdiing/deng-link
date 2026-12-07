@@ -5,18 +5,22 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 import 'package:image/image.dart' as image;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 class ApiException implements Exception {
-  const ApiException(this.message);
+  const ApiException(this.message, {this.statusCode});
 
   final String message;
+  final int? statusCode;
 
   @override
   String toString() => message;
 }
 
 class ApiService {
+  static const _authTokenPreferenceKey = 'deng_link_auth_token_v1';
+
   ApiService.forCurrentPlatform({http.Client? client})
     : baseUrl = 'https://deng-link-api.onrender.com',
       _client = client ?? http.Client();
@@ -32,12 +36,27 @@ class ApiService {
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _socketSubscription;
   Timer? _reconnectTimer;
+  Timer? _heartbeatTimer;
   String? _socketUserId;
   int _reconnectAttempts = 0;
   bool _shouldReconnect = false;
 
   Stream<Map<String, dynamic>> get events => _events.stream;
   bool get isAuthenticated => _token != null;
+
+  Future<void> restoreSession() async {
+    final preferences = await SharedPreferences.getInstance();
+    _token = preferences.getString(_authTokenPreferenceKey);
+  }
+
+  Future<void> clearStoredSession() async {
+    _shouldReconnect = false;
+    _socketUserId = null;
+    await _closeWebSocket();
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.remove(_authTokenPreferenceKey);
+    _token = null;
+  }
 
   String resolveUrl(String path) {
     final uri = Uri.parse(path);
@@ -53,6 +72,18 @@ class ApiService {
     );
   }
 
+  Future<Map<String, String>> getAppVersion() async {
+    final response = _mapFromResponse(
+      await _client.get(Uri.parse('$baseUrl/app-version')),
+    );
+    final version = response['latest_version'];
+    final downloadUrl = response['download_url'];
+    if (version is! String || downloadUrl is! String) {
+      throw const ApiException('The server returned invalid app version data.');
+    }
+    return {'latest_version': version, 'download_url': downloadUrl};
+  }
+
   Future<Map<String, dynamic>> logIn({
     required String phoneOrEmail,
     required String password,
@@ -61,8 +92,9 @@ class ApiService {
       'phone_or_email': phoneOrEmail,
       'password': password,
     });
-    _token = response['token'] as String?;
-    return _asProfile(response['user']);
+    final profile = _asProfile(response['user']);
+    await _storeAuthToken(response['token']);
+    return profile;
   }
 
   Future<List<Map<String, dynamic>>> getRtcIceServers() async {
@@ -98,8 +130,9 @@ class ApiService {
       'password': password,
       'developer_secret_key': developerSecretKey,
     });
-    _token = response['token'] as String?;
-    return _asProfile(response['user']);
+    final profile = _asProfile(response['user']);
+    await _storeAuthToken(response['token']);
+    return profile;
   }
 
   Future<Map<String, dynamic>> exportAccountData() async {
@@ -118,10 +151,7 @@ class ApiService {
       body: jsonEncode({'password': password}),
     );
     _decodeResponse(response);
-    _token = null;
-    _shouldReconnect = false;
-    _socketUserId = null;
-    await _closeWebSocket();
+    await clearStoredSession();
   }
 
   Future<Map<String, dynamic>> requestPasswordResetCode({
@@ -163,24 +193,51 @@ class ApiService {
 
   Future<Map<String, dynamic>> register({
     required String fullName,
-    required String phoneOrEmail,
+    String? phoneOrEmail,
+    String? phone,
+    String? email,
     required String password,
     required String dob,
     String address = '',
     String city = '',
     String country = '',
   }) async {
+    final contact = phoneOrEmail?.trim();
+    final normalizedPhone = phone?.trim();
+    final normalizedEmail = email?.trim();
+    if ((contact == null || contact.isEmpty) &&
+        (normalizedPhone == null || normalizedPhone.isEmpty) &&
+        (normalizedEmail == null || normalizedEmail.isEmpty)) {
+      throw const ApiException('Enter a phone number or email address.');
+    }
     final response = await _postJson('/register', {
       'full_name': fullName,
-      'phone_or_email': phoneOrEmail,
+      if (contact != null && contact.isNotEmpty) 'phone_or_email': contact,
+      if (normalizedPhone != null && normalizedPhone.isNotEmpty)
+        'phone': normalizedPhone,
+      if (normalizedEmail != null && normalizedEmail.isNotEmpty)
+        'email': normalizedEmail,
       'password': password,
       'dob': dob,
       'address': address,
       'city': city,
       'country': country,
     });
-    _token = response['token'] as String?;
-    return _asProfile(response['user']);
+    final profile = _asProfile(response['user']);
+    await _storeAuthToken(response['token']);
+    return profile;
+  }
+
+  Future<void> _storeAuthToken(dynamic value) async {
+    if (value is! String || value.isEmpty) {
+      throw const ApiException('The server did not return a sign-in token.');
+    }
+    final preferences = await SharedPreferences.getInstance();
+    final saved = await preferences.setString(_authTokenPreferenceKey, value);
+    if (!saved) {
+      throw const ApiException('Could not save your sign-in session.');
+    }
+    _token = value;
   }
 
   Future<Map<String, dynamic>> _postJson(
@@ -212,6 +269,7 @@ class ApiService {
       final detail = decoded is Map ? decoded['detail'] : null;
       throw ApiException(
         detail is String ? detail : 'Request failed (${response.statusCode}).',
+        statusCode: response.statusCode,
       );
     }
     return decoded;
@@ -998,6 +1056,8 @@ class ApiService {
   Future<Map<String, dynamic>> updateMe({
     String? fullName,
     String? phoneOrEmail,
+    String? phone,
+    String? email,
     String? residence,
     String? education,
     String? workplace,
@@ -1014,6 +1074,8 @@ class ApiService {
     final fields = <String, String?>{
       'full_name': fullName,
       'phone_or_email': phoneOrEmail,
+      'phone': phone,
+      'email': email,
       'residence': residence,
       'education': education,
       'workplace': workplace,
@@ -1333,7 +1395,9 @@ class ApiService {
     if (token == null || userId == null || !_shouldReconnect) return;
     final baseUri = Uri.parse(baseUrl);
     final uri = baseUri.replace(
-      scheme: baseUri.scheme == 'https' ? 'wss' : 'ws',
+      scheme: baseUri.scheme == 'https' || baseUri.scheme == 'wss'
+          ? 'wss'
+          : 'ws',
       path: '/ws/$userId',
       queryParameters: {'token': token},
     );
@@ -1343,6 +1407,8 @@ class ApiService {
       await channel.ready;
     } catch (error) {
       if (identical(_channel, channel)) _channel = null;
+      _heartbeatTimer?.cancel();
+      _heartbeatTimer = null;
       _events.add({'type': 'connection_error', 'detail': error.toString()});
       await channel.sink.close();
       _scheduleReconnect();
@@ -1353,17 +1419,32 @@ class ApiService {
       _handleSocketEvent,
       onError: (Object error, StackTrace stackTrace) {
         _events.add({'type': 'connection_error', 'detail': error.toString()});
-        _scheduleReconnect();
+        _markWebSocketDisconnected(channel);
       },
       onDone: () {
-        if (!identical(_channel, channel)) return;
-        _channel = null;
-        _socketSubscription = null;
-        _events.add({'type': 'connection', 'connected': false});
-        _scheduleReconnect();
+        _markWebSocketDisconnected(channel);
       },
     );
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (!identical(_channel, channel)) return;
+      try {
+        channel.sink.add(jsonEncode({'type': 'ping'}));
+      } on Object catch (error) {
+        _events.add({'type': 'connection_error', 'detail': error.toString()});
+        _markWebSocketDisconnected(channel);
+      }
+    });
     _events.add({'type': 'connection', 'connected': true});
+  }
+
+  void _markWebSocketDisconnected(WebSocketChannel channel) {
+    if (!identical(_channel, channel)) return;
+    _channel = null;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+    _events.add({'type': 'connection', 'connected': false});
+    _scheduleReconnect();
   }
 
   void _scheduleReconnect() {
@@ -1393,6 +1474,7 @@ class ApiService {
     try {
       final decoded = jsonDecode(event as String);
       if (decoded is Map<String, dynamic>) {
+        if (decoded['type'] == 'pong') return;
         _events.add(decoded);
       }
     } on FormatException {
@@ -1411,6 +1493,8 @@ class ApiService {
   Future<void> _closeWebSocket() async {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
     await _socketSubscription?.cancel();
     _socketSubscription = null;
     final channel = _channel;
@@ -1419,10 +1503,8 @@ class ApiService {
   }
 
   Future<void> logOut() async {
-    _shouldReconnect = false;
-    _socketUserId = null;
-    await _closeWebSocket();
     final token = _token;
+    await clearStoredSession();
     if (token != null) {
       try {
         await _client.post(
@@ -1433,7 +1515,6 @@ class ApiService {
         debugPrint('Server logout failed: $error');
       }
     }
-    _token = null;
   }
 
   void sendSocketEvent(Map<String, dynamic> event) {
@@ -1441,11 +1522,19 @@ class ApiService {
     if (channel == null) {
       throw const ApiException('Live connection is unavailable.');
     }
-    channel.sink.add(jsonEncode(event));
+    try {
+      channel.sink.add(jsonEncode(event));
+    } on Object catch (error) {
+      _events.add({'type': 'connection_error', 'detail': error.toString()});
+      _markWebSocketDisconnected(channel);
+      throw const ApiException('Live connection was lost. Reconnecting.');
+    }
   }
 
   Future<void> dispose() async {
-    await logOut();
+    _shouldReconnect = false;
+    _socketUserId = null;
+    await _closeWebSocket();
     await _events.close();
     _client.close();
   }

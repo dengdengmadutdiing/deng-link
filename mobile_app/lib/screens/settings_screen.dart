@@ -51,7 +51,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _postVisibility = widget.profile['post_visibility']?.toString() ?? 'public';
     _showOnline = widget.profile['show_online'] != false;
     _darkMode = widget.isDarkMode;
-    _currentUser = {...widget.profile, 'is_admin': false};
+    _currentUser = {...widget.profile};
     unawaited(_loadCurrentUser());
     if (widget.initialSection != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -63,7 +63,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _loadCurrentUser() async {
     try {
       final currentUser = await widget.api.getCurrentUser();
-      if (mounted) setState(() => _currentUser = currentUser);
+      if (mounted) {
+        setState(() => _currentUser = currentUser);
+        widget.onProfileUpdated(currentUser);
+      }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -590,7 +593,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     _featureTile('About Deng Link', Icons.info_outline),
                   ],
                 ),
-                if (_currentUser['is_admin'] == true)
+                if (_hasDeveloperControls(_currentUser))
                   _SettingsGroup(
                     title: 'Developer / Admin Controls',
                     subtitle:
@@ -643,6 +646,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 }
+
+bool _hasDeveloperControls(Map<String, dynamic> profile) =>
+    profile['is_founder'] == true ||
+    profile['is_admin'] == true ||
+    profile['role'] == 'founder';
 
 class _ChangePasswordScreen extends StatefulWidget {
   const _ChangePasswordScreen({required this.api});

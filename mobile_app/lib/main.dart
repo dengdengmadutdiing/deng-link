@@ -6,26 +6,74 @@ import 'services/api_service.dart';
 import 'screens/auth_screen.dart';
 import 'screens/home_screen.dart';
 import 'l10n/deng_link_strings.dart';
+import 'widgets/responsive_app_frame.dart';
 
 void main() {
   runApp(const DengLinkApp());
 }
 
 class DengLinkApp extends StatefulWidget {
-  const DengLinkApp({super.key});
+  const DengLinkApp({this.api, super.key});
+
+  final ApiService? api;
 
   @override
   State<DengLinkApp> createState() => _DengLinkAppState();
 }
 
 class _DengLinkAppState extends State<DengLinkApp> {
-  final ApiService _api = ApiService.forCurrentPlatform();
+  late final ApiService _api = widget.api ?? ApiService.forCurrentPlatform();
   final GlobalKey<ScaffoldMessengerState> _messengerKey =
       GlobalKey<ScaffoldMessengerState>();
   Map<String, dynamic>? _profile;
   ThemeMode _themeMode = ThemeMode.light;
   String? _connectionError;
   String _language = 'English';
+  bool _isRestoringSession = true;
+  String? _sessionRestoreError;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_restoreSession());
+    unawaited(_checkAppVersion());
+  }
+
+  Future<void> _restoreSession() async {
+    if (mounted) {
+      setState(() {
+        _isRestoringSession = true;
+        _sessionRestoreError = null;
+      });
+    }
+    try {
+      await _api.restoreSession();
+      if (_api.isAuthenticated) {
+        try {
+          final profile = await _api.getCurrentUser();
+          await _handleAuthenticated(profile);
+        } on ApiException catch (error) {
+          if (error.statusCode == 401 || error.statusCode == 403) {
+            await _api.clearStoredSession();
+          } else {
+            rethrow;
+          }
+        }
+      }
+    } catch (error) {
+      _sessionRestoreError = '$error';
+    } finally {
+      if (mounted) setState(() => _isRestoringSession = false);
+    }
+  }
+
+  Future<void> _checkAppVersion() async {
+    try {
+      await _api.getAppVersion();
+    } catch (error) {
+      debugPrint('Deng Link app-version check failed: $error');
+    }
+  }
 
   Future<void> _handleAuthenticated(Map<String, dynamic> profile) async {
     String? connectionError;
@@ -82,12 +130,70 @@ class _DengLinkAppState extends State<DengLinkApp> {
   }
 
   Future<void> _logOut() async {
-    await _api.logOut();
+    try {
+      await _api.logOut();
+    } catch (error) {
+      _messengerKey.currentState?.showSnackBar(
+        SnackBar(content: Text('Could not log out: $error')),
+      );
+      return;
+    }
     if (!mounted) return;
     setState(() {
       _profile = null;
       _connectionError = null;
+      _sessionRestoreError = null;
     });
+  }
+
+  Future<void> _logOutFromRestoreError() async {
+    await _logOut();
+  }
+
+  Widget _buildSessionRestoreView() {
+    final error = _sessionRestoreError;
+    return ResponsiveAppFrame(
+      child: Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: error == null
+                ? const Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(),
+                      SizedBox(height: 16),
+                      Text('Restoring your Deng Link session…'),
+                    ],
+                  )
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text(
+                        'Could not restore your session. Check your connection and try again.',
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        error,
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      const SizedBox(height: 20),
+                      FilledButton(
+                        onPressed: () => unawaited(_restoreSession()),
+                        child: const Text('Retry'),
+                      ),
+                      TextButton(
+                        onPressed: _logOutFromRestoreError,
+                        child: const Text('Log Out'),
+                      ),
+                    ],
+                  ),
+          ),
+        ),
+      ),
+    );
   }
 
   void _toggleDarkMode() {
@@ -152,6 +258,9 @@ class _DengLinkAppState extends State<DengLinkApp> {
       ),
       navigationBarTheme: NavigationBarThemeData(
         indicatorColor: scheme.secondary.withValues(alpha: 0.24),
+        labelTextStyle: WidgetStateProperty.resolveWith(
+          (states) => const TextStyle(fontSize: 8.5, letterSpacing: -0.35),
+        ),
         iconTheme: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
             return IconThemeData(color: scheme.primary);
@@ -202,7 +311,11 @@ class _DengLinkAppState extends State<DengLinkApp> {
           ),
         );
       },
-      home: _profile == null
+      home: _isRestoringSession
+          ? _buildSessionRestoreView()
+          : _sessionRestoreError != null
+          ? _buildSessionRestoreView()
+          : _profile == null
           ? AuthScreen(api: _api, onAuthenticated: _handleAuthenticated)
           : HomeScreen(
               api: _api,

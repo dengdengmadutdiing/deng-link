@@ -1668,7 +1668,7 @@ class _HomeScreenState extends State<HomeScreen> {
     var isAdmin = false;
     try {
       final currentUser = await widget.api.getCurrentUser();
-      isAdmin = currentUser['is_admin'] == true;
+      isAdmin = _hasDeveloperControls(currentUser);
     } catch (error) {
       if (mounted) {
         _showMessage(
@@ -1692,6 +1692,11 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted) unawaited(navigate());
     });
   }
+
+  bool _hasDeveloperControls(Map<String, dynamic> profile) =>
+      profile['is_founder'] == true ||
+      profile['is_admin'] == true ||
+      profile['role'] == 'founder';
 
   Widget _buildNavigationDrawer() {
     final strings = DengLinkStrings.of(context);
@@ -1811,6 +1816,12 @@ class _HomeScreenState extends State<HomeScreen> {
               title: const Text('Settings & Privacy'),
               onTap: () => _closeDrawerAndNavigate(_showSettings),
             ),
+            if (_hasDeveloperControls(widget.profile))
+              ListTile(
+                leading: const Icon(Icons.admin_panel_settings_outlined),
+                title: const Text('Developer / Admin Controls'),
+                onTap: () => _closeDrawerAndNavigate(_showSettings),
+              ),
             ListTile(
               leading: const Icon(Icons.support_agent_rounded),
               title: const Text('Help Desk'),

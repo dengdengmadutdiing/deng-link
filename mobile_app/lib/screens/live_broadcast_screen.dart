@@ -121,7 +121,11 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
         int.tryParse('${event['broadcast_id']}') != broadcastId) {
       return;
     }
-    if (event['type'] == 'live_viewer_count') {
+    if (event['type'] == 'error') {
+      _showMessage(
+        event['detail']?.toString() ?? 'The live participant is unavailable.',
+      );
+    } else if (event['type'] == 'live_viewer_count') {
       final count = int.tryParse('${event['viewer_count']}');
       if (count != null && mounted) setState(() => _viewerCount = count);
     } else if (event['type'] == 'live_viewer_joined') {

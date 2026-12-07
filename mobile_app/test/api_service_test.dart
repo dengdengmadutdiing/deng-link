@@ -6,18 +6,83 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:image/image.dart' as image;
 import 'package:mobile_app/services/api_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
   test('uses the production backend URL by default', () async {
     final api = ApiService.forCurrentPlatform();
 
-    expect(api.baseUrl, 'https://onrender.com');
+    expect(api.baseUrl, 'https://deng-link-api.onrender.com');
+    await api.dispose();
+  });
+
+  test('restores a persisted token and clears it on explicit logout', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'saved-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/me') {
+        expect(request.headers['Authorization'], 'Bearer saved-token');
+        return http.Response(
+          jsonEncode({'id': 42, 'full_name': 'Test User'}),
+          200,
+        );
+      }
+      if (request.url.path == '/me/logout') {
+        expect(request.headers['Authorization'], 'Bearer saved-token');
+        return http.Response(jsonEncode({'status': 'logged_out'}), 200);
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+
+    final restoredApi = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: client,
+    );
+    await restoredApi.restoreSession();
+    expect(restoredApi.isAuthenticated, isTrue);
+    expect((await restoredApi.getCurrentUser())['id'], 42);
+
+    await restoredApi.logOut();
+    expect(restoredApi.isAuthenticated, isFalse);
+    await api.dispose();
+    await restoredApi.dispose();
+  });
+
+  test('fetches app version without authentication', () async {
+    final client = MockClient((request) async {
+      expect(request.url.path, '/app-version');
+      expect(request.headers.containsKey('Authorization'), isFalse);
+      return http.Response(
+        jsonEncode({
+          'latest_version': '1.1.0',
+          'download_url': 'https://github.com',
+        }),
+        200,
+      );
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    expect(await api.getAppVersion(), {
+      'latest_version': '1.1.0',
+      'download_url': 'https://github.com',
+    });
     await api.dispose();
   });
 
   test('requests authenticated ICE server configuration', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -67,7 +132,7 @@ void main() {
 
   test('uses authenticated Link Hub and Connections endpoints', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -141,7 +206,7 @@ void main() {
 
   test('uses authenticated Quick Hub community endpoints', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -243,7 +308,7 @@ void main() {
 
   test('updates Chronicle post audience and pin state', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -283,7 +348,7 @@ void main() {
 
   test('submits authenticated support tickets', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -325,7 +390,7 @@ void main() {
       if (request.url.path == '/me/logout') {
         return http.Response(jsonEncode({'status': 'logged_out'}), 200);
       }
-      expect(request.url.path, '/auth/register');
+      expect(request.url.path, '/register');
       expect(jsonDecode(request.body), {
         'full_name': 'Deng Madut Diing',
         'phone_or_email': 'deng@example.test',
@@ -360,9 +425,83 @@ void main() {
     await api.dispose();
   });
 
+  test('registers with an email when no phone is supplied', () async {
+    final client = MockClient((request) async {
+      expect(request.url.path, '/register');
+      expect(jsonDecode(request.body), {
+        'full_name': 'Email Member',
+        'email': 'email@example.test',
+        'password': 'password-123',
+        'dob': '1995-03-04',
+        'address': '',
+        'city': '',
+        'country': '',
+      });
+      return http.Response(
+        jsonEncode({
+          'token': 'email-token',
+          'user': {'id': 43, 'full_name': 'Email Member'},
+        }),
+        201,
+      );
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+
+    final profile = await api.register(
+      fullName: 'Email Member',
+      email: 'email@example.test',
+      password: 'password-123',
+      dob: '1995-03-04',
+    );
+
+    expect(profile['id'], 43);
+    expect(api.isAuthenticated, isTrue);
+    await api.dispose();
+  });
+
+  test('updates missing phone and email on the profile', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'profile-token',
+            'user': {'id': 42},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/me' && request.method == 'PUT') {
+        expect(request.body, contains('name="phone"'));
+        expect(request.body, contains('+211985477772'));
+        expect(request.body, contains('name="email"'));
+        expect(request.body, contains('member@example.test'));
+        return http.Response(
+          jsonEncode({
+            'id': 42,
+            'phone': '+211985477772',
+            'email': 'member@example.test',
+          }),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'member@example.test', password: 'password');
+
+    final profile = await api.updateMe(
+      phone: '+211985477772',
+      email: 'member@example.test',
+    );
+
+    expect(profile['phone'], '+211985477772');
+    expect(profile['email'], 'member@example.test');
+    await api.dispose();
+  });
+
   test('admin service desk lists and updates support tickets', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'admin-token',
@@ -413,7 +552,7 @@ void main() {
 
   test('records an authenticated post spread', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'member-token',
@@ -444,7 +583,7 @@ void main() {
 
   test('uses authenticated post and comment moderation endpoints', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -529,7 +668,7 @@ void main() {
 
   test('uses authenticated live broadcast and comment endpoints', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -675,7 +814,7 @@ void main() {
     'persists account settings, verification, reports, and sessions',
     () async {
       final client = MockClient((request) async {
-        if (request.url.path == '/auth/login') {
+        if (request.url.path == '/login') {
           return http.Response(
             jsonEncode({
               'token': 'settings-token',
@@ -781,7 +920,7 @@ void main() {
 
   test('uses authenticated chat timers and admin review endpoints', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/auth/login') {
+      if (request.url.path == '/login') {
         return http.Response(
           jsonEncode({
             'token': 'admin-token',

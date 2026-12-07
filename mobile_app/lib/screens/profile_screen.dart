@@ -902,7 +902,8 @@ class _EditProfileSheet extends StatefulWidget {
 
 class _EditProfileSheetState extends State<_EditProfileSheet> {
   late final TextEditingController _name;
-  late final TextEditingController _contact;
+  late final TextEditingController _phone;
+  late final TextEditingController _email;
   late final TextEditingController _bio;
   late final TextEditingController _residence;
   late final TextEditingController _education;
@@ -915,8 +916,23 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
   void initState() {
     super.initState();
     _name = TextEditingController(text: '${widget.profile['full_name'] ?? ''}');
-    _contact = TextEditingController(
-      text: '${widget.profile['phone_or_email'] ?? ''}',
+    final legacyContact = '${widget.profile['phone_or_email'] ?? ''}';
+    final legacyIsEmail = legacyContact.contains('@');
+    final email = '${widget.profile['email'] ?? ''}';
+    final phone = '${widget.profile['phone'] ?? ''}';
+    _email = TextEditingController(
+      text: email.isNotEmpty
+          ? email
+          : legacyIsEmail
+          ? legacyContact
+          : '',
+    );
+    _phone = TextEditingController(
+      text: phone.isNotEmpty
+          ? phone
+          : legacyIsEmail
+          ? ''
+          : legacyContact,
     );
     _bio = TextEditingController(text: '${widget.profile['bio'] ?? ''}');
     _residence = TextEditingController(
@@ -934,7 +950,8 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
   @override
   void dispose() {
     _name.dispose();
-    _contact.dispose();
+    _phone.dispose();
+    _email.dispose();
     _bio.dispose();
     _residence.dispose();
     _education.dispose();
@@ -951,7 +968,8 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
     try {
       final updated = await widget.api.updateMe(
         fullName: _name.text.trim(),
-        phoneOrEmail: _contact.text.trim(),
+        phone: _phone.text.trim().isEmpty ? null : _phone.text.trim(),
+        email: _email.text.trim().isEmpty ? null : _email.text.trim(),
         bio: _bio.text.trim(),
         residence: _residence.text.trim(),
         education: _education.text.trim(),
@@ -989,7 +1007,8 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
               ),
               const SizedBox(height: 16),
               _editField(_name, 'Full Name'),
-              _editField(_contact, 'Phone or Email'),
+              _editField(_phone, 'Phone Number'),
+              _editField(_email, 'Email Address'),
               _editField(_bio, 'Bio', maxLines: 3),
               _editField(_residence, 'Residence'),
               _editField(_education, 'Education'),

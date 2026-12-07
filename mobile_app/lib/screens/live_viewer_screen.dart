@@ -103,8 +103,28 @@ class _LiveViewerScreenState extends State<LiveViewerScreen> {
   }
 
   void _handleEvent(Map<String, dynamic> event) {
+    if (event['type'] == 'connection' && event['connected'] == true) {
+      if (_joined) {
+        try {
+          widget.api.sendSocketEvent({
+            'type': 'live_viewer_join',
+            'broadcast_id': _broadcastId,
+          });
+        } catch (error) {
+          if (mounted) setState(() => _error = '$error');
+        }
+      }
+      return;
+    }
     if (int.tryParse('${event['broadcast_id']}') != _broadcastId) return;
-    if (event['type'] == 'live_viewer_count') {
+    if (event['type'] == 'error') {
+      if (mounted) {
+        setState(
+          () => _error =
+              event['detail']?.toString() ?? 'The live host is unavailable.',
+        );
+      }
+    } else if (event['type'] == 'live_viewer_count') {
       final count = int.tryParse('${event['viewer_count']}');
       if (count != null && mounted) setState(() => _viewerCount = count);
     } else if (event['type'] == 'live_ended') {

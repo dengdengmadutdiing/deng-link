@@ -40,42 +40,42 @@ class _LinkHubTabState extends State<LinkHubTab> {
     ),
   ];
 
-  static const _marketItems = [
-    (
-      title: 'Handwoven market basket',
-      category: 'Handmade · Home',
-      price: 'SSP 18,000',
-      location: 'Konyo Konyo, Juba',
-      seller: 'Achol Kuol',
-      icon: Icons.shopping_basket_outlined,
-    ),
-    (
-      title: 'Refurbished laptop · 8 GB RAM',
-      category: 'Electronics',
-      price: 'SSP 185,000',
-      location: 'Munuki, Juba',
-      seller: 'Garang Mabior',
-      icon: Icons.laptop_outlined,
-    ),
-    (
-      title: 'Weekend portrait photography',
-      category: 'Services · Photography',
-      price: 'From SSP 35,000',
-      location: 'Juba',
-      seller: 'Nyibol Atem',
-      icon: Icons.photo_camera_outlined,
-    ),
-  ];
-
   final Set<String> _joinedCircles = {};
   List<Map<String, dynamic>> _savedPosts = [];
+  List<Map<String, dynamic>> _marketListings = [];
   bool _loadingSaved = true;
+  bool _loadingMarketListings = true;
   String? _savedError;
+  String? _marketListingsError;
 
   @override
   void initState() {
     super.initState();
     unawaited(_loadSavedLinks());
+    unawaited(_loadMarketplaceListings());
+  }
+
+  Future<void> _loadMarketplaceListings() async {
+    if (mounted) {
+      setState(() {
+        _loadingMarketListings = true;
+        _marketListingsError = null;
+      });
+    }
+    try {
+      final listings = await widget.api.getMarketplaceListings();
+      if (!mounted) return;
+      setState(() {
+        _marketListings = listings;
+        _loadingMarketListings = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _marketListingsError = error is ApiException ? error.message : '$error';
+        _loadingMarketListings = false;
+      });
+    }
   }
 
   Future<void> _loadSavedLinks() async {
@@ -241,33 +241,62 @@ class _LinkHubTabState extends State<LinkHubTab> {
         _HubSectionTitle(
           title: 'Local Market',
           detail: 'Browse community listings in and around Juba.',
+          trailing: IconButton(
+            tooltip: 'Refresh local listings',
+            onPressed: _loadMarketplaceListings,
+            icon: const Icon(Icons.refresh),
+          ),
         ),
-        for (final item in _marketItems)
-          Card(
-            margin: const EdgeInsets.only(bottom: 8),
-            child: ListTile(
-              leading: CircleAvatar(
-                backgroundColor: theme.colorScheme.secondaryContainer,
-                child: Icon(
-                  item.icon,
-                  color: theme.colorScheme.onSecondaryContainer,
+        if (_loadingMarketListings && _marketListings.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(20),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (_marketListingsError != null && _marketListings.isEmpty)
+          ListTile(
+            title: Text('Could not load local listings: $_marketListingsError'),
+            trailing: IconButton(
+              tooltip: 'Retry loading local listings',
+              onPressed: _loadMarketplaceListings,
+              icon: const Icon(Icons.refresh),
+            ),
+          )
+        else if (_marketListings.isEmpty)
+          const ListTile(
+            leading: Icon(Icons.storefront_outlined),
+            title: Text('No local listings yet.'),
+            subtitle: Text('Community listings will appear here.'),
+          )
+        else
+          for (final item in _marketListings)
+            Card(
+              margin: const EdgeInsets.only(bottom: 8),
+              child: ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: theme.colorScheme.secondaryContainer,
+                  child: Icon(switch (item['category']) {
+                    'service' => Icons.handyman_outlined,
+                    'job' => Icons.work_outline,
+                    _ => Icons.shopping_bag_outlined,
+                  }, color: theme.colorScheme.onSecondaryContainer),
+                ),
+                title: Text(
+                  '${item['title']}',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                  '${item['currency']} ${item['price']} · ${item['location']}',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => _showMarketItem(
+                  title: '${item['title']}',
+                  category: '${item['category']}',
+                  price: '${item['currency']} ${item['price']}',
+                  location: '${item['location']}',
+                  seller: '${item['author_name']}',
                 ),
               ),
-              title: Text(
-                item.title,
-                style: const TextStyle(fontWeight: FontWeight.w700),
-              ),
-              subtitle: Text('${item.price} · ${item.location}'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => _showMarketItem(
-                title: item.title,
-                category: item.category,
-                price: item.price,
-                location: item.location,
-                seller: item.seller,
-              ),
             ),
-          ),
         const SizedBox(height: 12),
         _HubSectionTitle(
           title: 'Saved Vault',
