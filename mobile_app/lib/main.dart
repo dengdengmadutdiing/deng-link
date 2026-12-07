@@ -49,21 +49,28 @@ class _DengLinkAppState extends State<DengLinkApp> {
     try {
       await _api.restoreSession();
       if (_api.isAuthenticated) {
-        try {
+        final cachedProfile = _api.cachedUserProfile;
+        if (cachedProfile != null) {
+          if (mounted) setState(() => _profile = cachedProfile);
+          unawaited(_refreshCachedSession());
+        } else {
           final profile = await _api.getCurrentUser();
           await _handleAuthenticated(profile);
-        } on ApiException catch (error) {
-          if (error.statusCode == 401 || error.statusCode == 403) {
-            await _api.clearStoredSession();
-          } else {
-            rethrow;
-          }
         }
       }
     } catch (error) {
       _sessionRestoreError = '$error';
     } finally {
       if (mounted) setState(() => _isRestoringSession = false);
+    }
+  }
+
+  Future<void> _refreshCachedSession() async {
+    try {
+      final profile = await _api.getCurrentUser();
+      await _handleAuthenticated(profile);
+    } on Object catch (error) {
+      debugPrint('Could not refresh the cached Deng Link session: $error');
     }
   }
 

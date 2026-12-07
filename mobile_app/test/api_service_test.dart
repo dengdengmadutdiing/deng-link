@@ -44,6 +44,9 @@ void main() {
     });
     final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
     await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+    expect(api.cachedUserProfile?['id'], 42);
+    final preferences = await SharedPreferences.getInstance();
+    expect(preferences.getString('deng_link_user_profile_v1'), isNotNull);
 
     final restoredApi = ApiService(
       baseUrl: 'http://127.0.0.1:8000',
@@ -51,10 +54,56 @@ void main() {
     );
     await restoredApi.restoreSession();
     expect(restoredApi.isAuthenticated, isTrue);
+    expect(restoredApi.cachedUserProfile?['full_name'], 'Test User');
     expect((await restoredApi.getCurrentUser())['id'], 42);
 
     await restoredApi.logOut();
     expect(restoredApi.isAuthenticated, isFalse);
+    expect(preferences.getString('deng_link_auth_token_v1'), isNull);
+    expect(preferences.getString('deng_link_user_profile_v1'), isNull);
+    await api.dispose();
+    await restoredApi.dispose();
+  });
+
+  test('caches conversations per restored user', () async {
+    final conversation = {
+      'id': 7,
+      'full_name': 'Cached Conversation',
+      'last_message_preview': 'Hello',
+    };
+    var conversationRequests = 0;
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'conversation-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/messages/conversations') {
+        conversationRequests++;
+        return http.Response(
+          jsonEncode({
+            'conversations': [conversation],
+          }),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+    expect(await api.getConversations(), [conversation]);
+
+    final restoredApi = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: client,
+    );
+    await restoredApi.restoreSession();
+    expect(await restoredApi.getCachedConversations(), [conversation]);
+    expect(conversationRequests, 1);
     await api.dispose();
     await restoredApi.dispose();
   });
@@ -456,6 +505,7 @@ void main() {
 
     expect(profile['id'], 43);
     expect(api.isAuthenticated, isTrue);
+    expect(api.cachedUserProfile?['id'], 43);
     await api.dispose();
   });
 

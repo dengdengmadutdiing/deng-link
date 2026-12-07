@@ -20,6 +20,8 @@ class ApiException implements Exception {
 
 class ApiService {
   static const _authTokenPreferenceKey = 'deng_link_auth_token_v1';
+  static const _userProfilePreferenceKey = 'deng_link_user_profile_v1';
+  static const _conversationPreferencePrefix = 'deng_link_conversations_v1_';
 
   ApiService.forCurrentPlatform({http.Client? client})
     : baseUrl = 'https://deng-link-api.onrender.com',
@@ -33,6 +35,7 @@ class ApiService {
   final StreamController<Map<String, dynamic>> _events =
       StreamController<Map<String, dynamic>>.broadcast();
   String? _token;
+  Map<String, dynamic>? _cachedUserProfile;
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _socketSubscription;
   Timer? _reconnectTimer;
@@ -43,10 +46,23 @@ class ApiService {
 
   Stream<Map<String, dynamic>> get events => _events.stream;
   bool get isAuthenticated => _token != null;
+  Map<String, dynamic>? get cachedUserProfile =>
+      _cachedUserProfile == null ? null : Map.of(_cachedUserProfile!);
 
   Future<void> restoreSession() async {
     final preferences = await SharedPreferences.getInstance();
     _token = preferences.getString(_authTokenPreferenceKey);
+    final savedProfile = preferences.getString(_userProfilePreferenceKey);
+    if (savedProfile == null) {
+      _cachedUserProfile = null;
+      return;
+    }
+    try {
+      final decoded = jsonDecode(savedProfile);
+      _cachedUserProfile = decoded is Map<String, dynamic> ? decoded : null;
+    } on FormatException {
+      _cachedUserProfile = null;
+    }
   }
 
   Future<void> clearStoredSession() async {
@@ -55,7 +71,13 @@ class ApiService {
     await _closeWebSocket();
     final preferences = await SharedPreferences.getInstance();
     await preferences.remove(_authTokenPreferenceKey);
+    await preferences.remove(_userProfilePreferenceKey);
+    final conversationKey = _conversationPreferenceKey;
+    if (conversationKey != null) {
+      await preferences.remove(conversationKey);
+    }
     _token = null;
+    _cachedUserProfile = null;
   }
 
   String resolveUrl(String path) {
@@ -64,12 +86,14 @@ class ApiService {
   }
 
   Future<Map<String, dynamic>> getCurrentUser() async {
-    return _mapFromResponse(
+    final profile = _mapFromResponse(
       await _client.get(
         Uri.parse('$baseUrl/me'),
         headers: _authorizedHeaders(),
       ),
     );
+    await _storeCachedUserProfile(profile);
+    return profile;
   }
 
   Future<Map<String, String>> getAppVersion() async {
@@ -93,7 +117,7 @@ class ApiService {
       'password': password,
     });
     final profile = _asProfile(response['user']);
-    await _storeAuthToken(response['token']);
+    await _storeAuthToken(response['token'], profile);
     return profile;
   }
 
@@ -131,7 +155,7 @@ class ApiService {
       'developer_secret_key': developerSecretKey,
     });
     final profile = _asProfile(response['user']);
-    await _storeAuthToken(response['token']);
+    await _storeAuthToken(response['token'], profile);
     return profile;
   }
 
@@ -224,20 +248,72 @@ class ApiService {
       'country': country,
     });
     final profile = _asProfile(response['user']);
-    await _storeAuthToken(response['token']);
+    await _storeAuthToken(response['token'], profile);
     return profile;
   }
 
-  Future<void> _storeAuthToken(dynamic value) async {
+  Future<void> _storeAuthToken(
+    dynamic value,
+    Map<String, dynamic> profile,
+  ) async {
     if (value is! String || value.isEmpty) {
       throw const ApiException('The server did not return a sign-in token.');
     }
+    await _storeCachedUserProfile(profile);
     final preferences = await SharedPreferences.getInstance();
     final saved = await preferences.setString(_authTokenPreferenceKey, value);
     if (!saved) {
       throw const ApiException('Could not save your sign-in session.');
     }
     _token = value;
+  }
+
+  Future<void> _storeCachedUserProfile(Map<String, dynamic> profile) async {
+    final preferences = await SharedPreferences.getInstance();
+    final saved = await preferences.setString(
+      _userProfilePreferenceKey,
+      jsonEncode(profile),
+    );
+    if (!saved) {
+      throw const ApiException('Could not save your profile on this device.');
+    }
+    _cachedUserProfile = Map.of(profile);
+  }
+
+  String? get _conversationPreferenceKey {
+    final userId = _cachedUserProfile?['id'];
+    if (userId == null) return null;
+    return '$_conversationPreferencePrefix$userId';
+  }
+
+  Future<List<Map<String, dynamic>>> getCachedConversations() async {
+    final key = _conversationPreferenceKey;
+    if (key == null) return [];
+    final preferences = await SharedPreferences.getInstance();
+    final saved = preferences.getString(key);
+    if (saved == null) return [];
+    try {
+      final decoded = jsonDecode(saved);
+      if (decoded is! List) return [];
+      return decoded.whereType<Map<String, dynamic>>().toList();
+    } on FormatException {
+      debugPrint('Ignoring unreadable cached conversations.');
+      return [];
+    }
+  }
+
+  Future<void> _cacheConversations(
+    List<Map<String, dynamic>> conversations,
+  ) async {
+    final key = _conversationPreferenceKey;
+    if (key == null) return;
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final saved = await preferences.setString(key, jsonEncode(conversations));
+      if (!saved) debugPrint('Could not cache recent conversations.');
+    } on Object catch (error) {
+      debugPrint('Could not cache recent conversations: $error');
+    }
   }
 
   Future<Map<String, dynamic>> _postJson(
@@ -786,13 +862,15 @@ class ApiService {
   }
 
   Future<List<Map<String, dynamic>>> getConversations() async {
-    return _listFromResponse(
+    final conversations = _listFromResponse(
       await _client.get(
         Uri.parse('$baseUrl/messages/conversations'),
         headers: _authorizedHeaders(),
       ),
       'conversations',
     );
+    await _cacheConversations(conversations);
+    return conversations;
   }
 
   Future<List<Map<String, dynamic>>> getFriendRequests() async {
@@ -1092,7 +1170,11 @@ class ApiService {
         if (entry.value != null) entry.key: entry.value!,
     });
     final streamedResponse = await _client.send(request);
-    return _mapFromResponse(await http.Response.fromStream(streamedResponse));
+    final profile = _mapFromResponse(
+      await http.Response.fromStream(streamedResponse),
+    );
+    await _storeCachedUserProfile(profile);
+    return profile;
   }
 
   Future<Map<String, dynamic>> getUserSettings() async {

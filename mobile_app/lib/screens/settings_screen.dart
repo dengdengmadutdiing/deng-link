@@ -3332,6 +3332,8 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
           title: const Text('Developer / Admin Controls'),
           bottom: TabBar(
             controller: _tabController,
+            isScrollable: true,
+            tabAlignment: TabAlignment.start,
             tabs: const [
               Tab(text: 'Users', icon: Icon(Icons.people_outline)),
               Tab(text: 'Audit', icon: Icon(Icons.receipt_long_outlined)),

@@ -2679,52 +2679,150 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ],
         ),
-        bottomNavigationBar: NavigationBar(
-          labelBehavior: NavigationDestinationLabelBehavior.onlyShowSelected,
-          selectedIndex: _selectedTab,
-          onDestinationSelected: (index) {
-            setState(() => _selectedTab = index);
-            if (index == 3) unawaited(_markNotificationsRead());
-          },
-          destinations: [
-            NavigationDestination(
-              icon: Icon(Icons.home_outlined),
-              selectedIcon: Icon(Icons.home),
-              label: strings.linkStream,
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.people_outline),
-              selectedIcon: Icon(Icons.people),
-              label: strings.connections,
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.ondemand_video_outlined),
-              selectedIcon: Icon(Icons.ondemand_video),
-              label: 'Link Clips',
-            ),
-            NavigationDestination(
-              icon: Badge(
-                isLabelVisible: _unreadNotifications > 0,
-                label: Text(
-                  _unreadNotifications > 9 ? '9+' : '$_unreadNotifications',
-                ),
-                child: const Icon(Icons.notifications_none),
+        bottomNavigationBar: Container(
+          decoration: BoxDecoration(
+            color: scheme.surface,
+            border: Border(top: BorderSide(color: scheme.outlineVariant)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: SizedBox(
+              height: 58,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _bottomNavigationItem(
+                      index: 0,
+                      label: strings.linkStream,
+                      icon: const Icon(Icons.home_outlined),
+                      selectedIcon: const Icon(Icons.home),
+                      scheme: scheme,
+                    ),
+                  ),
+                  Expanded(
+                    child: _bottomNavigationItem(
+                      index: 1,
+                      label: strings.connections,
+                      icon: const Icon(Icons.people_outline),
+                      selectedIcon: const Icon(Icons.people),
+                      scheme: scheme,
+                    ),
+                  ),
+                  Expanded(
+                    child: _bottomNavigationItem(
+                      index: 2,
+                      label: 'Link Clips',
+                      icon: const Icon(Icons.ondemand_video_outlined),
+                      selectedIcon: const Icon(Icons.ondemand_video),
+                      scheme: scheme,
+                    ),
+                  ),
+                  Expanded(
+                    child: _bottomNavigationItem(
+                      index: 3,
+                      label: strings.notifications,
+                      icon: Badge(
+                        isLabelVisible: _unreadNotifications > 0,
+                        label: Text(
+                          _unreadNotifications > 9
+                              ? '9+'
+                              : '$_unreadNotifications',
+                        ),
+                        child: const Icon(Icons.notifications_none),
+                      ),
+                      selectedIcon: Badge(
+                        isLabelVisible: _unreadNotifications > 0,
+                        label: Text(
+                          _unreadNotifications > 9
+                              ? '9+'
+                              : '$_unreadNotifications',
+                        ),
+                        child: const Icon(Icons.notifications),
+                      ),
+                      scheme: scheme,
+                    ),
+                  ),
+                  Expanded(
+                    child: _bottomNavigationItem(
+                      index: 4,
+                      label: 'Link Hub',
+                      icon: const Icon(Icons.hub_outlined),
+                      selectedIcon: const Icon(Icons.hub),
+                      scheme: scheme,
+                    ),
+                  ),
+                ],
               ),
-              selectedIcon: Badge(
-                isLabelVisible: _unreadNotifications > 0,
-                label: Text(
-                  _unreadNotifications > 9 ? '9+' : '$_unreadNotifications',
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _bottomNavigationItem({
+    required int index,
+    required String label,
+    required Widget icon,
+    required Widget selectedIcon,
+    required ColorScheme scheme,
+  }) {
+    final selected = _selectedTab == index;
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      excludeSemantics: true,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: () {
+          setState(() => _selectedTab = index);
+          if (index == 3) unawaited(_markNotificationsRead());
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 3),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 150),
+                height: 28,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  color: selected
+                      ? scheme.secondary.withValues(alpha: 0.24)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(14),
                 ),
-                child: const Icon(Icons.notifications),
+                child: IconTheme(
+                  data: IconThemeData(
+                    size: 21,
+                    color: selected ? scheme.primary : scheme.onSurfaceVariant,
+                  ),
+                  child: selected ? selectedIcon : icon,
+                ),
               ),
-              label: strings.notifications,
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.hub_outlined),
-              selectedIcon: Icon(Icons.hub),
-              label: 'Link Hub',
-            ),
-          ],
+              const SizedBox(height: 2),
+              SizedBox(
+                height: 13,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: TextStyle(
+                      color: selected
+                          ? scheme.primary
+                          : scheme.onSurfaceVariant,
+                      fontSize: 9,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

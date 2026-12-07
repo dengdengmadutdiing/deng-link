@@ -6304,7 +6304,10 @@ def _require_message_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You cannot message yourself",
         )
-    if get_user_by_id(connection, other_user) is None:
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT id FROM users WHERE id = %s", (other_user,))
+        user = cursor.fetchone()
+    if user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
@@ -6352,10 +6355,10 @@ def _message_record(
                    m.expires_at,
                    m.is_deleted_by_user, m.unsent_after_window,
                    m.deleted_for_sender, m.deleted_for_recipient,
-                   u.full_name AS sender_name,
+                   COALESCE(u.full_name, 'Deng Link member') AS sender_name,
                    u.profile_photo AS sender_profile_photo
             FROM deng_link_messages m
-            JOIN users u ON u.id = m.sender_id
+            LEFT JOIN users u ON u.id = m.sender_id
             WHERE m.id = %s
             """,
                 (message_id,),
@@ -6379,10 +6382,10 @@ def _message_record(
                        FALSE AS unsent_after_window,
                        FALSE AS deleted_for_sender,
                        FALSE AS deleted_for_recipient,
-                       u.full_name AS sender_name,
+                       COALESCE(u.full_name, 'Deng Link member') AS sender_name,
                        u.profile_photo AS sender_profile_photo
                 FROM deng_link_messages m
-                JOIN users u ON u.id = m.sender_id
+                LEFT JOIN users u ON u.id = m.sender_id
                 WHERE m.id = %s
                 """,
                 (message_id,),
@@ -6555,9 +6558,8 @@ async def get_conversations(
     connection: pymysql.Connection = Depends(get_db),
 ):
     await _mark_messages_delivered(connection, user_id)
-    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
-        cursor.execute(
-            """
+    conversation_queries = (
+        """
             SELECT u.id, u.full_name, u.phone_or_email, u.profile_photo,
                    u.is_online, f.id AS friendship_id,
                    CASE
@@ -6596,23 +6598,62 @@ async def get_conversations(
               AND m.id IS NOT NULL
             ORDER BY m.created_at DESC, u.is_online DESC, u.full_name ASC
             """,
-            (
-                user_id,
-                user_id,
-                user_id,
-                user_id,
-                user_id,
-                user_id,
-                user_id,
-            ),
-        )
-        conversations = cursor.fetchall()
+        """
+            SELECT u.id, u.full_name, u.phone_or_email, u.profile_photo,
+                   u.is_online, f.id AS friendship_id,
+                   COALESCE(m.content, 'Start a conversation')
+                       AS last_message_preview,
+                   m.created_at AS last_message_at
+            FROM deng_link_friendships f
+            JOIN users u ON u.id = CASE
+                WHEN f.requester_id = %s THEN f.addressee_id
+                ELSE f.requester_id
+            END
+            LEFT JOIN deng_link_messages m ON m.id = (
+                SELECT latest.id
+                FROM deng_link_messages latest
+                WHERE ((latest.sender_id = %s AND latest.recipient_id = u.id)
+                   OR (latest.sender_id = u.id AND latest.recipient_id = %s))
+                ORDER BY latest.created_at DESC, latest.id DESC
+                LIMIT 1
+            )
+            WHERE f.status = 'accepted'
+              AND (f.requester_id = %s OR f.addressee_id = %s)
+              AND m.id IS NOT NULL
+            ORDER BY m.created_at IS NULL ASC, m.created_at DESC,
+                     u.is_online DESC, u.full_name ASC
+            """,
+    )
+    parameters = (
+        (user_id,) * 7,
+        (user_id,) * 5,
+    )
+    conversations: list[dict[str, Any]] = []
+    for query_index, query in enumerate(conversation_queries):
+        try:
+            with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+                cursor.execute(query, parameters[query_index])
+                conversations = cursor.fetchall() or []
+            break
+        except pymysql.MySQLError as exc:
+            connection.rollback()
+            if not _is_missing_column_error(exc) or query_index == len(
+                conversation_queries
+            ) - 1:
+                logger.exception("Unable to load conversations")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Unable to load conversations",
+                ) from exc
+            logger.warning(
+                "Retrying conversation query without optional message columns: %s",
+                exc,
+            )
     for conversation in conversations:
-        conversation["is_online"] = bool(conversation["is_online"])
-        if conversation["last_message_at"] is not None:
-            conversation["last_message_at"] = conversation[
-                "last_message_at"
-            ].isoformat()
+        conversation["is_online"] = bool(conversation.get("is_online"))
+        conversation["last_message_at"] = _serialize_message_timestamp(
+            conversation.get("last_message_at")
+        )
     return {"conversations": conversations}
 
 
@@ -7127,10 +7168,10 @@ async def _get_messages(
                        m.expires_at, m.is_deleted_by_user,
                        m.unsent_after_window, m.deleted_for_sender,
                        m.deleted_for_recipient,
-                       u.full_name AS sender_name,
+                       COALESCE(u.full_name, 'Deng Link member') AS sender_name,
                        u.profile_photo AS sender_profile_photo
                 FROM deng_link_messages m
-                JOIN users u ON u.id = m.sender_id
+                LEFT JOIN users u ON u.id = m.sender_id
             """ + conversation_filter + visible_filter + """
                 ORDER BY m.created_at DESC, m.id DESC
                 LIMIT %s
@@ -7144,10 +7185,10 @@ async def _get_messages(
                        NULL AS read_at, m.expires_at, m.is_deleted_by_user,
                        m.unsent_after_window, m.deleted_for_sender,
                        m.deleted_for_recipient,
-                       u.full_name AS sender_name,
+                       COALESCE(u.full_name, 'Deng Link member') AS sender_name,
                        u.profile_photo AS sender_profile_photo
                 FROM deng_link_messages m
-                JOIN users u ON u.id = m.sender_id
+                LEFT JOIN users u ON u.id = m.sender_id
             """ + conversation_filter + visible_filter + """
                 ORDER BY m.created_at DESC, m.id DESC
                 LIMIT %s
@@ -7163,16 +7204,12 @@ async def _get_messages(
                        FALSE AS unsent_after_window,
                        FALSE AS deleted_for_sender,
                        FALSE AS deleted_for_recipient,
-                       u.full_name AS sender_name,
+                       COALESCE(u.full_name, 'Deng Link member') AS sender_name,
                        u.profile_photo AS sender_profile_photo
                 FROM deng_link_messages m
-                JOIN users u ON u.id = m.sender_id
+                LEFT JOIN users u ON u.id = m.sender_id
             """ + conversation_filter + """
-                AND (
-                    m.is_deleted_by_user = FALSE
-                    OR m.unsent_after_window = TRUE
-                )
-                ORDER BY m.created_at DESC, m.id DESC
+            ORDER BY m.created_at DESC, m.id DESC
                 LIMIT %s
             """,
             (user_id, other_id, other_id, user_id, limit),

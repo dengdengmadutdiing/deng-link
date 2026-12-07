@@ -28,6 +28,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   List<Map<String, dynamic>> _friends = [];
   bool _loading = true;
   bool _loadingFriends = true;
+  bool _hasLoadedConversations = false;
   String? _error;
   String? _friendsError;
 
@@ -35,6 +36,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   void initState() {
     super.initState();
     _eventSubscription = widget.api.events.listen(_handleEvent);
+    unawaited(_loadCachedConversations());
     unawaited(_loadConversations());
     unawaited(_loadFriends());
   }
@@ -92,14 +94,33 @@ class _MessengerScreenState extends State<MessengerScreen> {
       setState(() {
         _conversations = conversations;
         _loading = false;
+        _hasLoadedConversations = true;
         _error = null;
       });
     } catch (error) {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = error is ApiException ? error.message : '$error';
+        _error = _conversations.isEmpty
+            ? error is ApiException
+                  ? error.message
+                  : '$error'
+            : null;
       });
+    }
+  }
+
+  Future<void> _loadCachedConversations() async {
+    try {
+      final conversations = await widget.api.getCachedConversations();
+      if (!mounted || _hasLoadedConversations || conversations.isEmpty) return;
+      setState(() {
+        _conversations = conversations;
+        _loading = false;
+        _error = null;
+      });
+    } on Object catch (error) {
+      debugPrint('Could not load cached conversations: $error');
     }
   }
 

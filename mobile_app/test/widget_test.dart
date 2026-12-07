@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -145,6 +146,58 @@ void main() {
     expect(find.text('English'), findsNothing);
     expect(find.byTooltip('Choose language'), findsNothing);
     expect(find.text('Log In'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('restores cached sessions into home while refreshing /me', (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({
+      'deng_link_auth_token_v1': 'saved-token',
+      'deng_link_user_profile_v1': jsonEncode({
+        'id': 42,
+        'full_name': 'Cached User',
+      }),
+    });
+    final meResponse = Completer<http.Response>();
+    var requestedCurrentUser = false;
+    final api = ApiService(
+      baseUrl: 'https://deng-link-api.onrender.com',
+      client: MockClient((request) async {
+        if (request.url.path == '/me') {
+          requestedCurrentUser = true;
+          return meResponse.future;
+        }
+        if (request.url.path == '/app-version') {
+          return http.Response(
+            jsonEncode({
+              'latest_version': '1.1.0',
+              'download_url': 'https://github.com',
+            }),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'detail': 'Not found'}), 404);
+      }),
+    );
+
+    await tester.pumpWidget(DengLinkApp(api: api));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byType(HomeScreen), findsOneWidget);
+    expect(find.byType(AuthScreen), findsNothing);
+    expect(requestedCurrentUser, isTrue);
+
+    meResponse.complete(
+      http.Response(jsonEncode({'detail': 'Expired token'}), 401),
+    );
+    await tester.pump();
+    await tester.pump();
+    final preferences = await SharedPreferences.getInstance();
+    expect(preferences.getString('deng_link_auth_token_v1'), 'saved-token');
+
     await tester.pumpWidget(const SizedBox.shrink());
     await api.dispose();
   });
@@ -353,13 +406,92 @@ void main() {
       ),
     );
 
-    final label = find.text('Link Stream');
-    expect(label, findsOneWidget);
-    final labelBounds = tester.getRect(label);
-    expect(labelBounds.left, greaterThanOrEqualTo(0));
-    expect(labelBounds.right, lessThanOrEqualTo(320));
+    for (final text in [
+      'Link Stream',
+      'Connections',
+      'Link Clips',
+      'Notifications',
+      'Link Hub',
+    ]) {
+      final label = find.text(text);
+      expect(label, findsOneWidget);
+      final labelBounds = tester.getRect(label);
+      expect(labelBounds.left, greaterThanOrEqualTo(0), reason: text);
+      expect(labelBounds.right, lessThanOrEqualTo(320), reason: text);
+    }
     expect(tester.takeException(), isNull);
 
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('shows cached conversations while refreshing Link Chat', (
+    WidgetTester tester,
+  ) async {
+    final conversation = {
+      'id': 7,
+      'full_name': 'Cached Friend',
+      'last_message_preview': 'Hello',
+    };
+    final refreshResponse = Completer<http.Response>();
+    var conversationRequests = 0;
+    final api = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: MockClient((request) async {
+        if (request.url.path == '/login') {
+          return http.Response(
+            jsonEncode({
+              'token': 'conversation-token',
+              'user': {'id': 42, 'full_name': 'Test User'},
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/messages/conversations') {
+          conversationRequests++;
+          if (conversationRequests == 1) {
+            return http.Response(
+              jsonEncode({
+                'conversations': [conversation],
+              }),
+              200,
+            );
+          }
+          return refreshResponse.future;
+        }
+        if (request.url.path == '/friends') {
+          return http.Response(jsonEncode({'friends': []}), 200);
+        }
+        return http.Response(jsonEncode({'detail': 'Not found'}), 404);
+      }),
+    );
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+    await api.getConversations();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MessengerScreen(
+          api: api,
+          profile: const {'id': 42, 'full_name': 'Test User'},
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Cached Friend'), findsOneWidget);
+    expect(conversationRequests, 2);
+
+    refreshResponse.complete(
+      http.Response(
+        jsonEncode({
+          'conversations': [conversation],
+        }),
+        200,
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
     await tester.pumpWidget(const SizedBox.shrink());
     await api.dispose();
   });
