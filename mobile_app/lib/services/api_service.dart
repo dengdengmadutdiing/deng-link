@@ -18,7 +18,7 @@ class ApiException implements Exception {
 
 class ApiService {
   ApiService.forCurrentPlatform({http.Client? client})
-    : baseUrl = 'https://onrender.com',
+    : baseUrl = 'https://deng-link-api.onrender.com',
       _client = client ?? http.Client();
 
   ApiService({required this.baseUrl, http.Client? client})
