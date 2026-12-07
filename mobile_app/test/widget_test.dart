@@ -497,7 +497,7 @@ void main() {
     WidgetTester tester,
   ) async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'member-token',

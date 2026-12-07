@@ -17,7 +17,7 @@ void main() {
 
   test('requests authenticated ICE server configuration', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -67,7 +67,7 @@ void main() {
 
   test('uses authenticated Link Hub and Connections endpoints', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -141,7 +141,7 @@ void main() {
 
   test('uses authenticated Quick Hub community endpoints', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -243,7 +243,7 @@ void main() {
 
   test('updates Chronicle post audience and pin state', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -283,7 +283,7 @@ void main() {
 
   test('submits authenticated support tickets', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -325,7 +325,7 @@ void main() {
       if (request.url.path == '/me/logout') {
         return http.Response(jsonEncode({'status': 'logged_out'}), 200);
       }
-      expect(request.url.path, '/register');
+      expect(request.url.path, '/auth/register');
       expect(jsonDecode(request.body), {
         'full_name': 'Deng Madut Diing',
         'phone_or_email': 'deng@example.test',
@@ -362,7 +362,7 @@ void main() {
 
   test('admin service desk lists and updates support tickets', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'admin-token',
@@ -413,7 +413,7 @@ void main() {
 
   test('records an authenticated post spread', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'member-token',
@@ -444,7 +444,7 @@ void main() {
 
   test('uses authenticated post and comment moderation endpoints', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -529,7 +529,7 @@ void main() {
 
   test('uses authenticated live broadcast and comment endpoints', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'test-token',
@@ -675,7 +675,7 @@ void main() {
     'persists account settings, verification, reports, and sessions',
     () async {
       final client = MockClient((request) async {
-        if (request.url.path == '/login') {
+        if (request.url.path == '/auth/login') {
           return http.Response(
             jsonEncode({
               'token': 'settings-token',
@@ -781,7 +781,7 @@ void main() {
 
   test('uses authenticated chat timers and admin review endpoints', () async {
     final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+      if (request.url.path == '/auth/login') {
         return http.Response(
           jsonEncode({
             'token': 'admin-token',

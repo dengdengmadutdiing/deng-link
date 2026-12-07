@@ -57,7 +57,7 @@ class ApiService {
     required String phoneOrEmail,
     required String password,
   }) async {
-    final response = await _postJson('/login', {
+    final response = await _postJson('/auth/login', {
       'phone_or_email': phoneOrEmail,
       'password': password,
     });
@@ -170,7 +170,7 @@ class ApiService {
     String city = '',
     String country = '',
   }) async {
-    final response = await _postJson('/register', {
+    final response = await _postJson('/auth/register', {
       'full_name': fullName,
       'phone_or_email': phoneOrEmail,
       'password': password,
