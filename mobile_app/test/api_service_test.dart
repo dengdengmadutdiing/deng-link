@@ -70,6 +70,13 @@ void main() {
       'id': 7,
       'full_name': 'Cached Conversation',
       'last_message_preview': 'Hello',
+      'last_message_at': '2026-05-02T12:00:00',
+    };
+    final olderConversation = {
+      'id': 8,
+      'full_name': 'Older Conversation',
+      'last_message_preview': 'Earlier',
+      'last_message_at': '2026-05-01T12:00:00',
     };
     var conversationRequests = 0;
     final client = MockClient((request) async {
@@ -82,11 +89,11 @@ void main() {
           200,
         );
       }
-      if (request.url.path == '/messages/conversations') {
+      if (request.url.path == '/conversations') {
         conversationRequests++;
         return http.Response(
           jsonEncode({
-            'conversations': [conversation],
+            'conversations': [olderConversation, conversation],
           }),
           200,
         );
@@ -95,17 +102,54 @@ void main() {
     });
     final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
     await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
-    expect(await api.getConversations(), [conversation]);
+    expect(await api.getConversations(), [conversation, olderConversation]);
 
     final restoredApi = ApiService(
       baseUrl: 'http://127.0.0.1:8000',
       client: client,
     );
     await restoredApi.restoreSession();
-    expect(await restoredApi.getCachedConversations(), [conversation]);
+    expect(await restoredApi.getCachedConversations(), [
+      conversation,
+      olderConversation,
+    ]);
     expect(conversationRequests, 1);
     await api.dispose();
     await restoredApi.dispose();
+  });
+
+  test('loads active users from the active-users endpoint', () async {
+    final user = {
+      'id': 51,
+      'full_name': 'Active User',
+      'profile_photo': '/media/active',
+      'is_online': true,
+    };
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'active-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      expect(request.url.path, '/active-users');
+      expect(request.headers['Authorization'], 'Bearer active-token');
+      return http.Response(
+        jsonEncode({
+          'users': [user],
+        }),
+        200,
+      );
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+
+    expect(await api.getActiveUsers(), [user]);
+
+    await api.dispose();
   });
 
   test('fetches app version without authentication', () async {
@@ -115,6 +159,7 @@ void main() {
       return http.Response(
         jsonEncode({
           'latest_version': '1.1.0',
+          'about_text': 'About Deng Link',
           'download_url': 'https://github.com',
         }),
         200,
@@ -124,6 +169,7 @@ void main() {
 
     expect(await api.getAppVersion(), {
       'latest_version': '1.1.0',
+      'about_text': 'About Deng Link',
       'download_url': 'https://github.com',
     });
     await api.dispose();
@@ -198,7 +244,7 @@ void main() {
         expect(request.method, 'POST');
         return http.Response(jsonEncode({'post_id': 23, 'saved': true}), 200);
       }
-      if (request.url.path == '/messages/conversations') {
+      if (request.url.path == '/conversations') {
         return http.Response(jsonEncode({'conversations': []}), 200);
       }
       if (request.url.path == '/connections/suggestions') {

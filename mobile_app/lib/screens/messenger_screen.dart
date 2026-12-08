@@ -25,12 +25,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
   late final StreamSubscription<Map<String, dynamic>> _eventSubscription;
   final TextEditingController _searchController = TextEditingController();
   List<Map<String, dynamic>> _conversations = [];
-  List<Map<String, dynamic>> _friends = [];
+  List<Map<String, dynamic>> _activeUsers = [];
   bool _loading = true;
-  bool _loadingFriends = true;
+  bool _loadingActiveUsers = true;
   bool _hasLoadedConversations = false;
   String? _error;
-  String? _friendsError;
+  String? _activeUsersError;
 
   @override
   void initState() {
@@ -38,7 +38,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     _eventSubscription = widget.api.events.listen(_handleEvent);
     unawaited(_loadCachedConversations());
     unawaited(_loadConversations());
-    unawaited(_loadFriends());
+    unawaited(_loadActiveUsers());
   }
 
   @override
@@ -58,7 +58,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
         type == 'message_deleted') {
       unawaited(_loadConversations());
       if (type != 'message' && type != 'message_deleted') {
-        unawaited(_loadFriends());
+        unawaited(_loadActiveUsers());
       }
     } else if (type == 'presence') {
       final userId = int.tryParse('${event['user_id']}');
@@ -66,10 +66,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
       final conversationIndex = _conversations.indexWhere(
         (friend) => friend['id'] == userId,
       );
-      final friendIndex = _friends.indexWhere(
-        (friend) => friend['id'] == userId,
+      final activeIndex = _activeUsers.indexWhere(
+        (user) => user['id'] == userId,
       );
-      if (conversationIndex < 0 && friendIndex < 0) return;
       setState(() {
         if (conversationIndex >= 0) {
           _conversations[conversationIndex] = {
@@ -77,13 +76,18 @@ class _MessengerScreenState extends State<MessengerScreen> {
             'is_online': event['is_online'] == true,
           };
         }
-        if (friendIndex >= 0) {
-          _friends[friendIndex] = {
-            ..._friends[friendIndex],
-            'is_online': event['is_online'] == true,
+        if (event['is_online'] != true && activeIndex >= 0) {
+          _activeUsers.removeAt(activeIndex);
+        } else if (activeIndex >= 0) {
+          _activeUsers[activeIndex] = {
+            ..._activeUsers[activeIndex],
+            'is_online': true,
           };
         }
       });
+      if (event['is_online'] == true && activeIndex < 0) {
+        unawaited(_loadActiveUsers());
+      }
     }
   }
 
@@ -124,20 +128,26 @@ class _MessengerScreenState extends State<MessengerScreen> {
     }
   }
 
-  Future<void> _loadFriends() async {
+  Future<void> _loadActiveUsers() async {
+    if (mounted) {
+      setState(() {
+        _loadingActiveUsers = _activeUsers.isEmpty;
+        _activeUsersError = null;
+      });
+    }
     try {
-      final friends = await widget.api.getFriends();
+      final users = await widget.api.getActiveUsers();
       if (!mounted) return;
       setState(() {
-        _friends = friends;
-        _loadingFriends = false;
-        _friendsError = null;
+        _activeUsers = users;
+        _loadingActiveUsers = false;
+        _activeUsersError = null;
       });
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        _loadingFriends = false;
-        _friendsError = error is ApiException ? error.message : '$error';
+        _loadingActiveUsers = false;
+        _activeUsersError = error is ApiException ? error.message : '$error';
       });
     }
   }
@@ -159,14 +169,18 @@ class _MessengerScreenState extends State<MessengerScreen> {
     return ResponsiveAppFrame(
       child: DefaultTabController(
         length: 2,
+        initialIndex: 0,
         child: Scaffold(
           appBar: AppBar(
             title: const Text('Link Chat'),
-            bottom: const TabBar(
+            bottom: TabBar(
               tabs: [
                 Tab(text: 'Messages', icon: Icon(Icons.forum_outlined)),
                 Tab(text: 'Active Now', icon: Icon(Icons.circle, size: 12)),
               ],
+              onTap: (index) {
+                if (index == 1) unawaited(_loadActiveUsers());
+              },
             ),
           ),
           body: Column(
@@ -244,13 +258,16 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Widget _buildActiveNowList() {
-    if (_loadingFriends) {
+    if (_loadingActiveUsers) {
       return const Center(child: CircularProgressIndicator());
     }
-    if (_friendsError != null) {
-      return _SimpleError(message: _friendsError!, onRetry: _loadFriends);
+    if (_activeUsersError != null) {
+      return _SimpleError(
+        message: _activeUsersError!,
+        onRetry: _loadActiveUsers,
+      );
     }
-    if (_filteredOnlineFriends.isEmpty) {
+    if (_filteredActiveUsers.isEmpty) {
       return const Center(
         child: Padding(
           padding: EdgeInsets.all(28),
@@ -262,10 +279,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
       );
     }
     return ListView.separated(
-      itemCount: _filteredOnlineFriends.length,
+      itemCount: _filteredActiveUsers.length,
       separatorBuilder: (_, _) => const Divider(height: 1),
       itemBuilder: (context, index) {
-        final friend = _filteredOnlineFriends[index];
+        final friend = _filteredActiveUsers[index];
         return ListTile(
           leading: _OnlineAvatar(user: friend, baseUrl: widget.api.baseUrl),
           title: Text('${friend['full_name'] ?? 'Deng Link member'}'),
@@ -292,10 +309,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
     }).toList();
   }
 
-  List<Map<String, dynamic>> get _filteredOnlineFriends {
+  List<Map<String, dynamic>> get _filteredActiveUsers {
     final query = _searchController.text.trim().toLowerCase();
-    return _friends.where((friend) {
-      if (friend['is_online'] != true) return false;
+    return _activeUsers.where((friend) {
       return query.isEmpty ||
           '${friend['full_name'] ?? ''}'.toLowerCase().contains(query);
     }).toList();
@@ -970,6 +986,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       child: TextField(
                         controller: _messageController,
                         focusNode: _messageFocusNode,
+                        textCapitalization: TextCapitalization.sentences,
                         textInputAction: TextInputAction.send,
                         onSubmitted: (_) => _sendText(),
                         decoration: InputDecoration(

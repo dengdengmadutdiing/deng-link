@@ -101,11 +101,17 @@ class ApiService {
       await _client.get(Uri.parse('$baseUrl/app-version')),
     );
     final version = response['latest_version'];
+    final aboutText = response['about_text'];
     final downloadUrl = response['download_url'];
-    if (version is! String || downloadUrl is! String) {
+    if (version is! String || aboutText is! String || downloadUrl is! String) {
       throw const ApiException('The server returned invalid app version data.');
     }
-    return {'latest_version': version, 'download_url': downloadUrl};
+
+    return {
+      'latest_version': version,
+      'about_text': aboutText,
+      'download_url': downloadUrl,
+    };
   }
 
   Future<Map<String, dynamic>> logIn({
@@ -295,7 +301,9 @@ class ApiService {
     try {
       final decoded = jsonDecode(saved);
       if (decoded is! List) return [];
-      return decoded.whereType<Map<String, dynamic>>().toList();
+      final conversations = decoded.whereType<Map<String, dynamic>>().toList();
+      conversations.sort(_compareConversationRecency);
+      return conversations;
     } on FormatException {
       debugPrint('Ignoring unreadable cached conversations.');
       return [];
@@ -314,6 +322,17 @@ class ApiService {
     } on Object catch (error) {
       debugPrint('Could not cache recent conversations: $error');
     }
+  }
+
+  int _compareConversationRecency(
+    Map<String, dynamic> first,
+    Map<String, dynamic> second,
+  ) {
+    final firstTime = DateTime.tryParse('${first['last_message_at'] ?? ''}');
+    final secondTime = DateTime.tryParse('${second['last_message_at'] ?? ''}');
+    if (firstTime == null) return secondTime == null ? 0 : 1;
+    if (secondTime == null) return -1;
+    return secondTime.compareTo(firstTime);
   }
 
   Future<Map<String, dynamic>> _postJson(
@@ -861,14 +880,25 @@ class ApiService {
     );
   }
 
+  Future<List<Map<String, dynamic>>> getActiveUsers() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/active-users'),
+        headers: _authorizedHeaders(),
+      ),
+      'users',
+    );
+  }
+
   Future<List<Map<String, dynamic>>> getConversations() async {
     final conversations = _listFromResponse(
       await _client.get(
-        Uri.parse('$baseUrl/messages/conversations'),
+        Uri.parse('$baseUrl/conversations'),
         headers: _authorizedHeaders(),
       ),
       'conversations',
     );
+    conversations.sort(_compareConversationRecency);
     await _cacheConversations(conversations);
     return conversations;
   }

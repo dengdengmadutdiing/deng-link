@@ -1,4 +1,5 @@
 import asyncio
+from io import BytesIO
 import os
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -57,16 +58,29 @@ def test_message_timestamp_serializes_database_strings_and_datetimes():
     assert main._serialize_message_timestamp(None) is None
 
 
+def test_name_change_cooldown_reports_remaining_days():
+    last_changed = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    assert main._name_change_days_remaining(
+        last_changed,
+        now=datetime(2026, 1, 29, 12, tzinfo=timezone.utc),
+    ) == 2
+    assert main._name_change_days_remaining(
+        last_changed,
+        now=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    ) is None
+
+
 def test_conversations_fall_back_when_optional_columns_are_missing(monkeypatch):
     row = {
         "id": 2,
-        "full_name": "Conversation Recipient",
-        "phone_or_email": "recipient@example.test",
+        "full_name": None,
+        "phone_or_email": None,
         "profile_photo": None,
-        "is_online": 0,
+        "is_online": None,
         "friendship_id": 3,
-        "last_message_preview": "A message",
-        "last_message_at": "2026-01-02 03:04:00",
+        "last_message_preview": None,
+        "last_message_at": None,
     }
 
     class Cursor:
@@ -79,7 +93,8 @@ def test_conversations_fall_back_when_optional_columns_are_missing(monkeypatch):
         def __exit__(self, *_):
             return None
 
-        def execute(self, *_):
+        def execute(self, query, parameters):
+            assert query.count("%s") == len(parameters)
             self.query_count += 1
             if self.query_count == 1:
                 raise pymysql.err.OperationalError(1054, "Unknown column")
@@ -106,9 +121,127 @@ def test_conversations_fall_back_when_optional_columns_are_missing(monkeypatch):
 
     result = asyncio.run(main.get_conversations(user_id=1, connection=connection))
 
-    assert result["conversations"][0]["last_message_at"] == "2026-01-02 03:04:00"
+    assert result["conversations"][0]["full_name"] == "Deng Link member"
+    assert result["conversations"][0]["phone_or_email"] == ""
+    assert result["conversations"][0]["last_message_preview"] == "Start a conversation"
+    assert result["conversations"][0]["last_message_at"] is None
     assert result["conversations"][0]["is_online"] is False
     assert connection.rollbacks == 1
+
+
+def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
+    row = {
+        "id": 2,
+        "full_name": "Conversation Recipient",
+        "phone_or_email": "recipient@example.test",
+        "profile_photo": None,
+        "is_online": 0,
+        "friendship_id": 3,
+        "last_message_preview": "A message",
+        "last_message_at": datetime(2026, 1, 2, 3, 4),
+    }
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters):
+            assert query.count("%s") == len(parameters)
+
+        def fetchall(self):
+            return [row]
+
+    class Connection:
+        def cursor(self, *_):
+            return Cursor()
+
+    async def skip_delivery_update(*_):
+        return None
+
+    connection = Connection()
+    monkeypatch.setattr(main, "_mark_messages_delivered", skip_delivery_update)
+    original_overrides = dict(main.app.dependency_overrides)
+    main.app.dependency_overrides[main.current_user_id] = lambda: 1
+    main.app.dependency_overrides[main.get_db] = lambda: connection
+    try:
+        response = TestClient(main.app).get("/conversations")
+    finally:
+        main.app.dependency_overrides.clear()
+        main.app.dependency_overrides.update(original_overrides)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["conversations"][0]["last_message_preview"] == "A message"
+
+
+def test_persisted_media_round_trips_through_database(monkeypatch):
+    class Cursor:
+        def __init__(self):
+            self.saved_media = None
+            self.result = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters):
+            if query.lstrip().startswith("INSERT"):
+                self.saved_media = parameters
+            else:
+                self.result = (self.saved_media[1], self.saved_media[2])
+
+        def fetchone(self):
+            return self.result
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+            self.commits = 0
+            self.closed = False
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+        def commit(self):
+            self.commits += 1
+
+        def close(self):
+            self.closed = True
+
+    connection = Connection()
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.delenv("CDN_BASE_URL", raising=False)
+    monkeypatch.setattr(main, "connect_to_mysql", lambda: connection)
+
+    media_url = main._store_uploaded_media(
+        "post_test.pdf",
+        b"persistent document",
+        "application/pdf",
+    )
+    media_id = media_url.removeprefix("/media/")
+    response = main.get_persisted_media(media_id)
+
+    assert response.status_code == 200
+    assert response.body == b"persistent document"
+    assert response.media_type == "application/pdf"
+    assert connection.commits == 1
+
+
+def test_message_media_accepts_allowlisted_documents():
+    upload = main.UploadFile(
+        file=BytesIO(b"document"),
+        filename="report.pdf",
+    )
+
+    media_kind, content_type, content = main._validate_message_media(upload)
+
+    assert media_kind == "file"
+    assert content_type == "application/pdf"
+    assert content == b"document"
 
 
 def test_registered_users_can_exchange_and_read_messages(api_client):

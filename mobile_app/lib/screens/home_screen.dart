@@ -944,6 +944,7 @@ class _HomeScreenState extends State<HomeScreen> {
               children: [
                 TextField(
                   controller: headlineController,
+                  textCapitalization: TextCapitalization.sentences,
                   maxLength: 1000,
                   decoration: const InputDecoration(labelText: 'Headline'),
                 ),
@@ -983,6 +984,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 TextField(
                   controller: moodController,
+                  textCapitalization: TextCapitalization.sentences,
                   maxLength: 100,
                   decoration: const InputDecoration(labelText: 'Mood'),
                 ),
@@ -3013,6 +3015,7 @@ class _ComposerCard extends StatelessWidget {
           children: [
             TextField(
               controller: headlineController,
+              textCapitalization: TextCapitalization.sentences,
               maxLength: 1000,
               decoration: const InputDecoration(
                 labelText: 'Headline (optional)',
@@ -3304,6 +3307,7 @@ class _TaggedPostTextEditorState extends State<_TaggedPostTextEditor> {
       children: [
         TextField(
           controller: widget.controller,
+          textCapitalization: TextCapitalization.sentences,
           maxLength: 50000,
           decoration: InputDecoration(
             hintText: 'Write something... Type @ to mention a connection.',
@@ -4224,6 +4228,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
         content: TextField(
           controller: controller,
           autofocus: true,
+          textCapitalization: TextCapitalization.sentences,
           maxLength: 2000,
           minLines: 2,
           maxLines: 5,
@@ -4425,6 +4430,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                         Expanded(
                           child: TextField(
                             controller: _controller,
+                            textCapitalization: TextCapitalization.sentences,
                             textInputAction: TextInputAction.send,
                             onSubmitted: (_) => _sendComment(),
                             decoration: InputDecoration(

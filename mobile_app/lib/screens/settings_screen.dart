@@ -110,6 +110,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
         content: TextField(
           controller: controller,
           autofocus: true,
+          textCapitalization: field == 'full_name'
+              ? TextCapitalization.words
+              : field == 'bio' || field == 'status'
+              ? TextCapitalization.sentences
+              : TextCapitalization.none,
           keyboardType: field == 'dob' ? TextInputType.datetime : null,
           decoration: InputDecoration(
             labelText: label,
@@ -890,6 +895,7 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
   bool _saving = false;
   String? _error;
   Future<List<Map<String, dynamic>>>? _securityAlertsFuture;
+  Future<Map<String, String>>? _appInfoFuture;
 
   @override
   void initState() {
@@ -901,6 +907,9 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
     }
     if (_contentTitle == 'Security Alerts') {
       _securityAlertsFuture = widget.api.getSecurityAlerts();
+    }
+    if (_contentTitle == 'About Deng Link') {
+      _appInfoFuture = widget.api.getAppVersion();
     }
   }
 
@@ -1598,6 +1607,11 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
         content: TextField(
           controller: controller,
           autofocus: true,
+          textCapitalization: field == 'full_name'
+              ? TextCapitalization.words
+              : field == 'bio' || field == 'status'
+              ? TextCapitalization.sentences
+              : TextCapitalization.none,
           decoration: InputDecoration(labelText: label),
         ),
         actions: [
@@ -1925,13 +1939,30 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
                   ),
                 ),
                 const SizedBox(height: 3),
-                Text('v1.0', style: Theme.of(context).textTheme.labelLarge),
-                const SizedBox(height: 10),
-                const Text(
-                  'Built in Juba, South Sudan to connect communities across '
-                  'East Africa and the global diaspora',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 16, height: 1.45),
+                FutureBuilder<Map<String, String>>(
+                  future: _appInfoFuture,
+                  builder: (context, snapshot) {
+                    if (snapshot.hasError) {
+                      return const Text('App information is unavailable.');
+                    }
+                    if (!snapshot.hasData) {
+                      return const CircularProgressIndicator();
+                    }
+                    return Column(
+                      children: [
+                        Text(
+                          'v${snapshot.data!['latest_version']}',
+                          style: Theme.of(context).textTheme.labelLarge,
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          snapshot.data!['about_text']!,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 16, height: 1.45),
+                        ),
+                      ],
+                    );
+                  },
                 ),
               ],
             ),

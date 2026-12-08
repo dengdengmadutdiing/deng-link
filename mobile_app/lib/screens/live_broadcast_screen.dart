@@ -821,6 +821,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                 Expanded(
                   child: TextField(
                     controller: _commentController,
+                    textCapitalization: TextCapitalization.sentences,
                     textInputAction: TextInputAction.send,
                     onSubmitted: (_) => _sendComment(),
                     style: const TextStyle(color: Colors.white),

@@ -48,7 +48,7 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from passlib.context import CryptContext
@@ -86,8 +86,33 @@ FOUNDER_IDENTIFIERS = tuple(
 FOUNDER_BOOTSTRAP_SECRET = os.getenv("FOUNDER_BOOTSTRAP_SECRET")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_POST_MEDIA_BYTES = 50 * 1024 * 1024
+MAX_MESSAGE_MEDIA_BYTES = 50 * 1024 * 1024
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm"}
+ALLOWED_MESSAGE_FILE_EXTENSIONS = {
+    ".csv",
+    ".doc",
+    ".docx",
+    ".pdf",
+    ".ppt",
+    ".pptx",
+    ".txt",
+    ".xls",
+    ".xlsx",
+    ".zip",
+}
+MESSAGE_FILE_CONTENT_TYPES = {
+    ".csv": "text/csv",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pdf": "application/pdf",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".txt": "text/plain",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".zip": "application/zip",
+}
 
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -227,7 +252,8 @@ def ensure_message_columns(cursor: Any) -> None:
     for column_name, definition in (
         ("content", "TEXT NULL"),
         ("media_url", "VARCHAR(512) NULL"),
-        ("message_type", "ENUM('text', 'voice') NOT NULL DEFAULT 'text'"),
+        ("message_type", "ENUM('text', 'voice', 'media') NOT NULL DEFAULT 'text'"),
+        ("media_type", "VARCHAR(255) NULL"),
         ("created_at", "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP"),
         ("delivered_at", "DATETIME NULL DEFAULT NULL"),
         ("read_at", "DATETIME NULL DEFAULT NULL"),
@@ -245,6 +271,24 @@ def ensure_message_columns(cursor: Any) -> None:
                 definition,
             )
             columns.add(column_name)
+
+    cursor.execute(
+        """
+        SELECT COLUMN_TYPE FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'deng_link_messages'
+          AND COLUMN_NAME = 'message_type'
+        """,
+        (DATABASE_NAME,),
+    )
+    message_type_column = cursor.fetchone()
+    if message_type_column and "'media'" not in message_type_column[0]:
+        cursor.execute(
+            """
+            ALTER TABLE deng_link_messages
+            MODIFY COLUMN message_type
+                ENUM('text', 'voice', 'media') NOT NULL DEFAULT 'text'
+            """
+        )
 
     for column_name in ("delivered_at", "read_at"):
         cursor.execute(
@@ -450,6 +494,7 @@ def initialize_database() -> None:
                     is_admin BOOLEAN NOT NULL DEFAULT FALSE,
                     is_founder BOOLEAN NOT NULL DEFAULT FALSE,
                     role VARCHAR(32) NOT NULL DEFAULT 'member',
+                    last_name_changed_at DATETIME NULL DEFAULT NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
@@ -530,7 +575,8 @@ def initialize_database() -> None:
                     recipient_id BIGINT UNSIGNED NOT NULL,
                     content TEXT NULL,
                     media_url VARCHAR(512) NULL,
-                    message_type ENUM('text', 'voice') NOT NULL DEFAULT 'text',
+                    message_type ENUM('text', 'voice', 'media') NOT NULL DEFAULT 'text',
+                    media_type VARCHAR(255) NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     delivered_at DATETIME NULL DEFAULT NULL,
                     read_at DATETIME NULL DEFAULT NULL,
@@ -730,6 +776,10 @@ def initialize_database() -> None:
                     contact VARCHAR(255) NULL,
                     subject VARCHAR(200) NOT NULL,
                     message TEXT NOT NULL,
+                    ticket_type VARCHAR(32) NOT NULL DEFAULT 'support',
+                    requested_birthday DATE NULL,
+                    reason TEXT NULL,
+                    id_document_url VARCHAR(2000) NULL,
                     status ENUM('open', 'resolved') NOT NULL DEFAULT 'open',
                     reply TEXT NULL,
                     replied_by BIGINT UNSIGNED NULL,
@@ -739,6 +789,43 @@ def initialize_database() -> None:
                     INDEX idx_support_tickets_user_created (user_id, created_at)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deng_link_media (
+                    media_id CHAR(32) NOT NULL PRIMARY KEY,
+                    content_type VARCHAR(255) NOT NULL,
+                    content LONGBLOB NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deng_link_app_info (
+                    id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+                    latest_version VARCHAR(40) NOT NULL,
+                    about_text TEXT NOT NULL,
+                    download_url VARCHAR(2000) NOT NULL,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        ON UPDATE CURRENT_TIMESTAMP
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
+                INSERT IGNORE INTO deng_link_app_info
+                    (id, latest_version, about_text, download_url)
+                VALUES (1, %s, %s, %s)
+                """,
+                (
+                    os.getenv("DENG_LINK_LATEST_VERSION", "1.3.0"),
+                    os.getenv(
+                        "DENG_LINK_ABOUT_TEXT",
+                        "Deng Link connects people, families, and communities.",
+                    ),
+                    os.getenv("DENG_LINK_APP_DOWNLOAD_URL", "https://github.com"),
+                ),
             )
             cursor.execute(
                 """
@@ -947,6 +1034,7 @@ def initialize_database() -> None:
                 ("is_admin", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("is_founder", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("role", "VARCHAR(32) NOT NULL DEFAULT 'member'"),
+                ("last_name_changed_at", "DATETIME NULL DEFAULT NULL"),
             ):
                 cursor.execute(
                     """
@@ -961,6 +1049,18 @@ def initialize_database() -> None:
                         f"ALTER TABLE users ADD COLUMN `{column_name}` "
                         f"{definition}"
                     )
+            for column_name, definition in (
+                ("ticket_type", "VARCHAR(32) NOT NULL DEFAULT 'support'"),
+                ("requested_birthday", "DATE NULL"),
+                ("reason", "TEXT NULL"),
+                ("id_document_url", "VARCHAR(2000) NULL"),
+            ):
+                add_column_if_missing(
+                    cursor,
+                    "support_tickets",
+                    column_name,
+                    definition,
+                )
             for column_name, definition in (
                 ("address", "VARCHAR(500) NULL"),
                 ("city", "VARCHAR(255) NULL"),
@@ -1058,6 +1158,52 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+
+
+@app.get("/media/{media_id}")
+def get_persisted_media(media_id: str) -> Response:
+    if not re.fullmatch(r"[0-9a-f]{32}", media_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Media not found",
+        )
+    try:
+        connection = connect_to_mysql()
+    except pymysql.MySQLError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load media",
+        ) from exc
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT content_type, content
+                FROM deng_link_media WHERE media_id = %s
+                """,
+                (media_id,),
+            )
+            media = cursor.fetchone()
+    except pymysql.MySQLError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load media",
+        ) from exc
+    finally:
+        connection.close()
+    if media is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Media not found",
+        )
+    return Response(
+        content=media[1],
+        media_type=media[0],
+        headers={
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 def _cors_exception_response(
@@ -1173,6 +1319,23 @@ def resolve_registration_contacts(
 class SupportTicketReplyRequest(BaseModel):
     reply: str | None = Field(default=None, max_length=5000)
     resolved: bool = False
+
+
+class BirthdayChangeRequest(BaseModel):
+    requested_birthday: date
+    reason: str = Field(min_length=10, max_length=2000)
+    id_document_url: str = Field(min_length=1, max_length=2000)
+
+
+class BirthdayChangeDecisionRequest(BaseModel):
+    approved: bool
+    reply: str | None = Field(default=None, max_length=5000)
+
+
+class AppInfoUpdateRequest(BaseModel):
+    latest_version: str | None = Field(default=None, min_length=1, max_length=40)
+    about_text: str | None = Field(default=None, min_length=1, max_length=10000)
+    download_url: str | None = Field(default=None, min_length=1, max_length=2000)
 
 
 class LoginRequest(BaseModel):
@@ -1507,11 +1670,77 @@ def health_check() -> dict[str, str]:
 
 
 @app.get("/app-version")
-def get_app_version() -> dict[str, str]:
-    return {
-        "latest_version": "1.1.0",
-        "download_url": "https://github.com",
+def get_app_version(
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, str]:
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT latest_version, about_text, download_url
+                FROM deng_link_app_info WHERE id = 1
+                """
+            )
+            app_info = cursor.fetchone()
+    except pymysql.MySQLError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load app information",
+        ) from exc
+    if app_info is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="App information has not been configured",
+        )
+    return app_info
+
+
+@app.put("/admin/app-info")
+def update_app_info(
+    payload: AppInfoUpdateRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, str]:
+    require_admin(connection, user_id)
+    updates = {
+        field: value.strip()
+        for field, value in payload.model_dump(exclude_unset=True).items()
+        if value is not None
     }
+    if not updates or any(not value for value in updates.values()):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Provide at least one non-empty app information field",
+        )
+    assignments = ", ".join(f"`{field}` = %s" for field in updates)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"UPDATE deng_link_app_info SET {assignments} WHERE id = 1",
+                tuple(updates.values()),
+            )
+            if cursor.rowcount == 0:
+                cursor.execute(
+                    """
+                    SELECT id FROM deng_link_app_info WHERE id = 1
+                    """
+                )
+                if cursor.fetchone() is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="App information has not been configured",
+                    )
+        connection.commit()
+        return get_app_version(connection)
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to update app information",
+        ) from exc
 
 
 @app.get("/invite", response_class=HTMLResponse)
@@ -1703,7 +1932,7 @@ def login(payload: LoginRequest, connection: pymysql.Connection = Depends(get_db
             FROM users
             WHERE LOWER(TRIM(phone_or_email)) = LOWER(TRIM(%s))
                OR LOWER(TRIM(email)) = LOWER(TRIM(%s))
-               OR phone = %s
+               OR LOWER(TRIM(phone)) = LOWER(TRIM(%s))
             """,
             (
                 payload.phone_or_email.strip(),
@@ -2219,6 +2448,55 @@ def get_me(
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     return profile_response(user)
+
+
+@app.post("/me/birthday-change-request", status_code=status.HTTP_201_CREATED)
+def request_birthday_change(
+    payload: BirthdayChangeRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT phone_or_email FROM users WHERE id = %s",
+                (user_id,),
+            )
+            account = cursor.fetchone()
+            if account is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="User not found",
+                )
+            cursor.execute(
+                """
+                INSERT INTO support_tickets
+                    (user_id, contact, subject, message, ticket_type,
+                     requested_birthday, reason, id_document_url)
+                VALUES (%s, %s, %s, %s, 'birthday_change', %s, %s, %s)
+                """,
+                (
+                    user_id,
+                    account[0],
+                    "Birthday change request",
+                    payload.reason.strip(),
+                    payload.requested_birthday,
+                    payload.reason.strip(),
+                    payload.id_document_url.strip(),
+                ),
+            )
+            ticket_id = cursor.lastrowid
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to submit birthday change request",
+        ) from exc
+    return {"ticket_id": ticket_id, "status": "open"}
 
 
 @app.get("/wallet")
@@ -2955,7 +3233,9 @@ def get_admin_support_tickets(
         cursor.execute(
             """
             SELECT t.id, t.user_id, u.full_name, t.contact, t.subject,
-                   t.message, t.status, t.reply, t.created_at, t.replied_at
+                   t.message, t.ticket_type, t.requested_birthday, t.reason,
+                   t.id_document_url, t.status, t.reply, t.created_at,
+                   t.replied_at
             FROM support_tickets t
             JOIN users u ON u.id = t.user_id
             ORDER BY (t.status = 'open') DESC, t.created_at DESC, t.id DESC
@@ -2963,10 +3243,92 @@ def get_admin_support_tickets(
         )
         tickets = cursor.fetchall()
     for ticket in tickets:
+        if ticket["requested_birthday"] is not None:
+            ticket["requested_birthday"] = ticket["requested_birthday"].isoformat()
         for field in ("created_at", "replied_at"):
             if ticket[field] is not None:
-                ticket[field] = ticket[field].isoformat()
+                ticket[field] = _serialize_message_timestamp(ticket[field])
     return {"tickets": tickets}
+
+
+@app.post("/admin/support-tickets/{ticket_id}/birthday-decision")
+def decide_birthday_change(
+    ticket_id: int,
+    payload: BirthdayChangeDecisionRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    require_admin(connection, user_id)
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT id, user_id, requested_birthday, status
+                FROM support_tickets
+                WHERE id = %s AND ticket_type = 'birthday_change'
+                FOR UPDATE
+                """,
+                (ticket_id,),
+            )
+            ticket = cursor.fetchone()
+            if ticket is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Birthday change request not found",
+                )
+            if ticket["status"] != "open":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This birthday change request has already been reviewed",
+                )
+            if payload.approved:
+                cursor.execute(
+                    "SELECT id FROM users WHERE id = %s",
+                    (ticket["user_id"],),
+                )
+                if cursor.fetchone() is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Requesting user no longer exists",
+                    )
+                cursor.execute(
+                    "UPDATE users SET dob = %s WHERE id = %s",
+                    (ticket["requested_birthday"], ticket["user_id"]),
+                )
+            reply = (payload.reply or "").strip() or (
+                "Birthday change approved."
+                if payload.approved
+                else "Birthday change request declined."
+            )
+            cursor.execute(
+                """
+                UPDATE support_tickets
+                SET status = 'resolved', reply = %s, replied_by = %s,
+                    replied_at = NOW()
+                WHERE id = %s
+                """,
+                (reply, user_id, ticket_id),
+            )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to review birthday change request",
+        ) from exc
+    return {
+        "ticket_id": ticket_id,
+        "status": "resolved",
+        "approved": payload.approved,
+        "birthday": (
+            ticket["requested_birthday"].isoformat()
+            if payload.approved and ticket["requested_birthday"] is not None
+            else None
+        ),
+    }
 
 
 @app.post("/admin/support-tickets/{ticket_id}/reply")
@@ -3551,16 +3913,9 @@ def _store_uploaded_media(
     content: bytes,
     content_type: str,
 ) -> str:
-    local_path = UPLOAD_DIR / filename
-    try:
-        local_path.write_bytes(content)
-    except OSError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Unable to save uploaded media",
-        ) from exc
     bucket = os.getenv("S3_BUCKET")
-    if bucket:
+    cdn_base = os.getenv("CDN_BASE_URL", "").rstrip("/")
+    if bucket and cdn_base:
         try:
             from botocore.exceptions import BotoCoreError, ClientError
 
@@ -3572,24 +3927,64 @@ def _store_uploaded_media(
                 ContentType=content_type,
             )
         except HTTPException:
-            local_path.unlink(missing_ok=True)
             raise
         except ImportError as exc:
-            local_path.unlink(missing_ok=True)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="S3_BUCKET is configured but boto3 is not installed",
             ) from exc
         except (BotoCoreError, ClientError) as exc:
-            local_path.unlink(missing_ok=True)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Unable to store media in object storage",
             ) from exc
-        cdn_base = os.getenv("CDN_BASE_URL", "").rstrip("/")
-        if cdn_base:
-            return f"{cdn_base}/{filename}"
-    return f"/uploads/{filename}"
+        return f"{cdn_base}/{filename}"
+
+    media_id = uuid4().hex
+    try:
+        connection = connect_to_mysql()
+    except pymysql.MySQLError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to store media in persistent storage",
+        ) from exc
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO deng_link_media (media_id, content_type, content)
+                VALUES (%s, %s, %s)
+                """,
+                (media_id, content_type, content),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to store media in persistent storage",
+        ) from exc
+    finally:
+        connection.close()
+    return f"/media/{media_id}"
+
+
+def _name_change_days_remaining(
+    last_changed: datetime | str | None,
+    now: datetime | None = None,
+) -> int | None:
+    if last_changed is None:
+        return None
+    if isinstance(last_changed, str):
+        last_changed = datetime.fromisoformat(last_changed)
+    current_time = now or datetime.now(last_changed.tzinfo)
+    remaining = last_changed + timedelta(days=30) - current_time
+    if remaining.total_seconds() <= 0:
+        return None
+    return max(
+        1,
+        remaining.days + int(bool(remaining.seconds or remaining.microseconds)),
+    )
 
 
 @app.put("/me")
@@ -3614,10 +4009,12 @@ async def update_me(
     connection: pymysql.Connection = Depends(get_db),
 ):
     updates: dict[str, Any] = {}
+    requested_full_name: str | None = None
+    requested_dob: date | None = None
     if full_name is not None:
         if not full_name.strip():
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="full_name cannot be empty")
-        updates["full_name"] = full_name.strip()
+        requested_full_name = full_name.strip()
     if phone_or_email is not None:
         if not phone_or_email.strip():
             raise HTTPException(
@@ -3659,12 +4056,57 @@ async def update_me(
             updates[field] = value.strip() or None
     if dob is not None:
         try:
-            updates["dob"] = date.fromisoformat(dob) if dob else None
+            requested_dob = date.fromisoformat(dob) if dob else None
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="dob must use YYYY-MM-DD format",
             ) from exc
+    name_changed = False
+    if requested_full_name is not None or dob is not None:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT full_name, last_name_changed_at, dob
+                FROM users WHERE id = %s
+                """,
+                (user_id,),
+            )
+            current_account = cursor.fetchone()
+        if current_account is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="User not found",
+            )
+        if (
+            requested_full_name is not None
+            and requested_full_name != current_account["full_name"]
+        ):
+            days_remaining = _name_change_days_remaining(
+                current_account["last_name_changed_at"]
+            )
+            if days_remaining is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "You can change your name again in "
+                        f"{days_remaining} day(s)."
+                    ),
+                )
+            updates["full_name"] = requested_full_name
+            name_changed = True
+        if dob is not None:
+            current_dob = current_account["dob"]
+            if isinstance(current_dob, str):
+                current_dob = date.fromisoformat(current_dob)
+            if requested_dob != current_dob:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        "Birthday changes require approval. Submit a birthday "
+                        "change request."
+                    ),
+                )
     if password:
         if not current_password:
             raise HTTPException(
@@ -3717,6 +4159,8 @@ async def update_me(
 
     if updates or preference_updates:
         assignments = ", ".join(f"`{field}` = %s" for field in updates)
+        if name_changed:
+            assignments += ", `last_name_changed_at` = NOW()"
         try:
             with connection.cursor() as cursor:
                 if updates:
@@ -4311,6 +4755,33 @@ def _sync_post_tags(
 def _delete_uploaded_media(media_url: str | None) -> None:
     if not media_url:
         return
+    if media_url.startswith("/media/"):
+        media_id = media_url.removeprefix("/media/")
+        if not re.fullmatch(r"[0-9a-f]{32}", media_id):
+            return
+        try:
+            connection = connect_to_mysql()
+        except pymysql.MySQLError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to remove media from persistent storage",
+            ) from exc
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM deng_link_media WHERE media_id = %s",
+                    (media_id,),
+                )
+            connection.commit()
+        except pymysql.MySQLError as exc:
+            connection.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to remove media from persistent storage",
+            ) from exc
+        finally:
+            connection.close()
+        return
     cdn_base = os.getenv("CDN_BASE_URL", "").rstrip("/")
     if media_url.startswith("/uploads/"):
         filename = Path(media_url).name
@@ -4514,6 +4985,53 @@ def _validate_post_media(upload: UploadFile) -> tuple[str, str, bytes]:
             detail="Uploaded media cannot be empty",
         )
     return "video", suffix, content
+
+
+def _validate_message_media(upload: UploadFile) -> tuple[str, str, bytes]:
+    suffix = Path(upload.filename or "").suffix.lower()
+    if suffix in ALLOWED_IMAGE_EXTENSIONS:
+        image_suffix, content = validate_upload(upload)
+        if not content:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Attachment cannot be empty",
+            )
+        image_types = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+        }
+        return "image", image_types[image_suffix], content
+
+    if suffix in ALLOWED_VIDEO_EXTENSIONS:
+        media_kind, _, content = _validate_post_media(upload)
+        video_types = {
+            ".mp4": "video/mp4",
+            ".m4v": "video/mp4",
+            ".mov": "video/quicktime",
+            ".webm": "video/webm",
+        }
+        return media_kind, video_types[suffix], content
+
+    if suffix not in ALLOWED_MESSAGE_FILE_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Use a supported image, video, or document file",
+        )
+    content = upload.file.read(MAX_MESSAGE_MEDIA_BYTES + 1)
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Attachment cannot be empty",
+        )
+    if len(content) > MAX_MESSAGE_MEDIA_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Attachment exceeds 50 MB",
+        )
+    return "file", MESSAGE_FILE_CONTENT_TYPES[suffix], content
 
 
 def _live_comment_records(
@@ -6351,7 +6869,7 @@ def _message_record(
             cursor.execute(
                 """
             SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                   m.message_type, m.created_at, m.delivered_at, m.read_at,
+                   m.message_type, m.media_type, m.created_at, m.delivered_at, m.read_at,
                    m.expires_at,
                    m.is_deleted_by_user, m.unsent_after_window,
                    m.deleted_for_sender, m.deleted_for_recipient,
@@ -6376,7 +6894,9 @@ def _message_record(
             cursor.execute(
                 """
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                       'text' AS message_type, m.created_at,
+                       CASE WHEN m.media_url IS NULL THEN 'text' ELSE 'media' END
+                           AS message_type,
+                       NULL AS media_type, m.created_at,
                        NULL AS delivered_at, NULL AS read_at, NULL AS expires_at,
                        FALSE AS is_deleted_by_user,
                        FALSE AS unsent_after_window,
@@ -6452,6 +6972,27 @@ def get_users(
     return {"users": users}
 
 
+@app.get("/active-users")
+def get_active_users(
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, list[dict[str, Any]]]:
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT id, full_name, profile_photo, is_online
+            FROM users
+            WHERE id != %s AND is_online = TRUE AND is_suspended = FALSE
+            ORDER BY full_name ASC, id ASC
+            """,
+            (user_id,),
+        )
+        users = cursor.fetchall() or []
+    for user in users:
+        user["is_online"] = bool(user.get("is_online"))
+    return {"users": users}
+
+
 @app.get("/friends")
 def get_friends(
     user_id: int = Depends(current_user_id),
@@ -6487,8 +7028,8 @@ async def _mark_messages_delivered(
     query = """
         SELECT id, sender_id FROM deng_link_messages
         WHERE recipient_id = %s AND delivered_at IS NULL
-          AND deleted_for_recipient = FALSE
-          AND unsent_after_window = FALSE
+          AND COALESCE(deleted_for_recipient, FALSE) = FALSE
+          AND COALESCE(unsent_after_window, FALSE) = FALSE
     """
     parameters: list[int] = [recipient_id]
     if sender_id is not None:
@@ -6505,9 +7046,9 @@ async def _mark_messages_delivered(
             cursor.execute(
                 """
                 UPDATE deng_link_messages SET delivered_at = NOW()
-                WHERE recipient_id = %s AND delivered_at IS NULL
-                """ + (" AND sender_id = %s" if sender_id is not None else ""),
-                parameters,
+                WHERE id IN (""" + ", ".join(["%s"] * len(pending)) + """)
+                """,
+                [item["id"] for item in pending],
             )
             cursor.execute(
                 """
@@ -6545,7 +7086,7 @@ async def _mark_messages_delivered(
                 "type": "message_receipts",
                 "status": "delivered",
                 "message_ids": ids,
-                "delivered_at": timestamps[message_sender],
+                "delivered_at": timestamps.get(message_sender),
             },
             recipient_id=message_sender,
         )
@@ -6560,35 +7101,50 @@ async def get_conversations(
     await _mark_messages_delivered(connection, user_id)
     conversation_queries = (
         """
-            SELECT u.id, u.full_name, u.phone_or_email, u.profile_photo,
-                   u.is_online, f.id AS friendship_id,
+            SELECT CASE
+                       WHEN f.requester_id = %s THEN f.addressee_id
+                       ELSE f.requester_id
+                   END AS id,
+                   COALESCE(u.full_name, 'Deng Link member') AS full_name,
+                   u.phone_or_email, u.profile_photo,
+                   COALESCE(u.is_online, FALSE) AS is_online,
+                   f.id AS friendship_id,
                    CASE
-                       WHEN m.unsent_after_window = TRUE THEN 'Message unsent'
+                       WHEN COALESCE(m.unsent_after_window, FALSE) = TRUE
+                           THEN 'Message unsent'
                        WHEN m.message_type = 'voice' THEN 'Voice note'
+                       WHEN m.message_type = 'media'
+                           THEN COALESCE(m.content, 'Attachment')
                        ELSE COALESCE(m.content, 'Start a conversation')
                    END AS last_message_preview,
                    m.created_at AS last_message_at
             FROM deng_link_friendships f
-            JOIN users u ON u.id = CASE
+            LEFT JOIN users u ON u.id = CASE
                 WHEN f.requester_id = %s THEN f.addressee_id
                 ELSE f.requester_id
             END
             LEFT JOIN deng_link_messages m ON m.id = (
                 SELECT latest.id
                 FROM deng_link_messages latest
-                WHERE ((latest.sender_id = %s AND latest.recipient_id = u.id)
-                   OR (latest.sender_id = u.id AND latest.recipient_id = %s))
+                WHERE ((latest.sender_id = %s AND latest.recipient_id = CASE
+                           WHEN f.requester_id = %s THEN f.addressee_id
+                           ELSE f.requester_id
+                       END)
+                   OR (latest.sender_id = CASE
+                           WHEN f.requester_id = %s THEN f.addressee_id
+                           ELSE f.requester_id
+                       END AND latest.recipient_id = %s))
                   AND (
                       (latest.sender_id = %s
-                       AND latest.deleted_for_sender = FALSE)
+                       AND COALESCE(latest.deleted_for_sender, FALSE) = FALSE)
                       OR (latest.recipient_id = %s
-                          AND latest.deleted_for_recipient = FALSE)
-                      OR latest.unsent_after_window = TRUE
+                          AND COALESCE(latest.deleted_for_recipient, FALSE) = FALSE)
+                      OR COALESCE(latest.unsent_after_window, FALSE) = TRUE
                   )
                   AND (
                       latest.expires_at IS NULL
                       OR latest.expires_at > NOW()
-                      OR latest.unsent_after_window = TRUE
+                      OR COALESCE(latest.unsent_after_window, FALSE) = TRUE
                   )
                 ORDER BY latest.created_at DESC, latest.id DESC
                 LIMIT 1
@@ -6599,21 +7155,33 @@ async def get_conversations(
             ORDER BY m.created_at DESC, u.is_online DESC, u.full_name ASC
             """,
         """
-            SELECT u.id, u.full_name, u.phone_or_email, u.profile_photo,
-                   u.is_online, f.id AS friendship_id,
+            SELECT CASE
+                       WHEN f.requester_id = %s THEN f.addressee_id
+                       ELSE f.requester_id
+                   END AS id,
+                   COALESCE(u.full_name, 'Deng Link member') AS full_name,
+                   u.phone_or_email, u.profile_photo,
+                   COALESCE(u.is_online, FALSE) AS is_online,
+                   f.id AS friendship_id,
                    COALESCE(m.content, 'Start a conversation')
                        AS last_message_preview,
                    m.created_at AS last_message_at
             FROM deng_link_friendships f
-            JOIN users u ON u.id = CASE
+            LEFT JOIN users u ON u.id = CASE
                 WHEN f.requester_id = %s THEN f.addressee_id
                 ELSE f.requester_id
             END
             LEFT JOIN deng_link_messages m ON m.id = (
                 SELECT latest.id
                 FROM deng_link_messages latest
-                WHERE ((latest.sender_id = %s AND latest.recipient_id = u.id)
-                   OR (latest.sender_id = u.id AND latest.recipient_id = %s))
+                WHERE ((latest.sender_id = %s AND latest.recipient_id = CASE
+                           WHEN f.requester_id = %s THEN f.addressee_id
+                           ELSE f.requester_id
+                       END)
+                   OR (latest.sender_id = CASE
+                           WHEN f.requester_id = %s THEN f.addressee_id
+                           ELSE f.requester_id
+                       END AND latest.recipient_id = %s))
                 ORDER BY latest.created_at DESC, latest.id DESC
                 LIMIT 1
             )
@@ -6625,8 +7193,8 @@ async def get_conversations(
             """,
     )
     parameters = (
-        (user_id,) * 7,
-        (user_id,) * 5,
+        (user_id,) * 10,
+        (user_id,) * 8,
     )
     conversations: list[dict[str, Any]] = []
     for query_index, query in enumerate(conversation_queries):
@@ -6650,7 +7218,14 @@ async def get_conversations(
                 exc,
             )
     for conversation in conversations:
+        conversation["full_name"] = (
+            conversation.get("full_name") or "Deng Link member"
+        )
+        conversation["phone_or_email"] = conversation.get("phone_or_email") or ""
         conversation["is_online"] = bool(conversation.get("is_online"))
+        conversation["last_message_preview"] = (
+            conversation.get("last_message_preview") or "Start a conversation"
+        )
         conversation["last_message_at"] = _serialize_message_timestamp(
             conversation.get("last_message_at")
         )
@@ -7151,20 +7726,22 @@ async def _get_messages(
     """
     visible_filter = """
         AND (
-            (m.sender_id = %s AND m.deleted_for_sender = FALSE)
-            OR (m.recipient_id = %s AND m.deleted_for_recipient = FALSE)
-            OR m.unsent_after_window = TRUE
+            (m.sender_id = %s
+             AND COALESCE(m.deleted_for_sender, FALSE) = FALSE)
+            OR (m.recipient_id = %s
+                AND COALESCE(m.deleted_for_recipient, FALSE) = FALSE)
+            OR COALESCE(m.unsent_after_window, FALSE) = TRUE
         )
         AND (
             m.expires_at IS NULL OR m.expires_at > NOW()
-            OR m.unsent_after_window = TRUE
+            OR COALESCE(m.unsent_after_window, FALSE) = TRUE
         )
     """
     query_variants = (
         (
             """
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                       m.message_type, m.created_at, m.delivered_at, m.read_at,
+                       m.message_type, m.media_type, m.created_at, m.delivered_at, m.read_at,
                        m.expires_at, m.is_deleted_by_user,
                        m.unsent_after_window, m.deleted_for_sender,
                        m.deleted_for_recipient,
@@ -7181,7 +7758,7 @@ async def _get_messages(
         (
             """
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                       m.message_type, m.created_at, NULL AS delivered_at,
+                       m.message_type, m.media_type, m.created_at, NULL AS delivered_at,
                        NULL AS read_at, m.expires_at, m.is_deleted_by_user,
                        m.unsent_after_window, m.deleted_for_sender,
                        m.deleted_for_recipient,
@@ -7198,7 +7775,9 @@ async def _get_messages(
         (
             """
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                       'text' AS message_type, m.created_at,
+                       CASE WHEN m.media_url IS NULL THEN 'text' ELSE 'media' END
+                           AS message_type,
+                       NULL AS media_type, m.created_at,
                        NULL AS delivered_at, NULL AS read_at, NULL AS expires_at,
                        FALSE AS is_deleted_by_user,
                        FALSE AS unsent_after_window,
@@ -7502,6 +8081,96 @@ async def send_message(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to send message",
         ) from exc
+
+
+@app.post("/messages/media", status_code=status.HTTP_201_CREATED)
+async def send_media_message(
+    to_user_id: int = Form(..., gt=0),
+    media: UploadFile = File(...),
+    content: str | None = Form(default=None, max_length=5000),
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    _require_message_user(connection, user_id, to_user_id)
+    _require_friendship(connection, user_id, to_user_id)
+    media_kind, media_content_type, media_content = _validate_message_media(media)
+    filename = f"message_{user_id}_{uuid4().hex}{Path(media.filename or '').suffix.lower()}"
+    media_url = _store_uploaded_media(filename, media_content, media_content_type)
+    caption = (content or "").strip()
+    message_content = caption or {
+        "image": "Photo",
+        "video": "Video",
+        "file": "File",
+    }[media_kind]
+    try:
+        duration = _conversation_duration(connection, user_id, to_user_id)
+        with connection.cursor() as cursor:
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO deng_link_messages
+                        (sender_id, recipient_id, content, media_url, media_type,
+                         message_type, expires_at)
+                    VALUES (%s, %s, %s, %s, %s, 'media',
+                            TIMESTAMPADD(SECOND, %s, NOW()))
+                    """,
+                    (
+                        user_id,
+                        to_user_id,
+                        message_content,
+                        media_url,
+                        media_content_type,
+                        duration,
+                    ),
+                )
+            except pymysql.MySQLError as exc:
+                if not _is_missing_column_error(exc):
+                    raise
+                logger.warning(
+                    "Sending attachment without optional message metadata: %s",
+                    exc,
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO deng_link_messages
+                        (sender_id, recipient_id, content, media_url)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (user_id, to_user_id, message_content, media_url),
+                )
+            message_id = cursor.lastrowid
+            _insert_notification(
+                cursor,
+                to_user_id,
+                user_id,
+                "message",
+                message_id,
+                message_content[:500],
+            )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        _delete_uploaded_media(media_url)
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        _delete_uploaded_media(media_url)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to send message attachment",
+        ) from exc
+
+    message = _message_record(connection, message_id)
+    if message is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Attachment was sent but could not be loaded",
+        )
+    await connection_manager.broadcast(
+        {"type": "message", "message": message},
+        recipient_id={user_id, to_user_id},
+    )
+    return message
 
 
 @app.post("/messages/voice", status_code=status.HTTP_201_CREATED)

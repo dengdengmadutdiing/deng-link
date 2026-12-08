@@ -1009,7 +1009,12 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
               _editField(_name, 'Full Name'),
               _editField(_phone, 'Phone Number'),
               _editField(_email, 'Email Address'),
-              _editField(_bio, 'Bio', maxLines: 3),
+              _editField(
+                _bio,
+                'Bio',
+                maxLines: 3,
+                textCapitalization: TextCapitalization.sentences,
+              ),
               _editField(_residence, 'Residence'),
               _editField(_education, 'Education'),
               _editField(_workplace, 'Workplace'),
@@ -1044,12 +1049,18 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
     TextEditingController controller,
     String label, {
     int maxLines = 1,
+    TextCapitalization? textCapitalization,
   }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: TextField(
         controller: controller,
         maxLines: maxLines,
+        textCapitalization:
+            textCapitalization ??
+            (label == 'Full Name'
+                ? TextCapitalization.words
+                : TextCapitalization.none),
         decoration: InputDecoration(labelText: label),
       ),
     );

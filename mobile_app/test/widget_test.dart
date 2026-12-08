@@ -23,6 +23,7 @@ ApiService _createMockApi() => ApiService(
       return http.Response(
         jsonEncode({
           'latest_version': '1.1.0',
+          'about_text': 'About Deng Link',
           'download_url': 'https://github.com',
         }),
         200,
@@ -45,6 +46,7 @@ void main() {
           return http.Response(
             jsonEncode({
               'latest_version': '1.1.0',
+              'about_text': 'About Deng Link',
               'download_url': 'https://github.com',
             }),
             200,
@@ -173,6 +175,7 @@ void main() {
           return http.Response(
             jsonEncode({
               'latest_version': '1.1.0',
+              'about_text': 'About Deng Link',
               'download_url': 'https://github.com',
             }),
             200,
@@ -447,7 +450,7 @@ void main() {
             200,
           );
         }
-        if (request.url.path == '/messages/conversations') {
+        if (request.url.path == '/conversations') {
           conversationRequests++;
           if (conversationRequests == 1) {
             return http.Response(
@@ -461,6 +464,9 @@ void main() {
         }
         if (request.url.path == '/friends') {
           return http.Response(jsonEncode({'friends': []}), 200);
+        }
+        if (request.url.path == '/active-users') {
+          return http.Response(jsonEncode({'users': []}), 200);
         }
         return http.Response(jsonEncode({'detail': 'Not found'}), 404);
       }),
@@ -492,6 +498,62 @@ void main() {
     );
     await tester.pump();
     await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('loads all active users in the Active Now tab', (
+    WidgetTester tester,
+  ) async {
+    final api = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: MockClient((request) async {
+        if (request.url.path == '/login') {
+          return http.Response(
+            jsonEncode({
+              'token': 'active-token',
+              'user': {'id': 42, 'full_name': 'Test User'},
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/conversations') {
+          return http.Response(jsonEncode({'conversations': []}), 200);
+        }
+        if (request.url.path == '/active-users') {
+          return http.Response(
+            jsonEncode({
+              'users': [
+                {
+                  'id': 51,
+                  'full_name': 'Active Member',
+                  'profile_photo': null,
+                  'is_online': true,
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'detail': 'Not found'}), 404);
+      }),
+    );
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MessengerScreen(
+          api: api,
+          profile: const {'id': 42, 'full_name': 'Test User'},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Active Now'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Active Member'), findsOneWidget);
+
     await tester.pumpWidget(const SizedBox.shrink());
     await api.dispose();
   });
@@ -790,7 +852,22 @@ void main() {
   testWidgets('About stacks the wordmark and opens the Service Desk form', (
     WidgetTester tester,
   ) async {
-    final api = ApiService(baseUrl: 'http://127.0.0.1:8000');
+    final api = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: MockClient((request) async {
+        if (request.url.path == '/app-version') {
+          return http.Response(
+            jsonEncode({
+              'latest_version': '1.3.0',
+              'about_text': 'A live Deng Link about message.',
+              'download_url': 'https://github.com',
+            }),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'detail': 'Not found'}), 404);
+      }),
+    );
     await tester.pumpWidget(
       MaterialApp(
         home: SettingsScreen(
@@ -805,6 +882,8 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    expect(find.text('v1.3.0'), findsOneWidget);
+    expect(find.text('A live Deng Link about message.'), findsOneWidget);
     final logo = find.image(
       const AssetImage('assets/images/logo_monogram.png'),
     );
