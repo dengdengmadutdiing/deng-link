@@ -161,6 +161,7 @@ void main() {
           'latest_version': '1.1.0',
           'about_text': 'About Deng Link',
           'download_url': 'https://github.com',
+          'release_notes': 'Bug fixes and improvements.',
         }),
         200,
       );
@@ -171,7 +172,48 @@ void main() {
       'latest_version': '1.1.0',
       'about_text': 'About Deng Link',
       'download_url': 'https://github.com',
+      'release_notes': 'Bug fixes and improvements.',
     });
+    await api.dispose();
+  });
+
+  test('submits birthday requests with the uploaded ID attachment', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'test-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      expect(request.url.path, '/me/birthday-change-request');
+      expect(request.method, 'POST');
+      expect(request.headers['Authorization'], 'Bearer test-token');
+      expect(
+        request.headers['content-type'],
+        startsWith('multipart/form-data; boundary='),
+      );
+      expect(request.body, contains('name="requested_birthday"'));
+      expect(request.body, contains('2000-01-02'));
+      expect(request.body, contains('name="reason"'));
+      expect(request.body, contains('My recorded date is incorrect.'));
+      expect(request.body, contains('name="attachment"'));
+      expect(request.body, contains('filename="identity.pdf"'));
+      return http.Response(jsonEncode({'ticket_id': 9, 'status': 'open'}), 201);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+
+    final result = await api.requestBirthdayChange(
+      requestedBirthday: DateTime(2000, 1, 2),
+      reason: 'My recorded date is incorrect.',
+      attachment: Uint8List.fromList('%PDF-test'.codeUnits),
+      attachmentName: 'identity.pdf',
+    );
+
+    expect(result, {'ticket_id': 9, 'status': 'open'});
     await api.dispose();
   });
 
@@ -205,6 +247,22 @@ void main() {
           200,
         );
       }
+      if (request.url.path == '/me/avatar') {
+        expect(request.method, 'POST');
+        expect(request.headers['Authorization'], 'Bearer test-token');
+        expect(
+          request.headers['content-type'],
+          startsWith('multipart/form-data; boundary='),
+        );
+        expect(
+          String.fromCharCodes(request.bodyBytes),
+          contains('name="profile_photo"'),
+        );
+        return http.Response(
+          jsonEncode({'id': 42, 'profile_photo': '/media/profile-photo'}),
+          200,
+        );
+      }
       return http.Response('Not found', 404);
     });
     final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
@@ -222,6 +280,13 @@ void main() {
       profilePhotoName: 'avatar.png',
     );
     expect(profile['profile_photo'], '/uploads/avatar.jpg');
+    final avatar = await api.uploadAvatar(
+      profilePhoto: Uint8List.fromList(
+        image.encodePng(image.Image(width: 1, height: 1)),
+      ),
+      profilePhotoName: 'avatar.png',
+    );
+    expect(avatar['profile_photo'], '/media/profile-photo');
     await api.dispose();
   });
 
@@ -1151,6 +1216,117 @@ void main() {
     );
     expect(updatedUser['is_verified'], isTrue);
     expect((await api.getAdminAuditMessages()).single['id'], 24);
+    await api.dispose();
+  });
+
+  test('uploads a chat attachment through the persistent media endpoint', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'media-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      expect(request.url.path, '/messages/media');
+      expect(request.method, 'POST');
+      expect(request.headers['Authorization'], 'Bearer media-token');
+      expect(
+        request.headers['content-type'],
+        startsWith('multipart/form-data; boundary='),
+      );
+      expect(request.body, contains('name="to_user_id"'));
+      expect(request.body, contains('name="media"; filename="photo.jpg"'));
+      expect(request.body, contains('name="content"'));
+      expect(request.body, contains('photo.jpg'));
+      return http.Response(
+        jsonEncode({
+          'id': 11,
+          'message_type': 'media',
+          'media_type': 'image/jpeg',
+          'media_url': '/media/abc',
+        }),
+        201,
+      );
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+
+    final result = await api.sendMediaMessage(
+      18,
+      bytes: Uint8List.fromList([1, 2, 3]),
+      fileName: 'photo.jpg',
+      content: 'photo.jpg',
+    );
+
+    expect(result['media_url'], '/media/abc');
+    await api.dispose();
+  });
+
+  test('uses HTTP fallback endpoints for call signaling', () async {
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'call-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      expect(request.headers['Authorization'], 'Bearer call-token');
+      if (request.url.path == '/calls/start') {
+        expect(request.method, 'POST');
+        expect(jsonDecode(request.body), {
+          'to_user_id': 18,
+          'call_type': 'video',
+        });
+        return http.Response(jsonEncode({'call_id': 'call-123'}), 201);
+      }
+      if (request.url.path == '/calls/call-123/signal') {
+        expect(jsonDecode(request.body), {
+          'action': 'offer',
+          'to_user_id': 18,
+          'call_type': 'video',
+          'sdp': 'offer-sdp',
+        });
+        return http.Response(jsonEncode({'signal_id': 1}), 201);
+      }
+      if (request.url.path == '/calls/call-123/answer') {
+        expect(jsonDecode(request.body), {'sdp': 'answer-sdp'});
+        return http.Response(jsonEncode({'signal_id': 2}), 200);
+      }
+      if (request.url.path == '/calls/call-123/end') {
+        expect(jsonDecode(request.body), {'action': 'hangup'});
+        return http.Response(jsonEncode({'status': 'ended'}), 200);
+      }
+      if (request.url.path == '/calls/incoming') {
+        return http.Response(jsonEncode({'calls': []}), 200);
+      }
+      if (request.url.path == '/calls/call-123/signals') {
+        expect(request.url.queryParameters['after_id'], '0');
+        return http.Response(jsonEncode({'signals': []}), 200);
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+
+    final call = await api.startCall(18, video: true);
+    expect(call['call_id'], 'call-123');
+    await api.sendCallSignal(
+      'call-123',
+      toUserId: 18,
+      action: 'offer',
+      callType: 'video',
+      sdp: 'offer-sdp',
+    );
+    await api.answerCall('call-123', 'answer-sdp');
+    await api.endCall('call-123');
+    expect(await api.getIncomingCalls(), isEmpty);
+    expect(await api.getCallSignals('call-123'), isEmpty);
     await api.dispose();
   });
 }

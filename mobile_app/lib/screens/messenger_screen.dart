@@ -1,15 +1,20 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:record/record.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../services/api_service.dart';
 import '../widgets/emoji_sticker_picker.dart';
+import '../widgets/interactive_video_player.dart';
 import '../widgets/input_language_picker.dart';
 import '../widgets/responsive_app_frame.dart';
 import 'call_screen.dart';
+
+enum _ChatAttachmentSource { media, document }
 
 class MessengerScreen extends StatefulWidget {
   const MessengerScreen({required this.api, required this.profile, super.key});
@@ -29,7 +34,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
   bool _loading = true;
   bool _loadingActiveUsers = true;
   bool _hasLoadedConversations = false;
-  String? _error;
   String? _activeUsersError;
 
   @override
@@ -99,29 +103,23 @@ class _MessengerScreenState extends State<MessengerScreen> {
         _conversations = conversations;
         _loading = false;
         _hasLoadedConversations = true;
-        _error = null;
       });
     } catch (error) {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = _conversations.isEmpty
-            ? error is ApiException
-                  ? error.message
-                  : '$error'
-            : null;
       });
+      debugPrint('Conversation refresh failed; showing cached results: $error');
     }
   }
 
   Future<void> _loadCachedConversations() async {
     try {
       final conversations = await widget.api.getCachedConversations();
-      if (!mounted || _hasLoadedConversations || conversations.isEmpty) return;
+      if (!mounted || _hasLoadedConversations) return;
       setState(() {
         _conversations = conversations;
         _loading = false;
-        _error = null;
       });
     } on Object catch (error) {
       debugPrint('Could not load cached conversations: $error');
@@ -220,16 +218,13 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
   Widget _buildConversationList() {
     if (_loading) return const Center(child: CircularProgressIndicator());
-    if (_error != null) {
-      return _SimpleError(message: _error!, onRetry: _loadConversations);
-    }
     if (_filteredConversations.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(28),
           child: Text(
             _conversations.isEmpty
-                ? 'Your recent messages will appear here.'
+                ? 'No messages yet.'
                 : 'No conversations match that search.',
             textAlign: TextAlign.center,
           ),
@@ -344,6 +339,7 @@ class _ChatScreenState extends State<ChatScreen> {
   BytesBuilder? _recordedBytes;
   bool _loading = true;
   bool _sending = false;
+  bool _startingCall = false;
   bool _recording = false;
   bool _timerLoading = true;
   int? _timerSeconds;
@@ -677,6 +673,85 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  Future<void> _pickAttachment() async {
+    if (_sending || _recording) return;
+    final source = await showModalBottomSheet<_ChatAttachmentSource>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Wrap(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Photo or video'),
+              onTap: () => Navigator.pop(context, _ChatAttachmentSource.media),
+            ),
+            ListTile(
+              leading: const Icon(Icons.attach_file),
+              title: const Text('Document or file'),
+              onTap: () => Navigator.pop(
+                context,
+                _ChatAttachmentSource.document,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source == null || !mounted) return;
+    setState(() {
+      _sending = true;
+      _error = null;
+    });
+    try {
+      final selection = await FilePicker.platform.pickFiles(
+        type: source == _ChatAttachmentSource.media
+            ? FileType.media
+            : FileType.custom,
+        allowedExtensions: source == _ChatAttachmentSource.document
+            ? const [
+                'csv',
+                'doc',
+                'docx',
+                'pdf',
+                'ppt',
+                'pptx',
+                'txt',
+                'xls',
+                'xlsx',
+                'zip',
+              ]
+            : null,
+        allowMultiple: false,
+        withData: true,
+      );
+      if (selection == null || selection.files.isEmpty) return;
+      final file = selection.files.single;
+      if (file.size > 50 * 1024 * 1024) {
+        throw const ApiException('Attachments must be 50 MB or smaller.');
+      }
+      final bytes = file.bytes;
+      if (bytes == null || bytes.isEmpty) {
+        throw const ApiException('The selected file could not be read.');
+      }
+      final message = await widget.api.sendMediaMessage(
+        _friendId,
+        bytes: bytes,
+        fileName: file.name,
+        content: source == _ChatAttachmentSource.document ? file.name : null,
+      );
+      _upsertMessage(message);
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
   Future<void> _pickEmoji() async {
     final choice = await showDengLinkEmojiPicker(context, allowStickers: true);
     if (choice == null) return;
@@ -840,20 +915,43 @@ class _ChatScreenState extends State<ChatScreen> {
     return Uint8List.fromList([...header.buffer.asUint8List(), ...pcm]);
   }
 
-  void _startCall({required bool video}) {
-    final callId = DateTime.now().microsecondsSinceEpoch.toString();
-    Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (context) => CallScreen(
-          api: widget.api,
-          otherUserId: _friendId,
-          otherUserName: '${widget.friend['full_name'] ?? 'Friend'}',
-          callId: callId,
-          isVideo: video,
-          isIncoming: false,
+  Future<void> _startCall({required bool video}) async {
+    if (_startingCall) return;
+    setState(() => _startingCall = true);
+    try {
+      final call = await widget.api.startCall(_friendId, video: video);
+      final callId = call['call_id']?.toString();
+      if (callId == null || callId.isEmpty) {
+        throw const ApiException('The server did not create a call session.');
+      }
+      if (!mounted) return;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (context) => CallScreen(
+            api: widget.api,
+            otherUserId: _friendId,
+            otherUserName: '${widget.friend['full_name'] ?? 'Friend'}',
+            callId: callId,
+            isVideo: video,
+            isIncoming: false,
+          ),
         ),
-      ),
-    );
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              error is ApiException
+                  ? error.message
+                  : 'Could not start the call. Please try again.',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _startingCall = false);
+    }
   }
 
   @override
@@ -917,12 +1015,16 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
             IconButton(
               tooltip: 'Audio call',
-              onPressed: () => _startCall(video: false),
+              onPressed: _startingCall
+                  ? null
+                  : () => unawaited(_startCall(video: false)),
               icon: const Icon(Icons.call_outlined),
             ),
             IconButton(
               tooltip: 'Video call',
-              onPressed: () => _startCall(video: true),
+              onPressed: _startingCall
+                  ? null
+                  : () => unawaited(_startCall(video: true)),
               icon: const Icon(Icons.videocam_outlined),
             ),
           ],
@@ -971,6 +1073,11 @@ class _ChatScreenState extends State<ChatScreen> {
                       tooltip: 'Choose emoji',
                       onPressed: _sending || _recording ? null : _pickEmoji,
                       icon: const Icon(Icons.emoji_emotions_outlined),
+                    ),
+                    IconButton(
+                      tooltip: 'Attach photo, video, or file',
+                      onPressed: _sending || _recording ? null : _pickAttachment,
+                      icon: const Icon(Icons.attach_file),
                     ),
                     IconButton(
                       tooltip: _recording
@@ -1046,6 +1153,11 @@ class _MessageBubble extends StatelessWidget {
     final sticker = message['message_type'] == 'voice'
         ? null
         : dengLinkStickerFromMessage('${message['content'] ?? ''}');
+    final isMediaMessage =
+        message['message_type'] == 'media' && message['media_url'] is String;
+    final mediaUrl = isMediaMessage
+        ? _mediaUrl(baseUrl, '${message['media_url']}')
+        : null;
     return Align(
       alignment: isMine ? Alignment.centerRight : Alignment.centerLeft,
       child: GestureDetector(
@@ -1081,48 +1193,70 @@ class _MessageBubble extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.end,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Flexible(
-                          child: message['message_type'] == 'voice'
-                              ? _VoiceNotePlayer(
-                                  url: _mediaUrl(
-                                    baseUrl,
-                                    '${message['media_url']}',
+                    if (isMediaMessage && mediaUrl != null)
+                      _ChatMediaAttachment(
+                        url: mediaUrl,
+                        mediaType: '${message['media_type'] ?? ''}',
+                        fileName: '${message['content'] ?? 'File'}',
+                      )
+                    else
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: message['message_type'] == 'voice'
+                                ? _VoiceNotePlayer(
+                                    url: _mediaUrl(
+                                      baseUrl,
+                                      '${message['media_url']}',
+                                    ),
+                                    isMine: isMine,
+                                  )
+                                : sticker != null
+                                ? _StickerMessageCard(
+                                    choice: sticker,
+                                    isMine: isMine,
+                                  )
+                                : Text(
+                                    '${message['content'] ?? ''}',
+                                    style: TextStyle(
+                                      color: isMine ? Colors.white : null,
+                                    ),
                                   ),
-                                  isMine: isMine,
-                                )
-                              : sticker != null
-                              ? _StickerMessageCard(
-                                  choice: sticker,
-                                  isMine: isMine,
-                                )
-                              : Text(
-                                  '${message['content'] ?? ''}',
-                                  style: TextStyle(
-                                    color: isMine ? Colors.white : null,
-                                  ),
-                                ),
-                        ),
-                        IconButton(
-                          tooltip: 'Message options',
-                          onPressed: onOptions,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                            minWidth: 36,
-                            minHeight: 36,
                           ),
-                          icon: Icon(
-                            Icons.more_vert,
-                            size: 18,
-                            color: isMine
-                                ? Colors.white
-                                : colorScheme.onSurface,
+                          IconButton(
+                            tooltip: 'Message options',
+                            onPressed: onOptions,
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 36,
+                              minHeight: 36,
+                            ),
+                            icon: Icon(
+                              Icons.more_vert,
+                              size: 18,
+                              color: isMine
+                                  ? Colors.white
+                                  : colorScheme.onSurface,
+                            ),
                           ),
+                        ],
+                      ),
+                    if (isMediaMessage)
+                      IconButton(
+                        tooltip: 'Message options',
+                        onPressed: onOptions,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 36,
+                          minHeight: 32,
                         ),
-                      ],
-                    ),
+                        icon: Icon(
+                          Icons.more_vert,
+                          size: 18,
+                          color: isMine ? Colors.white : colorScheme.onSurface,
+                        ),
+                      ),
                     const SizedBox(height: 3),
                     _MessageTimestamp(message: message, isMine: isMine),
                   ],
@@ -1130,6 +1264,88 @@ class _MessageBubble extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+class _ChatMediaAttachment extends StatelessWidget {
+  const _ChatMediaAttachment({
+    required this.url,
+    required this.mediaType,
+    required this.fileName,
+  });
+
+  final String url;
+  final String mediaType;
+  final String fileName;
+
+  @override
+  Widget build(BuildContext context) {
+    if (mediaType.startsWith('image/')) {
+      return InkWell(
+        onTap: () => unawaited(_openChatMedia(context, url)),
+        borderRadius: BorderRadius.circular(12),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: Image.network(
+            url,
+            width: 250,
+            height: 210,
+            fit: BoxFit.cover,
+            errorBuilder: (context, error, stackTrace) => const SizedBox(
+              width: 250,
+              height: 150,
+              child: Center(child: Icon(Icons.broken_image_outlined)),
+            ),
+          ),
+        ),
+      );
+    }
+    if (mediaType.startsWith('video/')) {
+      return SizedBox(
+        width: 250,
+        child: InteractiveVideoPlayer(url: url, height: 190),
+      );
+    }
+    return InkWell(
+      onTap: () => unawaited(_openChatMedia(context, url)),
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        width: 250,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: Theme.of(context).colorScheme.surface.withValues(alpha: .18),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.insert_drive_file_outlined),
+            const SizedBox(width: 10),
+            Expanded(child: Text(fileName, maxLines: 2, overflow: TextOverflow.ellipsis)),
+            const Icon(Icons.download_outlined),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+Future<void> _openChatMedia(BuildContext context, String url) async {
+  try {
+    final opened = await launchUrl(
+      Uri.parse(url),
+      mode: LaunchMode.externalApplication,
+    );
+    if (!opened && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not open this attachment.')),
+      );
+    }
+  } on Object catch (error) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not open this attachment: $error')),
+      );
+    }
   }
 }
 

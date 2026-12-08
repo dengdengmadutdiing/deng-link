@@ -71,6 +71,63 @@ def test_name_change_cooldown_reports_remaining_days():
     ) is None
 
 
+def test_birthday_change_request_creates_service_desk_ticket():
+    class Cursor:
+        lastrowid = 91
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters):
+            self.query = query
+            self.parameters = parameters
+
+        def fetchone(self):
+            return ("member@example.test",)
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+            self.commits = 0
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+        def commit(self):
+            self.commits += 1
+
+        def rollback(self):
+            raise AssertionError("Unexpected transaction rollback")
+
+    connection = Connection()
+    original_overrides = dict(main.app.dependency_overrides)
+    main.app.dependency_overrides[main.current_user_id] = lambda: 1
+    main.app.dependency_overrides[main.get_db] = lambda: connection
+    try:
+        response = TestClient(main.app).post(
+            "/me/birthday-change-request",
+            json={
+                "requested_birthday": "2000-01-02",
+                "reason": "My recorded birthday is incorrect.",
+                "attachment_url": "https://documents.example.test/id.pdf",
+            },
+        )
+    finally:
+        main.app.dependency_overrides.clear()
+        main.app.dependency_overrides.update(original_overrides)
+
+    assert response.status_code == 201, response.text
+    assert response.json() == {"ticket_id": 91, "status": "open"}
+    assert "INSERT INTO support_tickets" in connection.fake_cursor.query
+    assert connection.fake_cursor.parameters[-1] == (
+        "https://documents.example.test/id.pdf"
+    )
+    assert connection.commits == 1
+
+
 def test_conversations_fall_back_when_optional_columns_are_missing(monkeypatch):
     row = {
         "id": 2,
@@ -140,6 +197,22 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
         "last_message_preview": "A message",
         "last_message_at": datetime(2026, 1, 2, 3, 4),
     }
+    newest = {
+        **row,
+        "id": 4,
+        "full_name": "Newest Recipient",
+        "last_message_preview": "Newest message",
+        "last_message_at": datetime(2026, 1, 3, 3, 4),
+    }
+    no_timestamp = {
+        **row,
+        "id": 5,
+        "full_name": None,
+        "phone_or_email": None,
+        "is_online": None,
+        "last_message_preview": None,
+        "last_message_at": None,
+    }
 
     class Cursor:
         def __enter__(self):
@@ -152,7 +225,7 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
             assert query.count("%s") == len(parameters)
 
         def fetchall(self):
-            return [row]
+            return [row, no_timestamp, newest]
 
     class Connection:
         def cursor(self, *_):
@@ -168,12 +241,19 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
     main.app.dependency_overrides[main.get_db] = lambda: connection
     try:
         response = TestClient(main.app).get("/conversations")
+        messages_response = TestClient(main.app).get("/messages")
     finally:
         main.app.dependency_overrides.clear()
         main.app.dependency_overrides.update(original_overrides)
 
     assert response.status_code == 200, response.text
-    assert response.json()["conversations"][0]["last_message_preview"] == "A message"
+    conversations = response.json()["conversations"]
+    assert [item["id"] for item in conversations] == [4, 2, 5]
+    assert conversations[0]["last_message_preview"] == "Newest message"
+    assert conversations[-1]["full_name"] == "Deng Link member"
+    assert conversations[-1]["last_message_at"] is None
+    assert messages_response.status_code == 200, messages_response.text
+    assert messages_response.json()["conversations"] == conversations
 
 
 def test_persisted_media_round_trips_through_database(monkeypatch):
@@ -304,3 +384,75 @@ def test_registered_users_can_exchange_and_read_messages(api_client):
     )
     assert messages.status_code == 200, messages.text
     assert any(item["content"] == content for item in messages.json()["messages"])
+
+
+def test_http_call_signal_is_saved_and_broadcast(monkeypatch):
+    class Cursor:
+        lastrowid = 17
+
+        def __init__(self):
+            self.statements = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters):
+            self.statements.append((query, parameters))
+
+        def fetchone(self):
+            return {
+                "call_id": "call-123",
+                "caller_id": 1,
+                "recipient_id": 2,
+                "call_type": "audio",
+                "status": "starting",
+            }
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+            self.commits = 0
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+        def commit(self):
+            self.commits += 1
+
+        def rollback(self):
+            raise AssertionError("Unexpected call signaling rollback")
+
+    broadcasts = []
+
+    async def capture_broadcast(signal, recipient_id):
+        broadcasts.append((signal, recipient_id))
+
+    connection = Connection()
+    monkeypatch.setattr(main.connection_manager, "broadcast", capture_broadcast)
+
+    result = asyncio.run(
+        main.send_call_signal(
+            "call-123",
+            main.CallSignalRequest(action="offer", sdp="offer-sdp"),
+            user_id=1,
+            connection=connection,
+        )
+    )
+
+    assert result == {"signal_id": 17, "status": "sent"}
+    assert connection.commits == 1
+    insert_query, insert_parameters = connection.fake_cursor.statements[1]
+    assert "INSERT INTO deng_link_call_signals" in insert_query
+    assert insert_parameters == (
+        "call-123",
+        1,
+        2,
+        "offer",
+        '{"sdp": "offer-sdp"}',
+    )
+    assert broadcasts[0][0]["signal_id"] == 17
+    assert broadcasts[0][0]["sdp"] == "offer-sdp"
+    assert broadcasts[0][1] == 2

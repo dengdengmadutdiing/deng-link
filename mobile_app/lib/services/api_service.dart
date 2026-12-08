@@ -40,14 +40,31 @@ class ApiService {
   StreamSubscription<dynamic>? _socketSubscription;
   Timer? _reconnectTimer;
   Timer? _heartbeatTimer;
+  Timer? _incomingCallPollingTimer;
   String? _socketUserId;
   int _reconnectAttempts = 0;
   bool _shouldReconnect = false;
+  bool _pollingIncomingCalls = false;
+  final Set<String> _deliveredIncomingCallIds = {};
+  final List<Map<String, dynamic>> _pendingIncomingCallEvents = [];
 
   Stream<Map<String, dynamic>> get events => _events.stream;
   bool get isAuthenticated => _token != null;
+  bool get isWebSocketConnected => _channel != null;
   Map<String, dynamic>? get cachedUserProfile =>
       _cachedUserProfile == null ? null : Map.of(_cachedUserProfile!);
+
+  List<Map<String, dynamic>> takePendingIncomingCalls() {
+    final pending = List<Map<String, dynamic>>.of(_pendingIncomingCallEvents);
+    _pendingIncomingCallEvents.clear();
+    return pending;
+  }
+
+  void acknowledgeIncomingCall(String callId) {
+    _pendingIncomingCallEvents.removeWhere(
+      (event) => event['call_id']?.toString() == callId,
+    );
+  }
 
   Future<void> restoreSession() async {
     final preferences = await SharedPreferences.getInstance();
@@ -68,6 +85,10 @@ class ApiService {
   Future<void> clearStoredSession() async {
     _shouldReconnect = false;
     _socketUserId = null;
+    _incomingCallPollingTimer?.cancel();
+    _incomingCallPollingTimer = null;
+    _deliveredIncomingCallIds.clear();
+    _pendingIncomingCallEvents.clear();
     await _closeWebSocket();
     final preferences = await SharedPreferences.getInstance();
     await preferences.remove(_authTokenPreferenceKey);
@@ -103,7 +124,11 @@ class ApiService {
     final version = response['latest_version'];
     final aboutText = response['about_text'];
     final downloadUrl = response['download_url'];
-    if (version is! String || aboutText is! String || downloadUrl is! String) {
+    final releaseNotes = response['release_notes'] ?? '';
+    if (version is! String ||
+        aboutText is! String ||
+        downloadUrl is! String ||
+        releaseNotes is! String) {
       throw const ApiException('The server returned invalid app version data.');
     }
 
@@ -111,7 +136,80 @@ class ApiService {
       'latest_version': version,
       'about_text': aboutText,
       'download_url': downloadUrl,
+      'release_notes': releaseNotes,
     };
+  }
+
+  Future<Map<String, String>> updateAppInfo(Map<String, String> appInfo) async {
+    final result = _mapFromResponse(
+      await _client.put(
+        Uri.parse('$baseUrl/admin/app-info'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode(appInfo),
+      ),
+    );
+    return {
+      'latest_version': '${result['latest_version'] ?? ''}',
+      'about_text': '${result['about_text'] ?? ''}',
+      'download_url': '${result['download_url'] ?? ''}',
+      'release_notes': '${result['release_notes'] ?? ''}',
+    };
+  }
+
+  Future<Map<String, dynamic>> requestBirthdayChange({
+    required DateTime requestedBirthday,
+    required String reason,
+    Uint8List? attachment,
+    String? attachmentName,
+    String? attachmentUrl,
+  }) async {
+    if (attachment == null &&
+        (attachmentUrl == null || attachmentUrl.isEmpty)) {
+      throw const ApiException('Select an ID document to attach.');
+    }
+    final uri = Uri.parse('$baseUrl/me/birthday-change-request');
+    if (attachment == null) {
+      return _mapFromResponse(
+        await _client.post(
+          uri,
+          headers: {
+            ..._authorizedHeaders(),
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode({
+            'requested_birthday': requestedBirthday.toIso8601String().substring(
+              0,
+              10,
+            ),
+            'reason': reason,
+            'attachment_url': attachmentUrl,
+          }),
+        ),
+      );
+    }
+    final suffix = (attachmentName ?? '').split('.').last.toLowerCase();
+    final mediaType = switch (suffix) {
+      'pdf' => MediaType('application', 'pdf'),
+      'png' => MediaType('image', 'png'),
+      'webp' => MediaType('image', 'webp'),
+      _ => MediaType('image', 'jpeg'),
+    };
+    final request = http.MultipartRequest('POST', uri)
+      ..headers.addAll(_authorizedHeaders())
+      ..fields['requested_birthday'] = requestedBirthday
+          .toIso8601String()
+          .substring(0, 10)
+      ..fields['reason'] = reason
+      ..files.add(
+        http.MultipartFile.fromBytes(
+          'attachment',
+          attachment,
+          filename: attachmentName ?? 'identity_document.jpg',
+          contentType: mediaType,
+        ),
+      );
+    final response = await _client.send(request);
+    return _mapFromResponse(await http.Response.fromStream(response));
   }
 
   Future<Map<String, dynamic>> logIn({
@@ -1161,6 +1259,164 @@ class ApiService {
     return _mapFromResponse(await http.Response.fromStream(streamedResponse));
   }
 
+  Future<Map<String, dynamic>> sendMediaMessage(
+    int toUserId, {
+    required Uint8List bytes,
+    required String fileName,
+    String? content,
+  }) async {
+    final request =
+        http.MultipartRequest('POST', Uri.parse('$baseUrl/messages/media'))
+          ..headers.addAll(_authorizedHeaders())
+          ..fields['to_user_id'] = '$toUserId';
+    if (content != null && content.trim().isNotEmpty) {
+      request.fields['content'] = content.trim();
+    }
+    request.files.add(
+      http.MultipartFile.fromBytes(
+        'media',
+        bytes,
+        filename: fileName,
+        contentType: _attachmentContentType(fileName),
+      ),
+    );
+    final streamedResponse = await _client.send(request);
+    return _mapFromResponse(await http.Response.fromStream(streamedResponse));
+  }
+
+  MediaType _attachmentContentType(String fileName) {
+    final extension = fileName.split('.').last.toLowerCase();
+    switch (extension) {
+      case 'jpg':
+      case 'jpeg':
+        return MediaType('image', 'jpeg');
+      case 'png':
+        return MediaType('image', 'png');
+      case 'webp':
+        return MediaType('image', 'webp');
+      case 'gif':
+        return MediaType('image', 'gif');
+      case 'mp4':
+      case 'm4v':
+        return MediaType('video', 'mp4');
+      case 'mov':
+        return MediaType('video', 'quicktime');
+      case 'webm':
+        return MediaType('video', 'webm');
+      case 'pdf':
+        return MediaType('application', 'pdf');
+      case 'txt':
+        return MediaType('text', 'plain');
+      case 'csv':
+        return MediaType('text', 'csv');
+      case 'zip':
+        return MediaType('application', 'zip');
+      default:
+        return MediaType('application', 'octet-stream');
+    }
+  }
+
+  Future<Map<String, dynamic>> startCall(
+    int toUserId, {
+    required bool video,
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/calls/start'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'to_user_id': toUserId,
+          'call_type': video ? 'video' : 'audio',
+        }),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getIncomingCalls() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/calls/incoming'),
+        headers: _authorizedHeaders(),
+      ),
+      'calls',
+    );
+  }
+
+  Future<Map<String, dynamic>> sendCallSignal(
+    String callId, {
+    required int toUserId,
+    required String action,
+    required String callType,
+    String? sdp,
+    String? candidate,
+    String? sdpMid,
+    int? sdpMlineIndex,
+  }) async {
+    if (action == 'answer') {
+      if (sdp == null || sdp.isEmpty) {
+        throw const ApiException('The call answer is missing media data.');
+      }
+      return answerCall(callId, sdp);
+    }
+    if (const {'reject', 'busy', 'hangup'}.contains(action)) {
+      return endCall(callId, action: action);
+    }
+    if (action != 'offer' && action != 'ice_candidate') {
+      throw const ApiException('Unsupported call signaling action.');
+    }
+    final body = <String, dynamic>{
+      'action': action,
+      'to_user_id': toUserId,
+      'call_type': callType,
+      ...?(sdp == null ? null : {'sdp': sdp}),
+      ...?(candidate == null ? null : {'candidate': candidate}),
+      ...?(sdpMid == null ? null : {'sdp_mid': sdpMid}),
+      ...?(sdpMlineIndex == null ? null : {'sdp_mline_index': sdpMlineIndex}),
+    };
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/calls/$callId/signal'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode(body),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> answerCall(String callId, String sdp) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/calls/$callId/answer'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'sdp': sdp}),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> endCall(
+    String callId, {
+    String action = 'hangup',
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/calls/$callId/end'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'action': action}),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getCallSignals(
+    String callId, {
+    int afterId = 0,
+  }) async {
+    final uri = Uri.parse('$baseUrl/calls/$callId/signals')
+        .replace(queryParameters: {'after_id': '$afterId'});
+    return _listFromResponse(
+      await _client.get(uri, headers: _authorizedHeaders()),
+      'signals',
+    );
+  }
+
   Future<Map<String, dynamic>> updateMe({
     String? fullName,
     String? phoneOrEmail,
@@ -1403,6 +1659,26 @@ class ApiService {
     return _mapFromResponse(await http.Response.fromStream(streamedResponse));
   }
 
+  Future<Map<String, dynamic>> uploadAvatar({
+    required Uint8List profilePhoto,
+    String? profilePhotoName,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('$baseUrl/me/avatar'),
+    )..headers.addAll(_authorizedHeaders());
+    request.files.add(
+      await _imageFile(
+        field: 'profile_photo',
+        bytes: profilePhoto,
+        filename: profilePhotoName,
+      ),
+    );
+    return _mapFromResponse(
+      await http.Response.fromStream(await _client.send(request)),
+    );
+  }
+
   Future<http.MultipartFile> _imageFile({
     required String field,
     required Uint8List bytes,
@@ -1493,6 +1769,7 @@ class ApiService {
     await _closeWebSocket();
     _socketUserId = '$userId';
     _shouldReconnect = true;
+    _startIncomingCallPolling();
     try {
       await _openWebSocket();
     } catch (_) {
@@ -1521,7 +1798,6 @@ class ApiService {
       if (identical(_channel, channel)) _channel = null;
       _heartbeatTimer?.cancel();
       _heartbeatTimer = null;
-      _events.add({'type': 'connection_error', 'detail': error.toString()});
       await channel.sink.close();
       _scheduleReconnect();
       rethrow;
@@ -1530,7 +1806,6 @@ class ApiService {
     _socketSubscription = channel.stream.listen(
       _handleSocketEvent,
       onError: (Object error, StackTrace stackTrace) {
-        _events.add({'type': 'connection_error', 'detail': error.toString()});
         _markWebSocketDisconnected(channel);
       },
       onDone: () {
@@ -1538,16 +1813,52 @@ class ApiService {
       },
     );
     _heartbeatTimer?.cancel();
-    _heartbeatTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (!identical(_channel, channel)) return;
       try {
         channel.sink.add(jsonEncode({'type': 'ping'}));
-      } on Object catch (error) {
-        _events.add({'type': 'connection_error', 'detail': error.toString()});
+      } on Object {
         _markWebSocketDisconnected(channel);
       }
     });
     _events.add({'type': 'connection', 'connected': true});
+  }
+
+  void _startIncomingCallPolling() {
+    _incomingCallPollingTimer?.cancel();
+    _incomingCallPollingTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (_channel == null) unawaited(_pollIncomingCalls());
+    });
+    unawaited(_pollIncomingCalls());
+  }
+
+  Future<void> _pollIncomingCalls() async {
+    if (!_shouldReconnect || _token == null || _pollingIncomingCalls) return;
+    _pollingIncomingCalls = true;
+    try {
+      final calls = await getIncomingCalls();
+      for (final call in calls) {
+        final callId = call['call_id']?.toString();
+        final senderId = int.tryParse('${call['sender_id']}');
+        if (callId == null ||
+            senderId == null ||
+            !_deliveredIncomingCallIds.add(callId)) {
+          continue;
+        }
+        final event = <String, dynamic>{
+          ...call,
+          'type': 'call_signal',
+          'action': 'offer',
+          'sender_id': senderId,
+        };
+        _pendingIncomingCallEvents.add(event);
+        _events.add(event);
+      }
+    } on Object catch (error) {
+      debugPrint('Incoming call refresh failed: $error');
+    } finally {
+      _pollingIncomingCalls = false;
+    }
   }
 
   void _markWebSocketDisconnected(WebSocketChannel channel) {
@@ -1590,15 +1901,9 @@ class ApiService {
         _events.add(decoded);
       }
     } on FormatException {
-      _events.add({
-        'type': 'connection_error',
-        'detail': 'The server sent an unreadable live update.',
-      });
+      debugPrint('Ignoring an unreadable live update.');
     } on TypeError {
-      _events.add({
-        'type': 'connection_error',
-        'detail': 'The server sent an unsupported live update.',
-      });
+      debugPrint('Ignoring an unsupported live update.');
     }
   }
 
@@ -1636,8 +1941,7 @@ class ApiService {
     }
     try {
       channel.sink.add(jsonEncode(event));
-    } on Object catch (error) {
-      _events.add({'type': 'connection_error', 'detail': error.toString()});
+    } on Object {
       _markWebSocketDisconnected(channel);
       throw const ApiException('Live connection was lost. Reconnecting.');
     }
@@ -1646,6 +1950,8 @@ class ApiService {
   Future<void> dispose() async {
     _shouldReconnect = false;
     _socketUserId = null;
+    _incomingCallPollingTimer?.cancel();
+    _incomingCallPollingTimer = null;
     await _closeWebSocket();
     await _events.close();
     _client.close();

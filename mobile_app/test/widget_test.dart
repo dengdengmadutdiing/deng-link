@@ -22,7 +22,7 @@ ApiService _createMockApi() => ApiService(
     if (request.url.path == '/app-version') {
       return http.Response(
         jsonEncode({
-          'latest_version': '1.1.0',
+          'latest_version': '1.0.0',
           'about_text': 'About Deng Link',
           'download_url': 'https://github.com',
         }),
@@ -45,7 +45,7 @@ void main() {
         if (request.url.path == '/app-version') {
           return http.Response(
             jsonEncode({
-              'latest_version': '1.1.0',
+              'latest_version': '1.0.0',
               'about_text': 'About Deng Link',
               'download_url': 'https://github.com',
             }),
@@ -97,6 +97,38 @@ void main() {
       (theme.cardTheme.shape! as RoundedRectangleBorder).borderRadius,
       BorderRadius.circular(16),
     );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('prompts once with the exact app version and release notes', (
+    WidgetTester tester,
+  ) async {
+    final api = ApiService(
+      baseUrl: 'https://deng-link-api.onrender.com',
+      client: MockClient((request) async {
+        if (request.url.path == '/app-version') {
+          return http.Response(
+            jsonEncode({
+              'latest_version': '1.0.1',
+              'about_text': 'About Deng Link',
+              'download_url': 'https://github.com/example/deng-link/releases',
+              'release_notes': 'Improved messaging and photo uploads.',
+            }),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'detail': 'Not found'}), 404);
+      }),
+    );
+
+    await tester.pumpWidget(DengLinkApp(api: api));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Deng Link 1.0.1 is available'), findsOneWidget);
+    expect(find.text('Improved messaging and photo uploads.'), findsOneWidget);
+    expect(find.text('Update now'), findsOneWidget);
+
     await tester.pumpWidget(const SizedBox.shrink());
     await api.dispose();
   });
@@ -174,7 +206,7 @@ void main() {
         if (request.url.path == '/app-version') {
           return http.Response(
             jsonEncode({
-              'latest_version': '1.1.0',
+              'latest_version': '1.0.0',
               'about_text': 'About Deng Link',
               'download_url': 'https://github.com',
             }),
@@ -498,6 +530,62 @@ void main() {
     );
     await tester.pump();
     await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('shows an empty state instead of an error when refresh fails', (
+    WidgetTester tester,
+  ) async {
+    final failedRefresh = Completer<http.Response>();
+    final api = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: MockClient((request) async {
+        if (request.url.path == '/login') {
+          return http.Response(
+            jsonEncode({
+              'token': 'conversation-token',
+              'user': {'id': 42, 'full_name': 'Test User'},
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/conversations') {
+          return failedRefresh.future;
+        }
+        if (request.url.path == '/active-users') {
+          return http.Response(jsonEncode({'users': []}), 200);
+        }
+        return http.Response(jsonEncode({'detail': 'Not found'}), 404);
+      }),
+    );
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MessengerScreen(
+          api: api,
+          profile: const {'id': 42, 'full_name': 'Test User'},
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('No messages yet.'), findsOneWidget);
+    expect(find.text('Unable to load conversations'), findsNothing);
+
+    failedRefresh.complete(
+      http.Response(
+        jsonEncode({'detail': 'Unable to load conversations'}),
+        503,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('No messages yet.'), findsOneWidget);
+    expect(find.text('Unable to load conversations'), findsNothing);
+
     await tester.pumpWidget(const SizedBox.shrink());
     await api.dispose();
   });

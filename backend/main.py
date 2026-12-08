@@ -52,7 +52,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from passlib.context import CryptContext
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 
 DATABASE_NAME = os.getenv("DB_NAME", "deng_link_db")
@@ -592,6 +592,45 @@ def initialize_database() -> None:
             )
             cursor.execute(
                 """
+                CREATE TABLE IF NOT EXISTS deng_link_calls (
+                    call_id VARCHAR(64) NOT NULL PRIMARY KEY,
+                    caller_id BIGINT UNSIGNED NOT NULL,
+                    recipient_id BIGINT UNSIGNED NOT NULL,
+                    call_type ENUM('audio', 'video') NOT NULL,
+                    status ENUM('starting', 'ringing', 'answered', 'ended')
+                        NOT NULL DEFAULT 'starting',
+                    incoming_notified_at DATETIME NULL DEFAULT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        ON UPDATE CURRENT_TIMESTAMP,
+                    expires_at TIMESTAMP NOT NULL,
+                    INDEX idx_deng_link_calls_incoming
+                        (recipient_id, status, incoming_notified_at, expires_at),
+                    INDEX idx_deng_link_calls_caller
+                        (caller_id, status, expires_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deng_link_call_signals (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    call_id VARCHAR(64) NOT NULL,
+                    sender_id BIGINT UNSIGNED NOT NULL,
+                    recipient_id BIGINT UNSIGNED NOT NULL,
+                    action ENUM('offer', 'answer', 'ice_candidate',
+                                'reject', 'busy', 'hangup') NOT NULL,
+                    payload JSON NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_deng_link_call_signals_recipient
+                        (call_id, recipient_id, id),
+                    INDEX idx_deng_link_call_signals_sender
+                        (call_id, sender_id, id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
                 CREATE TABLE IF NOT EXISTS deng_link_notifications (
                     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
                     recipient_id BIGINT UNSIGNED NOT NULL,
@@ -792,6 +831,19 @@ def initialize_database() -> None:
             )
             cursor.execute(
                 """
+                CREATE TABLE IF NOT EXISTS deng_link_ticket_attachments (
+                    attachment_id CHAR(32) NOT NULL PRIMARY KEY,
+                    ticket_id BIGINT UNSIGNED NULL,
+                    uploaded_by BIGINT UNSIGNED NOT NULL,
+                    file_name VARCHAR(255) NOT NULL,
+                    content_type VARCHAR(255) NOT NULL,
+                    content LONGBLOB NOT NULL,
+                    INDEX idx_ticket_attachments_ticket (ticket_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
                 CREATE TABLE IF NOT EXISTS deng_link_media (
                     media_id CHAR(32) NOT NULL PRIMARY KEY,
                     content_type VARCHAR(255) NOT NULL,
@@ -807,26 +859,56 @@ def initialize_database() -> None:
                     latest_version VARCHAR(40) NOT NULL,
                     about_text TEXT NOT NULL,
                     download_url VARCHAR(2000) NOT NULL,
+                    release_notes TEXT NULL,
                     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                         ON UPDATE CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
+            add_column_if_missing(
+                cursor,
+                "deng_link_app_info",
+                "release_notes",
+                "TEXT NULL",
+            )
             cursor.execute(
                 """
                 INSERT IGNORE INTO deng_link_app_info
-                    (id, latest_version, about_text, download_url)
-                VALUES (1, %s, %s, %s)
+                    (id, latest_version, about_text, download_url, release_notes)
+                VALUES (1, %s, %s, %s, %s)
                 """,
                 (
-                    os.getenv("DENG_LINK_LATEST_VERSION", "1.3.0"),
+                    os.getenv("DENG_LINK_LATEST_VERSION", "1.0.0"),
                     os.getenv(
                         "DENG_LINK_ABOUT_TEXT",
                         "Deng Link connects people, families, and communities.",
                     ),
                     os.getenv("DENG_LINK_APP_DOWNLOAD_URL", "https://github.com"),
+                    os.getenv(
+                        "DENG_LINK_RELEASE_NOTES",
+                        "Official Deng Link release 1.0.0.",
+                    ),
                 ),
             )
+            app_version_migration = "official_app_version_1_0_0"
+            cursor.execute(
+                "SELECT migration_key FROM deng_link_migrations "
+                "WHERE migration_key = %s",
+                (app_version_migration,),
+            )
+            if cursor.fetchone() is None:
+                cursor.execute(
+                    """
+                    UPDATE deng_link_app_info
+                    SET latest_version = '1.0.0'
+                    WHERE id = 1 AND latest_version IN ('1.2.0', '1.3.0')
+                    """
+                )
+                cursor.execute(
+                    "INSERT IGNORE INTO deng_link_migrations (migration_key) "
+                    "VALUES (%s)",
+                    (app_version_migration,),
+                )
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS deng_link_post_views (
@@ -1324,7 +1406,8 @@ class SupportTicketReplyRequest(BaseModel):
 class BirthdayChangeRequest(BaseModel):
     requested_birthday: date
     reason: str = Field(min_length=10, max_length=2000)
-    id_document_url: str = Field(min_length=1, max_length=2000)
+    attachment_url: str | None = Field(default=None, max_length=2000)
+    id_document_url: str | None = Field(default=None, max_length=2000)
 
 
 class BirthdayChangeDecisionRequest(BaseModel):
@@ -1336,6 +1419,7 @@ class AppInfoUpdateRequest(BaseModel):
     latest_version: str | None = Field(default=None, min_length=1, max_length=40)
     about_text: str | None = Field(default=None, min_length=1, max_length=10000)
     download_url: str | None = Field(default=None, min_length=1, max_length=2000)
+    release_notes: str | None = Field(default=None, max_length=10000)
 
 
 class LoginRequest(BaseModel):
@@ -1505,7 +1589,7 @@ def get_user_by_id(connection: pymysql.Connection, user_id: int) -> dict[str, An
                    residence, education,
                    workplace, profile_photo, cover_photo, is_online,
                    is_verified, is_suspended, is_admin, is_founder, role,
-                   created_at,
+                   last_name_changed_at, created_at,
                    COALESCE((
                        SELECT post_visibility FROM deng_link_user_preferences
                        WHERE user_id = users.id
@@ -1537,6 +1621,10 @@ def profile_response(user: dict[str, Any]) -> dict[str, Any]:
         profile["dob"] = profile["dob"].isoformat()
     if profile.get("created_at") is not None:
         profile["created_at"] = profile["created_at"].isoformat()
+    if profile.get("last_name_changed_at") is not None:
+        profile["last_name_changed_at"] = _serialize_message_timestamp(
+            profile["last_name_changed_at"]
+        )
     profile["is_online"] = bool(profile["is_online"])
     profile["show_online"] = bool(profile["show_online"])
     profile["dark_mode"] = bool(profile["dark_mode"])
@@ -1677,7 +1765,7 @@ def get_app_version(
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             cursor.execute(
                 """
-                SELECT latest_version, about_text, download_url
+                SELECT latest_version, about_text, download_url, release_notes
                 FROM deng_link_app_info WHERE id = 1
                 """
             )
@@ -1692,6 +1780,7 @@ def get_app_version(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="App information has not been configured",
         )
+    app_info["release_notes"] = app_info.get("release_notes") or ""
     return app_info
 
 
@@ -1707,7 +1796,10 @@ def update_app_info(
         for field, value in payload.model_dump(exclude_unset=True).items()
         if value is not None
     }
-    if not updates or any(not value for value in updates.values()):
+    if not updates or any(
+        not value for field, value in updates.items()
+        if field != "release_notes"
+    ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Provide at least one non-empty app information field",
@@ -1851,6 +1943,390 @@ def get_call_ice_servers(user_id: int = Depends(current_user_id)) -> dict[str, A
             }
         )
     return {"ice_servers": ice_servers, "expires_in": 600}
+
+
+class CallStartRequest(BaseModel):
+    to_user_id: int = Field(gt=0)
+    call_type: Literal["audio", "video"]
+
+
+class CallSignalRequest(BaseModel):
+    action: Literal["offer", "ice_candidate"]
+    sdp: str | None = Field(default=None, max_length=200_000)
+    candidate: str | None = Field(default=None, max_length=8_000)
+    sdp_mid: str | None = Field(default=None, max_length=255)
+    sdp_mline_index: int | None = Field(default=None, ge=0, le=255)
+
+
+class CallAnswerRequest(BaseModel):
+    sdp: str = Field(min_length=1, max_length=200_000)
+
+
+class CallEndRequest(BaseModel):
+    action: Literal["reject", "busy", "hangup"] = "hangup"
+
+
+def _call_for_participant(
+    connection: pymysql.Connection,
+    call_id: str,
+    user_id: int,
+) -> dict[str, Any]:
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT call_id, caller_id, recipient_id, call_type, status
+            FROM deng_link_calls
+            WHERE call_id = %s AND (caller_id = %s OR recipient_id = %s)
+            """,
+            (call_id, user_id, user_id),
+        )
+        call = cursor.fetchone()
+    if call is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Call not found",
+        )
+    return call
+
+
+def _insert_call_signal(
+    cursor: Any,
+    call_id: str,
+    sender_id: int,
+    recipient_id: int,
+    action: str,
+    payload: dict[str, Any],
+) -> int:
+    cursor.execute(
+        """
+        INSERT INTO deng_link_call_signals
+            (call_id, sender_id, recipient_id, action, payload)
+        VALUES (%s, %s, %s, %s, %s)
+        """,
+        (call_id, sender_id, recipient_id, action, json.dumps(payload)),
+    )
+    return int(cursor.lastrowid)
+
+
+async def _broadcast_call_signal(
+    signal_id: int,
+    call: dict[str, Any],
+    sender_id: int,
+    recipient_id: int,
+    action: str,
+    payload: dict[str, Any],
+) -> None:
+    await connection_manager.broadcast(
+        {
+            "type": "call_signal",
+            "signal_id": signal_id,
+            "action": action,
+            "call_id": call["call_id"],
+            "call_type": call["call_type"],
+            "sender_id": sender_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            **payload,
+        },
+        recipient_id=recipient_id,
+    )
+
+
+@app.post("/calls/start", status_code=status.HTTP_201_CREATED)
+def start_call(
+    request: CallStartRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    _require_message_user(connection, user_id, request.to_user_id)
+    _require_friendship(connection, user_id, request.to_user_id)
+    call_id = uuid4().hex
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO deng_link_calls
+                    (call_id, caller_id, recipient_id, call_type, status,
+                     expires_at)
+                VALUES (%s, %s, %s, %s, 'starting',
+                        TIMESTAMPADD(SECOND, 90, NOW()))
+                """,
+                (call_id, user_id, request.to_user_id, request.call_type),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to start a call")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to start this call. Please try again.",
+        ) from exc
+    return {"call_id": call_id, "call_type": request.call_type}
+
+
+@app.get("/calls/incoming")
+def get_incoming_calls(
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT c.call_id, c.caller_id, c.call_type, u.full_name
+                FROM deng_link_calls c
+                LEFT JOIN users u ON u.id = c.caller_id
+                WHERE c.recipient_id = %s AND c.status = 'ringing'
+                  AND c.incoming_notified_at IS NULL
+                  AND c.expires_at > NOW()
+                  AND EXISTS (
+                      SELECT 1 FROM deng_link_call_signals s
+                      WHERE s.call_id = c.call_id AND s.action = 'offer'
+                  )
+                ORDER BY c.created_at DESC
+                LIMIT 10
+                """,
+                (user_id,),
+            )
+            incoming = list(cursor.fetchall())
+            calls = []
+            for call in incoming:
+                cursor.execute(
+                    """
+                    SELECT id, payload FROM deng_link_call_signals
+                    WHERE call_id = %s AND sender_id = %s AND action = 'offer'
+                    ORDER BY id ASC LIMIT 1
+                    """,
+                    (call["call_id"], call["caller_id"]),
+                )
+                offer = cursor.fetchone()
+                if offer is None:
+                    continue
+                payload = offer["payload"]
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                call["sender_id"] = int(call.pop("caller_id"))
+                call["signal_id"] = int(offer["id"])
+                call["sdp"] = payload.get("sdp")
+                calls.append(call)
+                cursor.execute(
+                    """
+                    UPDATE deng_link_calls SET incoming_notified_at = NOW()
+                    WHERE call_id = %s AND incoming_notified_at IS NULL
+                    """,
+                    (call["call_id"],),
+                )
+        connection.commit()
+    except (pymysql.MySQLError, json.JSONDecodeError) as exc:
+        connection.rollback()
+        logger.exception("Unable to load incoming calls")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load incoming calls",
+        ) from exc
+    return {"calls": calls}
+
+
+@app.post("/calls/{call_id}/signal", status_code=status.HTTP_201_CREATED)
+async def send_call_signal(
+    call_id: str,
+    request: CallSignalRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    call = _call_for_participant(connection, call_id, user_id)
+    if call["status"] == "ended":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This call has already ended",
+        )
+    if request.action == "offer" and user_id != call["caller_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the caller can send the offer",
+        )
+    if request.action == "offer" and not request.sdp:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="The call offer is missing media data",
+        )
+    if request.action == "ice_candidate" and not request.candidate:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="The ICE candidate is empty",
+        )
+    recipient_id = (
+        call["recipient_id"] if user_id == call["caller_id"] else call["caller_id"]
+    )
+    payload = request.model_dump(exclude={"action"}, exclude_none=True)
+    try:
+        with connection.cursor() as cursor:
+            signal_id = _insert_call_signal(
+                cursor,
+                call_id,
+                user_id,
+                recipient_id,
+                request.action,
+                payload,
+            )
+            if request.action == "offer":
+                cursor.execute(
+                    """
+                    UPDATE deng_link_calls SET status = 'ringing'
+                    WHERE call_id = %s AND status = 'starting'
+                    """,
+                    (call_id,),
+                )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to save call signaling data")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to send call signaling data",
+        ) from exc
+    await _broadcast_call_signal(
+        signal_id, call, user_id, recipient_id, request.action, payload
+    )
+    return {"signal_id": signal_id, "status": "sent"}
+
+
+@app.post("/calls/{call_id}/answer")
+async def answer_call(
+    call_id: str,
+    request: CallAnswerRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    call = _call_for_participant(connection, call_id, user_id)
+    if user_id != call["recipient_id"] or call["status"] != "ringing":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This call cannot be answered",
+        )
+    payload = {"sdp": request.sdp}
+    try:
+        with connection.cursor() as cursor:
+            signal_id = _insert_call_signal(
+                cursor,
+                call_id,
+                user_id,
+                call["caller_id"],
+                "answer",
+                payload,
+            )
+            cursor.execute(
+                """
+                UPDATE deng_link_calls SET status = 'answered'
+                WHERE call_id = %s AND status = 'ringing'
+                """,
+                (call_id,),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to answer call")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to answer this call",
+        ) from exc
+    await _broadcast_call_signal(
+        signal_id, call, user_id, call["caller_id"], "answer", payload
+    )
+    return {"signal_id": signal_id, "status": "answered"}
+
+
+@app.post("/calls/{call_id}/end")
+async def end_call(
+    call_id: str,
+    request: CallEndRequest = CallEndRequest(),
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    call = _call_for_participant(connection, call_id, user_id)
+    recipient_id = (
+        call["recipient_id"] if user_id == call["caller_id"] else call["caller_id"]
+    )
+    try:
+        with connection.cursor() as cursor:
+            signal_id = _insert_call_signal(
+                cursor,
+                call_id,
+                user_id,
+                recipient_id,
+                request.action,
+                {},
+            )
+            cursor.execute(
+                """
+                UPDATE deng_link_calls SET status = 'ended'
+                WHERE call_id = %s AND status != 'ended'
+                """,
+                (call_id,),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to end call")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to end this call",
+        ) from exc
+    await _broadcast_call_signal(
+        signal_id, call, user_id, recipient_id, request.action, {}
+    )
+    return {"signal_id": signal_id, "status": "ended"}
+
+
+@app.get("/calls/{call_id}/signals")
+def get_call_signals(
+    call_id: str,
+    after_id: int = Query(default=0, ge=0),
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    call = _call_for_participant(connection, call_id, user_id)
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT id, sender_id, action, payload, created_at
+                FROM deng_link_call_signals
+                WHERE call_id = %s AND recipient_id = %s AND id > %s
+                ORDER BY id ASC LIMIT 200
+                """,
+                (call_id, user_id, after_id),
+            )
+            signals = list(cursor.fetchall())
+    except pymysql.MySQLError as exc:
+        logger.exception("Unable to load call signaling data")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load call signaling data",
+        ) from exc
+
+    result = []
+    for signal in signals:
+        payload = signal["payload"]
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        created_at = signal["created_at"]
+        result.append(
+            {
+                "type": "call_signal",
+                "signal_id": int(signal["id"]),
+                "call_id": call_id,
+                "call_type": call["call_type"],
+                "sender_id": int(signal["sender_id"]),
+                "action": signal["action"],
+                "created_at": (
+                    created_at.isoformat()
+                    if isinstance(created_at, datetime)
+                    else str(created_at)
+                ),
+                **payload,
+            }
+        )
+    return {"signals": result}
 
 
 @app.post("/register", status_code=status.HTTP_201_CREATED)
@@ -2451,11 +2927,80 @@ def get_me(
 
 
 @app.post("/me/birthday-change-request", status_code=status.HTTP_201_CREATED)
-def request_birthday_change(
-    payload: BirthdayChangeRequest,
+async def request_birthday_change(
+    request: Request,
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
+    attachment_content: bytes | None = None
+    attachment_name: str | None = None
+    attachment_type: str | None = None
+    if request.headers.get("content-type", "").startswith("multipart/form-data"):
+        form = await request.form()
+        payload_data = {
+            "requested_birthday": form.get("requested_birthday"),
+            "reason": form.get("reason"),
+            "attachment_url": form.get("attachment_url"),
+            "id_document_url": form.get("id_document_url"),
+        }
+        uploaded = form.get("attachment")
+        if uploaded is not None and hasattr(uploaded, "read"):
+            attachment_name = re.sub(
+                r"[^A-Za-z0-9._-]",
+                "_",
+                Path(str(getattr(uploaded, "filename", ""))).name,
+            )[:255] or "identity-document"
+            suffix = Path(attachment_name).suffix.lower()
+            content_types = {
+                ".jpg": ("image/jpeg", b"\xff\xd8\xff"),
+                ".jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+                ".png": ("image/png", b"\x89PNG\r\n\x1a\n"),
+                ".webp": ("image/webp", b"RIFF"),
+                ".pdf": ("application/pdf", b"%PDF-"),
+            }
+            if suffix not in content_types:
+                raise HTTPException(
+                    status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                    detail="Choose a JPG, PNG, WebP, or PDF ID document.",
+                )
+            attachment_content = await uploaded.read(10 * 1024 * 1024 + 1)
+            if not attachment_content or len(attachment_content) > 10 * 1024 * 1024:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="The ID document must be smaller than 10 MB.",
+                )
+            expected_type, signature = content_types[suffix]
+            if not attachment_content.startswith(signature):
+                raise HTTPException(
+                    status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                    detail="The selected ID document is not a valid file.",
+                )
+            if suffix == ".webp" and attachment_content[8:12] != b"WEBP":
+                raise HTTPException(
+                    status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                    detail="The selected ID document is not a valid WebP file.",
+                )
+            attachment_type = expected_type
+    else:
+        try:
+            payload_data = await request.json()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Provide birthday change request details.",
+            ) from exc
+    try:
+        payload = BirthdayChangeRequest.model_validate(payload_data)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from exc
+    attachment_url = (
+        payload.attachment_url or payload.id_document_url or ""
+    ).strip()
+    if attachment_content is None and not attachment_url:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Upload an ID document or provide an attachment_url.",
+        )
     try:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -2482,10 +3027,38 @@ def request_birthday_change(
                     payload.reason.strip(),
                     payload.requested_birthday,
                     payload.reason.strip(),
-                    payload.id_document_url.strip(),
+                    attachment_url or None,
                 ),
             )
             ticket_id = cursor.lastrowid
+            if attachment_content is not None:
+                attachment_id = uuid4().hex
+                attachment_url = (
+                    f"/admin/support-tickets/{ticket_id}/attachment"
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO deng_link_ticket_attachments
+                        (attachment_id, ticket_id, uploaded_by, file_name,
+                         content_type, content)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        attachment_id,
+                        ticket_id,
+                        user_id,
+                        attachment_name,
+                        attachment_type,
+                        attachment_content,
+                    ),
+                )
+                cursor.execute(
+                    """
+                    UPDATE support_tickets SET id_document_url = %s
+                    WHERE id = %s
+                    """,
+                    (attachment_url, ticket_id),
+                )
         connection.commit()
     except HTTPException:
         connection.rollback()
@@ -3234,7 +3807,8 @@ def get_admin_support_tickets(
             """
             SELECT t.id, t.user_id, u.full_name, t.contact, t.subject,
                    t.message, t.ticket_type, t.requested_birthday, t.reason,
-                   t.id_document_url, t.status, t.reply, t.created_at,
+                   t.id_document_url, t.id_document_url AS attachment_url,
+                   t.status, t.reply, t.created_at,
                    t.replied_at
             FROM support_tickets t
             JOIN users u ON u.id = t.user_id
@@ -3249,6 +3823,41 @@ def get_admin_support_tickets(
             if ticket[field] is not None:
                 ticket[field] = _serialize_message_timestamp(ticket[field])
     return {"tickets": tickets}
+
+
+@app.get("/admin/support-tickets/{ticket_id}/attachment")
+def get_birthday_change_attachment(
+    ticket_id: int,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> Response:
+    require_admin(connection, user_id)
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT file_name, content_type, content
+            FROM deng_link_ticket_attachments
+            WHERE ticket_id = %s
+            """,
+            (ticket_id,),
+        )
+        attachment = cursor.fetchone()
+    if attachment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Birthday change attachment not found",
+        )
+    return Response(
+        content=attachment["content"],
+        media_type=attachment["content_type"],
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": (
+                f'attachment; filename="{Path(attachment["file_name"]).name}"'
+            ),
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.post("/admin/support-tickets/{ticket_id}/birthday-decision")
@@ -4234,6 +4843,7 @@ async def update_me(
 
 
 @app.post("/me/photos")
+@app.post("/me/avatar")
 async def upload_profile_photos(
     profile_photo: UploadFile | None = File(default=None),
     cover_photo: UploadFile | None = File(default=None),
@@ -6846,6 +7456,12 @@ def _serialize_message_timestamp(value: Any) -> str | None:
     return str(value)
 
 
+def _database_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes"}
+    return bool(value)
+
+
 def _serialize_message(message: dict[str, Any]) -> dict[str, Any]:
     for field in ("created_at", "delivered_at", "read_at", "expires_at"):
         message[field] = _serialize_message_timestamp(message.get(field))
@@ -7093,12 +7709,26 @@ async def _mark_messages_delivered(
 
 
 @app.get("/conversations", include_in_schema=False)
+@app.get("/messages", include_in_schema=False)
 @app.get("/messages/conversations")
 async def get_conversations(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ):
-    await _mark_messages_delivered(connection, user_id)
+    try:
+        await _mark_messages_delivered(connection, user_id)
+    except HTTPException as exc:
+        connection.rollback()
+        logger.warning(
+            "Unable to update delivery receipts while loading conversations: %s",
+            exc.detail,
+        )
+    except Exception as exc:
+        connection.rollback()
+        logger.warning(
+            "Unable to update delivery receipts while loading conversations: %s",
+            exc,
+        )
     conversation_queries = (
         """
             SELECT CASE
@@ -7217,18 +7847,35 @@ async def get_conversations(
                 "Retrying conversation query without optional message columns: %s",
                 exc,
             )
+        except Exception as exc:
+            connection.rollback()
+            logger.exception("Unexpected error loading conversations")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to load conversations",
+            ) from exc
     for conversation in conversations:
         conversation["full_name"] = (
-            conversation.get("full_name") or "Deng Link member"
+            str(conversation.get("full_name") or "Deng Link member")
         )
         conversation["phone_or_email"] = conversation.get("phone_or_email") or ""
-        conversation["is_online"] = bool(conversation.get("is_online"))
+        conversation["profile_photo"] = conversation.get("profile_photo")
+        conversation["is_online"] = _database_bool(
+            conversation.get("is_online")
+        )
         conversation["last_message_preview"] = (
             conversation.get("last_message_preview") or "Start a conversation"
         )
         conversation["last_message_at"] = _serialize_message_timestamp(
             conversation.get("last_message_at")
         )
+    conversations.sort(
+        key=lambda item: (
+            item["last_message_at"] is not None,
+            item["last_message_at"] or "",
+        ),
+        reverse=True,
+    )
     return {"conversations": conversations}
 
 

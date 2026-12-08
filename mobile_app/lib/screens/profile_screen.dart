@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../services/api_service.dart';
+import '../widgets/birthday_change_request_dialog.dart';
 import '../widgets/responsive_app_frame.dart';
 import '../widgets/interactive_video_player.dart';
 
@@ -418,6 +419,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _uploadPhoto({required bool cover}) async {
+    if (_uploadingPhoto) return;
+    setState(() => _uploadingPhoto = true);
     try {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.image,
@@ -432,17 +435,27 @@ class _ProfileScreenState extends State<ProfileScreen> {
       if (file.size > 5 * 1024 * 1024) {
         throw const ApiException('Choose a photo smaller than 5 MB.');
       }
-      setState(() => _uploadingPhoto = true);
-      final updated = await widget.api.uploadPhotos(
-        profilePhoto: cover ? null : bytes,
-        profilePhotoName: cover ? null : file.name,
-        coverPhoto: cover ? bytes : null,
-        coverPhotoName: cover ? file.name : null,
-      );
+      final confirmed = await _confirmPhotoPreview(bytes, cover: cover);
+      if (confirmed != true) return;
+      final updated = cover
+          ? await widget.api.uploadPhotos(
+              coverPhoto: bytes,
+              coverPhotoName: file.name,
+            )
+          : await widget.api.uploadAvatar(
+              profilePhoto: bytes,
+              profilePhotoName: file.name,
+            );
       if (!mounted) return;
       widget.onProfileUpdated(updated);
       setState(() {});
-      _showMessage('${cover ? 'Cover' : 'Profile'} photo updated.');
+      _showMessage(
+        '${cover ? 'Cover' : 'Profile'} photo uploaded successfully.',
+      );
+    } on PlatformException {
+      if (mounted) {
+        _showMessage('Allow Deng Link to access your photos, then try again.');
+      }
     } catch (error) {
       if (mounted) {
         _showMessage(error is ApiException ? error.message : '$error');
@@ -450,6 +463,47 @@ class _ProfileScreenState extends State<ProfileScreen> {
     } finally {
       if (mounted) setState(() => _uploadingPhoto = false);
     }
+  }
+
+  Future<bool?> _confirmPhotoPreview(Uint8List bytes, {required bool cover}) {
+    return showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Preview ${cover ? 'cover' : 'profile'} photo'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              cover
+                  ? 'Preview the wide cover crop. Drag or zoom to inspect the fit.'
+                  : 'Preview the circular profile crop. Drag or zoom to inspect the fit.',
+            ),
+            const SizedBox(height: 12),
+            AspectRatio(
+              aspectRatio: cover ? 16 / 9 : 1,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(cover ? 12 : 200),
+                child: InteractiveViewer(
+                  minScale: 1,
+                  maxScale: 4,
+                  child: Image.memory(bytes, fit: BoxFit.cover),
+                ),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Use Photo'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _showMessage(String message) {
@@ -908,7 +962,6 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
   late final TextEditingController _residence;
   late final TextEditingController _education;
   late final TextEditingController _workplace;
-  late final TextEditingController _dob;
   bool _saving = false;
   String? _error;
 
@@ -944,7 +997,6 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
     _workplace = TextEditingController(
       text: '${widget.profile['workplace'] ?? ''}',
     );
-    _dob = TextEditingController(text: '${widget.profile['dob'] ?? ''}');
   }
 
   @override
@@ -956,7 +1008,6 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
     _residence.dispose();
     _education.dispose();
     _workplace.dispose();
-    _dob.dispose();
     super.dispose();
   }
 
@@ -974,7 +1025,6 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
         residence: _residence.text.trim(),
         education: _education.text.trim(),
         workplace: _workplace.text.trim(),
-        dob: _dob.text.trim(),
       );
       if (mounted) Navigator.pop(context, updated);
     } catch (error) {
@@ -984,6 +1034,43 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
           _saving = false;
         });
       }
+    }
+  }
+
+  Future<void> _requestBirthdayChange() async {
+    final draft = await showDialog<BirthdayChangeDraft>(
+      context: context,
+      builder: (context) => BirthdayChangeRequestDialog(
+        currentBirthday: widget.profile['dob']?.toString(),
+      ),
+    );
+    if (draft == null || !mounted) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.requestBirthdayChange(
+        requestedBirthday: draft.birthday,
+        reason: draft.reason,
+        attachment: draft.attachment,
+        attachmentName: draft.attachmentName,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Birthday change request sent to the Service Desk.'),
+          ),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _error = error is ApiException ? error.message : '$error';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -1007,6 +1094,24 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
               ),
               const SizedBox(height: 16),
               _editField(_name, 'Full Name'),
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: EdgeInsets.only(bottom: 10),
+                  child: Text(
+                    'You can change your full name once every 30 days.',
+                  ),
+                ),
+              ),
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: EdgeInsets.only(bottom: 10),
+                  child: Text(
+                    'Add a missing email or phone number; either can be used to sign in.',
+                  ),
+                ),
+              ),
               _editField(_phone, 'Phone Number'),
               _editField(_email, 'Email Address'),
               _editField(
@@ -1018,7 +1123,15 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
               _editField(_residence, 'Residence'),
               _editField(_education, 'Education'),
               _editField(_workplace, 'Workplace'),
-              _editField(_dob, 'Date of Birth (YYYY-MM-DD)'),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.cake_outlined),
+                title: const Text('Request Birthday Change'),
+                subtitle: Text(
+                  'Current birthday: ${widget.profile['dob'] ?? 'Not set'}',
+                ),
+                onTap: _saving ? null : _requestBirthdayChange,
+              ),
               Padding(
                 padding: const EdgeInsets.only(bottom: 10),
                 child: Text(

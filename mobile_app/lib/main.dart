@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import 'app_version.dart';
 import 'services/api_service.dart';
 import 'screens/auth_screen.dart';
 import 'screens/home_screen.dart';
@@ -21,13 +23,16 @@ class DengLinkApp extends StatefulWidget {
   State<DengLinkApp> createState() => _DengLinkAppState();
 }
 
-class _DengLinkAppState extends State<DengLinkApp> {
+class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   late final ApiService _api = widget.api ?? ApiService.forCurrentPlatform();
   final GlobalKey<ScaffoldMessengerState> _messengerKey =
       GlobalKey<ScaffoldMessengerState>();
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   Map<String, dynamic>? _profile;
   ThemeMode _themeMode = ThemeMode.light;
   String? _connectionError;
+  Map<String, String>? _availableUpdate;
+  bool _updatePromptShown = false;
   String _language = 'English';
   bool _isRestoringSession = true;
   String? _sessionRestoreError;
@@ -35,8 +40,26 @@ class _DengLinkAppState extends State<DengLinkApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_restoreSession());
     unawaited(_checkAppVersion());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _profile != null) {
+      unawaited(_reconnectLiveStatus());
+    }
+  }
+
+  Future<void> _reconnectLiveStatus() async {
+    final profile = _profile;
+    if (profile == null || !_api.isAuthenticated) return;
+    try {
+      await _api.connectWebSocket(profile);
+    } on Object {
+      debugPrint('Live status reconnect will continue in the background.');
+    }
   }
 
   Future<void> _restoreSession() async {
@@ -76,19 +99,100 @@ class _DengLinkAppState extends State<DengLinkApp> {
 
   Future<void> _checkAppVersion() async {
     try {
-      await _api.getAppVersion();
+      final appInfo = await _api.getAppVersion();
+      if (!_isVersionNewer(appInfo['latest_version']!, currentAppVersion)) {
+        return;
+      }
+      _availableUpdate = appInfo;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_showUpdatePrompt());
+      });
     } catch (error) {
-      debugPrint('Deng Link app-version check failed: $error');
+      debugPrint('Deng Link update check is unavailable.');
     }
   }
 
+  bool _isVersionNewer(String latest, String current) {
+    List<int> parts(String version) => version
+        .trim()
+        .replaceFirst(RegExp(r'^[vV]'), '')
+        .split(RegExp(r'[^0-9]+'))
+        .where((part) => part.isNotEmpty)
+        .map(int.parse)
+        .toList();
+
+    final latestParts = parts(latest);
+    final currentParts = parts(current);
+    if (latestParts.isEmpty || currentParts.isEmpty) return false;
+    final length = latestParts.length > currentParts.length
+        ? latestParts.length
+        : currentParts.length;
+    for (var index = 0; index < length; index++) {
+      final latestPart = index < latestParts.length ? latestParts[index] : 0;
+      final currentPart = index < currentParts.length ? currentParts[index] : 0;
+      if (latestPart != currentPart) return latestPart > currentPart;
+    }
+    return false;
+  }
+
+  Future<void> _showUpdatePrompt() async {
+    final appInfo = _availableUpdate;
+    final context = _navigatorKey.currentContext;
+    if (!mounted || _updatePromptShown || appInfo == null || context == null) {
+      return;
+    }
+    _updatePromptShown = true;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Deng Link ${appInfo['latest_version']} is available'),
+        content: SingleChildScrollView(
+          child: Text(
+            appInfo['release_notes']!.trim().isEmpty
+                ? 'Install the latest version to get the newest improvements.'
+                : appInfo['release_notes']!,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Later'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              Navigator.pop(dialogContext);
+              final downloadUrl = Uri.tryParse(appInfo['download_url']!);
+              if (downloadUrl == null || !downloadUrl.hasScheme) {
+                _messengerKey.currentState?.showSnackBar(
+                  const SnackBar(content: Text('The update link is invalid.')),
+                );
+                return;
+              }
+              final opened = await launchUrl(
+                downloadUrl,
+                mode: LaunchMode.externalApplication,
+              );
+              if (!opened) {
+                _messengerKey.currentState?.showSnackBar(
+                  const SnackBar(
+                    content: Text('Could not open the update link.'),
+                  ),
+                );
+              }
+            },
+            child: const Text('Update now'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _handleAuthenticated(Map<String, dynamic> profile) async {
-    String? connectionError;
     var language = _language;
     try {
       await _api.connectWebSocket(profile);
-    } catch (error) {
-      connectionError = error.toString();
+    } on Object {
+      debugPrint('Live status reconnect will continue in the background.');
     }
     if (_api.isAuthenticated) {
       try {
@@ -127,7 +231,7 @@ class _DengLinkAppState extends State<DengLinkApp> {
       _themeMode = profile['dark_mode'] == true
           ? ThemeMode.dark
           : ThemeMode.light;
-      _connectionError = connectionError;
+      _connectionError = null;
     });
   }
 
@@ -224,6 +328,7 @@ class _DengLinkAppState extends State<DengLinkApp> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     unawaited(_api.dispose());
     super.dispose();
   }
@@ -302,6 +407,7 @@ class _DengLinkAppState extends State<DengLinkApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: 'Deng Link',
       debugShowCheckedModeBanner: false,
       scaffoldMessengerKey: _messengerKey,

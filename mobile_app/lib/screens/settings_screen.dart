@@ -6,8 +6,10 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../app_version.dart';
 import '../l10n/deng_link_strings.dart';
 import '../services/api_service.dart';
+import '../widgets/birthday_change_request_dialog.dart';
 import '../widgets/deng_link_brand.dart';
 import '../widgets/interactive_video_player.dart';
 import '../widgets/responsive_app_frame.dart';
@@ -115,11 +117,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               : field == 'bio' || field == 'status'
               ? TextCapitalization.sentences
               : TextCapitalization.none,
-          keyboardType: field == 'dob' ? TextInputType.datetime : null,
-          decoration: InputDecoration(
-            labelText: label,
-            hintText: field == 'dob' ? 'YYYY-MM-DD' : null,
-          ),
+          decoration: InputDecoration(labelText: label),
         ),
         actions: [
           TextButton(
@@ -139,7 +137,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final updated = await widget.api.updateMe(
         fullName: field == 'full_name' ? value : null,
         phoneOrEmail: field == 'phone_or_email' ? value : null,
-        dob: field == 'dob' ? value : null,
         residence: field == 'residence' ? value : null,
         education: field == 'education' ? value : null,
         workplace: field == 'workplace' ? value : null,
@@ -148,6 +145,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
       widget.onProfileUpdated(updated);
       setState(() {});
       _showMessage('$label updated.');
+    } catch (error) {
+      if (mounted) {
+        _showMessage(error is ApiException ? error.message : '$error');
+      }
+    }
+  }
+
+  Future<void> _requestBirthdayChange() async {
+    final draft = await showDialog<BirthdayChangeDraft>(
+      context: context,
+      builder: (context) => BirthdayChangeRequestDialog(
+        currentBirthday: widget.profile['dob']?.toString(),
+      ),
+    );
+    if (draft == null) return;
+    try {
+      await widget.api.requestBirthdayChange(
+        requestedBirthday: draft.birthday,
+        reason: draft.reason,
+        attachment: draft.attachment,
+        attachmentName: draft.attachmentName,
+      );
+      if (mounted) {
+        _showMessage('Birthday change request sent to the Service Desk.');
+      }
     } catch (error) {
       if (mounted) {
         _showMessage(error is ApiException ? error.message : '$error');
@@ -273,10 +295,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           _editField('phone_or_email', 'Email / Phone'),
                     ),
                     _AccountFieldTile(
-                      label: 'Date of Birth',
+                      label: 'Birthday Change Request',
                       value: widget.profile['dob'],
                       icon: Icons.cake_outlined,
-                      onTap: () => _editField('dob', 'Date of Birth'),
+                      onTap: _requestBirthdayChange,
                     ),
                     _AccountFieldTile(
                       label: 'Residence',
@@ -631,6 +653,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                         trailing: const Icon(Icons.chevron_right),
                         onTap: () => _openAdminControls('verification'),
+                      ),
+                      ListTile(
+                        leading: const Icon(Icons.system_update_alt_outlined),
+                        title: const Text('Edit About & Version Info'),
+                        subtitle: const Text(
+                          'Update the live app version, release notes, and About text.',
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.of(context).push<void>(
+                          MaterialPageRoute(
+                            builder: (context) =>
+                                _EditAppInfoScreen(api: widget.api),
+                          ),
+                        ),
                       ),
                     ],
                   ),
@@ -1943,7 +1979,16 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
                   future: _appInfoFuture,
                   builder: (context, snapshot) {
                     if (snapshot.hasError) {
-                      return const Text('App information is unavailable.');
+                      return Column(
+                        children: [
+                          Text(
+                            'v$currentAppVersion',
+                            style: Theme.of(context).textTheme.labelLarge,
+                          ),
+                          const SizedBox(height: 8),
+                          const Text('Live app information is unavailable.'),
+                        ],
+                      );
                     }
                     if (!snapshot.hasData) {
                       return const CircularProgressIndicator();
@@ -2978,6 +3023,154 @@ class _SupportTicketFormState extends State<_SupportTicketForm> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _EditAppInfoScreen extends StatefulWidget {
+  const _EditAppInfoScreen({required this.api});
+
+  final ApiService api;
+
+  @override
+  State<_EditAppInfoScreen> createState() => _EditAppInfoScreenState();
+}
+
+class _EditAppInfoScreenState extends State<_EditAppInfoScreen> {
+  final _version = TextEditingController();
+  final _about = TextEditingController();
+  final _downloadUrl = TextEditingController();
+  final _releaseNotes = TextEditingController();
+  bool _loading = true;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _version.dispose();
+    _about.dispose();
+    _downloadUrl.dispose();
+    _releaseNotes.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    try {
+      final info = await widget.api.getAppVersion();
+      if (!mounted) return;
+      _version.text = info['latest_version'] ?? '';
+      _about.text = info['about_text'] ?? '';
+      _downloadUrl.text = info['download_url'] ?? '';
+      _releaseNotes.text = info['release_notes'] ?? '';
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.updateAppInfo({
+        'latest_version': _version.text.trim(),
+        'about_text': _about.text.trim(),
+        'download_url': _downloadUrl.text.trim(),
+        'release_notes': _releaseNotes.text.trim(),
+      });
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('About and version info updated.')),
+      );
+      Navigator.pop(context);
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ResponsiveAppFrame(
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Edit About & Version Info')),
+        body: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : ListView(
+                padding: const EdgeInsets.all(20),
+                children: [
+                  TextField(
+                    controller: _version,
+                    decoration: const InputDecoration(
+                      labelText: 'Latest version',
+                      hintText: '1.0.0',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _about,
+                    minLines: 3,
+                    maxLines: 6,
+                    decoration: const InputDecoration(labelText: 'About text'),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _downloadUrl,
+                    keyboardType: TextInputType.url,
+                    decoration: const InputDecoration(
+                      labelText: 'Download URL',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _releaseNotes,
+                    minLines: 3,
+                    maxLines: 6,
+                    decoration: const InputDecoration(
+                      labelText: 'Release notes',
+                    ),
+                  ),
+                  if (_error != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      _error!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 18),
+                  FilledButton(
+                    onPressed: _saving ? null : _save,
+                    child: _saving
+                        ? const SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text('Save App Information'),
+                  ),
+                ],
+              ),
       ),
     );
   }

@@ -40,9 +40,12 @@ class _CallScreenState extends State<CallScreen> {
   final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
   final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
   final List<RTCIceCandidate> _pendingCandidates = [];
+  final List<Map<String, dynamic>> _deferredSignals = [];
   final Set<String> _candidateKeys = {};
+  final Set<int> _handledSignalIds = {};
   Timer? _durationTimer;
   Timer? _ringTimer;
+  Timer? _signalPollingTimer;
   RTCPeerConnection? _peerConnection;
   MediaStream? _localStream;
   MediaStream? _remoteStream;
@@ -55,13 +58,24 @@ class _CallScreenState extends State<CallScreen> {
   bool _speaker = false;
   bool _cameraEnabled = true;
   bool _ended = false;
+  int _lastSignalId = 0;
   String? _error;
 
   @override
   void initState() {
     super.initState();
     _subscription = widget.api.events.listen(_handleEvent);
+    _lastSignalId =
+        int.tryParse('${widget.initialSignal?['signal_id']}') ?? 0;
     widget.onSignalingReady?.call();
+    _signalPollingTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) {
+        if (!widget.api.isWebSocketConnected) {
+          unawaited(_pollCallSignals());
+        }
+      },
+    );
     unawaited(_prepareCall());
   }
 
@@ -70,6 +84,7 @@ class _CallScreenState extends State<CallScreen> {
     _subscription.cancel();
     _durationTimer?.cancel();
     _ringTimer?.cancel();
+    _signalPollingTimer?.cancel();
     unawaited(_releaseMedia(disposeRenderers: true));
     super.dispose();
   }
@@ -148,6 +163,7 @@ class _CallScreenState extends State<CallScreen> {
           unawaited(_finishUnansweredCall());
         });
       }
+      await _drainDeferredSignals();
     } catch (error) {
       await _releaseMedia();
       if (!_ended) {
@@ -182,6 +198,24 @@ class _CallScreenState extends State<CallScreen> {
     final connection = _peerConnection;
     try {
       if (_ended) return;
+      final signalId = int.tryParse('${event['signal_id']}');
+      final action = event['action'];
+      if (_peerConnection == null &&
+          action != 'unavailable' &&
+          action != 'reject' &&
+          action != 'busy' &&
+          action != 'hangup') {
+        if (signalId != null) {
+          if (!_handledSignalIds.add(signalId)) return;
+          if (signalId > _lastSignalId) _lastSignalId = signalId;
+        }
+        _deferredSignals.add(event);
+        return;
+      }
+      if (signalId != null) {
+        if (!_handledSignalIds.add(signalId)) return;
+        if (signalId > _lastSignalId) _lastSignalId = signalId;
+      }
       if (event['action'] == 'unavailable') {
         _ringTimer?.cancel();
         await _releaseMedia();
@@ -255,6 +289,31 @@ class _CallScreenState extends State<CallScreen> {
     unawaited(_handleSignal(event));
   }
 
+  Future<void> _pollCallSignals() async {
+    if (_ended) return;
+    try {
+      final signals = await widget.api.getCallSignals(
+        widget.callId,
+        afterId: _lastSignalId,
+      );
+      for (final signal in signals) {
+        await _handleSignal(signal);
+      }
+    } on Object catch (error) {
+      debugPrint('Call signaling refresh failed: $error');
+    }
+  }
+
+  Future<void> _drainDeferredSignals() async {
+    final deferred = List<Map<String, dynamic>>.of(_deferredSignals);
+    _deferredSignals.clear();
+    for (final signal in deferred) {
+      final signalId = int.tryParse('${signal['signal_id']}');
+      if (signalId != null) _handledSignalIds.remove(signalId);
+      await _handleSignal(signal);
+    }
+  }
+
   void _sendIceCandidate(RTCIceCandidate candidate) {
     final value = candidate.candidate;
     if (value == null || value.isEmpty) return;
@@ -273,21 +332,41 @@ class _CallScreenState extends State<CallScreen> {
     String? sdpMid,
     int? sdpMlineIndex,
   }) {
+    unawaited(
+      _sendCallSignal(
+        action,
+        sdp: sdp,
+        candidate: candidate,
+        sdpMid: sdpMid,
+        sdpMlineIndex: sdpMlineIndex,
+      ),
+    );
+  }
+
+  Future<void> _sendCallSignal(
+    String action, {
+    String? sdp,
+    String? candidate,
+    String? sdpMid,
+    int? sdpMlineIndex,
+  }) async {
     try {
-      final event = <String, dynamic>{
-        'type': 'call_signal',
-        'action': action,
-        'call_id': widget.callId,
-        'call_type': widget.isVideo ? 'video' : 'audio',
-        'to_user_id': widget.otherUserId,
-      };
-      if (sdp != null) event['sdp'] = sdp;
-      if (candidate != null) event['candidate'] = candidate;
-      if (sdpMid != null) event['sdp_mid'] = sdpMid;
-      if (sdpMlineIndex != null) event['sdp_mline_index'] = sdpMlineIndex;
-      widget.api.sendSocketEvent(event);
-    } catch (error) {
-      _showError(error.toString());
+      await widget.api.sendCallSignal(
+        widget.callId,
+        toUserId: widget.otherUserId,
+        action: action,
+        callType: widget.isVideo ? 'video' : 'audio',
+        sdp: sdp,
+        candidate: candidate,
+        sdpMid: sdpMid,
+        sdpMlineIndex: sdpMlineIndex,
+      );
+    } on Object catch (error) {
+      _showError(
+        error is ApiException
+            ? error.message
+            : 'Call signaling is temporarily unavailable. Please reconnect and try again.',
+      );
     }
   }
 

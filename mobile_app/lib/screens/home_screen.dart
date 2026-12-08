@@ -58,6 +58,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final List<Map<String, dynamic>> _messages = [];
   final Map<String, List<Map<String, dynamic>>> _incomingCallCandidates = {};
   final Set<String> _cancelledIncomingCalls = {};
+  final Set<String> _seenIncomingCalls = {};
   List<Map<String, dynamic>> _posts = [];
   List<Map<String, dynamic>> _stories = [];
   List<Map<String, dynamic>> _reels = [];
@@ -72,7 +73,6 @@ class _HomeScreenState extends State<HomeScreen> {
   int _unreadNotifications = 0;
   int _notificationsRequest = 0;
   late bool _isConnected;
-  String? _connectionError;
   String? _unreadMessagesError;
   String? _notificationsError;
   Uint8List? _selectedMedia;
@@ -92,8 +92,10 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _isConnected = widget.connectionError == null;
-    _connectionError = widget.connectionError;
     _eventSubscription = widget.api.events.listen(_handleEvent);
+    for (final event in widget.api.takePendingIncomingCalls()) {
+      _handleEvent(event);
+    }
     if (widget.api.isAuthenticated) {
       _isLoadingFeed = true;
       unawaited(_loadInitialContent());
@@ -233,9 +235,7 @@ class _HomeScreenState extends State<HomeScreen> {
         });
       } else if (type == 'connection') {
         _isConnected = event['connected'] == true;
-        if (_isConnected) _connectionError = null;
       } else if (type == 'connection_error') {
-        _connectionError = event['detail']?.toString();
         _isConnected = false;
       } else if (type == 'new_post' && event['post'] is Map<String, dynamic>) {
         _upsertPost(event['post'] as Map<String, dynamic>);
@@ -514,19 +514,20 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _handleIncomingCall(Map<String, dynamic> event) async {
     final otherUserId = int.tryParse('${event['sender_id']}');
     final callId = event['call_id']?.toString();
-    if (otherUserId == null || callId == null || !mounted) return;
+    if (otherUserId == null ||
+        callId == null ||
+        !mounted ||
+        !_seenIncomingCalls.add(callId)) {
+      return;
+    }
+    widget.api.acknowledgeIncomingCall(callId);
     if (_pendingIncomingCallDialog != null) {
-      try {
-        widget.api.sendSocketEvent({
-          'type': 'call_signal',
-          'action': 'busy',
-          'call_id': callId,
-          'call_type': event['call_type'],
-          'to_user_id': otherUserId,
-        });
-      } catch (error) {
-        _showMessage(error.toString());
-      }
+      unawaited(
+        widget.api.endCall(callId, action: 'busy').catchError((error) {
+          debugPrint('Could not decline the busy incoming call: $error');
+          return <String, dynamic>{};
+        }),
+      );
       return;
     }
     _pendingIncomingCallDialog = callId;
@@ -588,15 +589,9 @@ class _HomeScreenState extends State<HomeScreen> {
     } else {
       _incomingCallCandidates.remove(callId);
       try {
-        widget.api.sendSocketEvent({
-          'type': 'call_signal',
-          'action': 'reject',
-          'call_id': callId,
-          'call_type': isVideo ? 'video' : 'audio',
-          'to_user_id': otherUserId,
-        });
+        await widget.api.endCall(callId, action: 'reject');
       } catch (error) {
-        if (mounted) _showMessage(error.toString());
+        debugPrint('Could not decline the incoming call: $error');
       }
     }
   }
@@ -2645,17 +2640,6 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         body: Column(
           children: [
-            if (_connectionError != null)
-              MaterialBanner(
-                content: Text('Live status is unavailable: $_connectionError'),
-                leading: const Icon(Icons.cloud_off_outlined),
-                actions: [
-                  TextButton(
-                    onPressed: () => setState(() => _connectionError = null),
-                    child: const Text('DISMISS'),
-                  ),
-                ],
-              ),
             if (_selectedTab == 0)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
