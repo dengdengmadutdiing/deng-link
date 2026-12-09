@@ -73,7 +73,12 @@ def test_name_change_cooldown_reports_remaining_days():
     ) is None
 
 
-def test_app_version_replaces_personal_github_asset_with_branded_url():
+def test_app_version_returns_persisted_github_asset_url():
+    persisted_url = (
+        "https://github.com/dengdengmadutdiing/deng-link/releases/"
+        "latest/download/DengLink.apk"
+    )
+
     class Cursor:
         def __enter__(self):
             return self
@@ -88,10 +93,7 @@ def test_app_version_replaces_personal_github_asset_with_branded_url():
             return {
                 "latest_version": "1.0.1",
                 "about_text": "Deng Link",
-                "download_url": (
-                    "https://github.com/dengdengmadutdiing/deng-link/"
-                    "releases/download/latest/DengLink-v1.0.0.apk"
-                ),
+                "download_url": persisted_url,
                 "release_notes": None,
             }
 
@@ -101,8 +103,75 @@ def test_app_version_replaces_personal_github_asset_with_branded_url():
 
     result = main.get_app_version(connection=Connection())
 
-    assert result["download_url"] == main.DEFAULT_APP_DOWNLOAD_URL
-    assert result["apk_url"] == main.DEFAULT_APP_DOWNLOAD_URL
+    assert result["download_url"] == persisted_url
+    assert result["apk_url"] == persisted_url
+    assert main.DEFAULT_APP_DOWNLOAD_URL == persisted_url
+
+
+def test_app_info_put_persists_apk_url_for_subsequent_get(monkeypatch):
+    class Cursor:
+        rowcount = 1
+
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters=()):
+            if query.startswith("UPDATE deng_link_app_info"):
+                columns = [
+                    assignment.split(" = ")[0].strip("`")
+                    for assignment in query.split(" SET ", 1)[1]
+                    .split(" WHERE ", 1)[0]
+                    .split(", ")
+                ]
+                self.connection.app_info.update(zip(columns, parameters))
+
+        def fetchone(self):
+            return self.connection.app_info.copy()
+
+    class Connection:
+        def __init__(self):
+            self.app_info = {
+                "latest_version": "1.0.0",
+                "about_text": "Original about text",
+                "download_url": main.DEFAULT_APP_DOWNLOAD_URL,
+                "release_notes": "Original release notes",
+            }
+
+        def cursor(self, *_):
+            return Cursor(self)
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    monkeypatch.setattr(main, "require_founder", lambda *_: None)
+    connection = Connection()
+    payload = main.AppInfoUpdateRequest(
+        latest_version="1.0.2",
+        about_text="Updated about text",
+        apk_url="https://downloads.example.test/DengLink.apk",
+        release_notes="Updated release notes",
+    )
+
+    updated = main.update_app_info(payload, user_id=7, connection=connection)
+    fetched = main.get_app_version(connection=connection)
+
+    assert updated["apk_url"] == "https://downloads.example.test/DengLink.apk"
+    assert fetched == {
+        "latest_version": "1.0.2",
+        "about_text": "Updated about text",
+        "download_url": "https://downloads.example.test/DengLink.apk",
+        "release_notes": "Updated release notes",
+        "apk_url": "https://downloads.example.test/DengLink.apk",
+    }
 
 
 def test_active_users_query_uses_fifteen_minute_window():
@@ -574,6 +643,37 @@ def test_registered_users_can_exchange_and_read_messages(api_client):
     )
     assert messages.status_code == 200, messages.text
     assert any(item["content"] == content for item in messages.json()["messages"])
+
+
+def test_admin_app_info_update_persists_across_app_version_requests(api_client):
+    registration = api_client.post(
+        "/register",
+        json={
+            "full_name": "App Info Developer",
+            "email": main.FOUNDER_EMAIL,
+            "password": "test-password-123",
+        },
+    )
+    assert registration.status_code == 201, registration.text
+    headers = {"Authorization": f"Bearer {registration.json()['token']}"}
+    expected = {
+        "latest_version": "9.8.7",
+        "about_text": "Persisted TiDB app details",
+        "apk_url": "https://downloads.example.test/DengLink.apk",
+        "release_notes": "Persisted release notes",
+    }
+
+    updated = api_client.put("/admin/app-info", headers=headers, json=expected)
+    assert updated.status_code == 200, updated.text
+    subsequent = api_client.get("/app-version")
+
+    assert subsequent.status_code == 200, subsequent.text
+    app_info = subsequent.json()
+    assert app_info["latest_version"] == expected["latest_version"]
+    assert app_info["about_text"] == expected["about_text"]
+    assert app_info["apk_url"] == expected["apk_url"]
+    assert app_info["download_url"] == expected["apk_url"]
+    assert app_info["release_notes"] == expected["release_notes"]
 
 
 def test_http_call_signal_is_saved_and_broadcast(monkeypatch):

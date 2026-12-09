@@ -117,7 +117,10 @@ MESSAGE_FILE_CONTENT_TYPES = {
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 bearer_scheme = HTTPBearer(auto_error=False)
 logger = logging.getLogger(__name__)
-DEFAULT_APP_DOWNLOAD_URL = "https://deng-link.pages.dev/DengLink.apk"
+DEFAULT_APP_DOWNLOAD_URL = (
+    "https://github.com/dengdengmadutdiing/deng-link/releases/latest/"
+    "download/DengLink.apk"
+)
 
 
 def connect_to_mysql(database: str | None = DATABASE_NAME) -> pymysql.Connection:
@@ -895,25 +898,6 @@ def initialize_database() -> None:
                     ),
                 ),
             )
-            app_version_migration = "official_app_version_1_0_0"
-            cursor.execute(
-                "SELECT migration_key FROM deng_link_migrations "
-                "WHERE migration_key = %s",
-                (app_version_migration,),
-            )
-            if cursor.fetchone() is None:
-                cursor.execute(
-                    """
-                    UPDATE deng_link_app_info
-                    SET latest_version = '1.0.0'
-                    WHERE id = 1 AND latest_version IN ('1.2.0', '1.3.0')
-                    """
-                )
-                cursor.execute(
-                    "INSERT IGNORE INTO deng_link_migrations (migration_key) "
-                    "VALUES (%s)",
-                    (app_version_migration,),
-                )
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS deng_link_post_views (
@@ -1425,6 +1409,7 @@ class AppInfoUpdateRequest(BaseModel):
     latest_version: str | None = Field(default=None, min_length=1, max_length=40)
     about_text: str | None = Field(default=None, min_length=1, max_length=10000)
     download_url: str | None = Field(default=None, min_length=1, max_length=2000)
+    apk_url: str | None = Field(default=None, min_length=1, max_length=2000)
     release_notes: str | None = Field(default=None, max_length=10000)
 
 
@@ -1805,13 +1790,7 @@ def health_check() -> dict[str, str]:
 
 def _configured_apk_url(value: Any) -> str:
     download_url = str(value or "").strip()
-    if (
-        not download_url
-        or download_url.rstrip("/")
-        in {"https://github.com", "https://www.github.com"}
-        or "github.com/dengdengmadutdiing/deng-link/releases/download/"
-        in download_url
-    ):
+    if not download_url:
         return DEFAULT_APP_DOWNLOAD_URL
     return download_url
 
@@ -1840,7 +1819,7 @@ def get_app_version(
             detail="App information has not been configured",
         )
     app_info["release_notes"] = app_info.get("release_notes") or ""
-    download_url = _configured_apk_url(app_info.get("download_url"))
+    download_url = str(app_info.get("download_url") or "").strip()
     app_info["download_url"] = download_url
     app_info["apk_url"] = download_url
     return app_info
@@ -1858,6 +1837,13 @@ def update_app_info(
         for field, value in payload.model_dump(exclude_unset=True).items()
         if value is not None
     }
+    if "apk_url" in updates:
+        if "download_url" in updates and updates["download_url"] != updates["apk_url"]:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Provide either apk_url or download_url, not both",
+            )
+        updates["download_url"] = updates.pop("apk_url")
     if not updates or any(
         not value for field, value in updates.items()
         if field != "release_notes"
