@@ -17,10 +17,16 @@ import 'call_screen.dart';
 enum _ChatAttachmentSource { media, document }
 
 class MessengerScreen extends StatefulWidget {
-  const MessengerScreen({required this.api, required this.profile, super.key});
+  const MessengerScreen({
+    required this.api,
+    required this.profile,
+    this.onOpenProfile,
+    super.key,
+  });
 
   final ApiService api;
   final Map<String, dynamic> profile;
+  final ValueChanged<Map<String, dynamic>>? onOpenProfile;
 
   @override
   State<MessengerScreen> createState() => _MessengerScreenState();
@@ -157,6 +163,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
           api: widget.api,
           currentUserId: widget.profile['id'] as int,
           friend: friend,
+          onOpenProfile: widget.onOpenProfile,
         ),
       ),
     );
@@ -237,8 +244,19 @@ class _MessengerScreenState extends State<MessengerScreen> {
       itemBuilder: (context, index) {
         final friend = _filteredConversations[index];
         return ListTile(
-          leading: _OnlineAvatar(user: friend, baseUrl: widget.api.baseUrl),
-          title: Text('${friend['full_name'] ?? 'Deng Link member'}'),
+          leading: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: widget.onOpenProfile == null
+                ? null
+                : () => widget.onOpenProfile!(friend),
+            child: _OnlineAvatar(user: friend, baseUrl: widget.api.baseUrl),
+          ),
+          title: InkWell(
+            onTap: widget.onOpenProfile == null
+                ? null
+                : () => widget.onOpenProfile!(friend),
+            child: Text('${friend['full_name'] ?? 'Deng Link member'}'),
+          ),
           subtitle: Text(
             '${friend['is_online'] == true ? 'Online' : 'Connection'}'
             ' · ${friend['last_message_preview'] ?? 'Start a conversation'}',
@@ -279,8 +297,19 @@ class _MessengerScreenState extends State<MessengerScreen> {
       itemBuilder: (context, index) {
         final friend = _filteredActiveUsers[index];
         return ListTile(
-          leading: _OnlineAvatar(user: friend, baseUrl: widget.api.baseUrl),
-          title: Text('${friend['full_name'] ?? 'Deng Link member'}'),
+          leading: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: widget.onOpenProfile == null
+                ? null
+                : () => widget.onOpenProfile!(friend),
+            child: _OnlineAvatar(user: friend, baseUrl: widget.api.baseUrl),
+          ),
+          title: InkWell(
+            onTap: widget.onOpenProfile == null
+                ? null
+                : () => widget.onOpenProfile!(friend),
+            child: Text('${friend['full_name'] ?? 'Deng Link member'}'),
+          ),
           subtitle: const Text('Active now'),
           trailing: IconButton(
             tooltip: 'Message connection',
@@ -318,12 +347,14 @@ class ChatScreen extends StatefulWidget {
     required this.api,
     required this.currentUserId,
     required this.friend,
+    this.onOpenProfile,
     super.key,
   });
 
   final ApiService api;
   final int currentUserId;
   final Map<String, dynamic> friend;
+  final ValueChanged<Map<String, dynamic>>? onOpenProfile;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -689,10 +720,8 @@ class _ChatScreenState extends State<ChatScreen> {
             ListTile(
               leading: const Icon(Icons.attach_file),
               title: const Text('Document or file'),
-              onTap: () => Navigator.pop(
-                context,
-                _ChatAttachmentSource.document,
-              ),
+              onTap: () =>
+                  Navigator.pop(context, _ChatAttachmentSource.document),
             ),
           ],
         ),
@@ -968,16 +997,30 @@ class _ChatScreenState extends State<ChatScreen> {
         appBar: AppBar(
           title: Row(
             children: [
-              _OnlineAvatar(user: widget.friend, baseUrl: widget.api.baseUrl),
+              InkWell(
+                customBorder: const CircleBorder(),
+                onTap: widget.onOpenProfile == null
+                    ? null
+                    : () => widget.onOpenProfile!(widget.friend),
+                child: _OnlineAvatar(
+                  user: widget.friend,
+                  baseUrl: widget.api.baseUrl,
+                ),
+              ),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      friendName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                    InkWell(
+                      onTap: widget.onOpenProfile == null
+                          ? null
+                          : () => widget.onOpenProfile!(widget.friend),
+                      child: Text(
+                        friendName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
                     Text(
                       widget.friend['is_online'] == true
@@ -1076,7 +1119,9 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                     IconButton(
                       tooltip: 'Attach photo, video, or file',
-                      onPressed: _sending || _recording ? null : _pickAttachment,
+                      onPressed: _sending || _recording
+                          ? null
+                          : _pickAttachment,
                       icon: const Icon(Icons.attach_file),
                     ),
                     IconButton(
@@ -1320,7 +1365,13 @@ class _ChatMediaAttachment extends StatelessWidget {
           children: [
             const Icon(Icons.insert_drive_file_outlined),
             const SizedBox(width: 10),
-            Expanded(child: Text(fileName, maxLines: 2, overflow: TextOverflow.ellipsis)),
+            Expanded(
+              child: Text(
+                fileName,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
             const Icon(Icons.download_outlined),
           ],
         ),

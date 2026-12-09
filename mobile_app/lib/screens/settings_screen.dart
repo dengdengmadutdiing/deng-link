@@ -137,6 +137,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final updated = await widget.api.updateMe(
         fullName: field == 'full_name' ? value : null,
         phoneOrEmail: field == 'phone_or_email' ? value : null,
+        phone: field == 'phone' && value.isNotEmpty ? value : null,
+        email: field == 'email' && value.isNotEmpty ? value : null,
         residence: field == 'residence' ? value : null,
         education: field == 'education' ? value : null,
         workplace: field == 'workplace' ? value : null,
@@ -253,8 +255,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _openAdminControls(String tab) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (context) =>
-            _AdminControlsScreen(api: widget.api, initialTab: tab),
+        builder: (context) => _AdminControlsScreen(
+          api: widget.api,
+          initialTab: tab,
+          isDeveloper: _hasDeveloperControls(_currentUser),
+        ),
       ),
     );
   }
@@ -293,6 +298,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       icon: Icons.contact_mail_outlined,
                       onTap: () =>
                           _editField('phone_or_email', 'Email / Phone'),
+                    ),
+                    _AccountFieldTile(
+                      label: 'Add / Link Email',
+                      value: widget.profile['email'],
+                      icon: Icons.alternate_email,
+                      onTap: () => _editField('email', 'Email Address'),
+                    ),
+                    _AccountFieldTile(
+                      label: 'Add / Link Phone Number',
+                      value: widget.profile['phone'],
+                      icon: Icons.phone_outlined,
+                      onTap: () => _editField('phone', 'Phone Number'),
                     ),
                     _AccountFieldTile(
                       label: 'Birthday Change Request',
@@ -620,13 +637,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     _featureTile('About Deng Link', Icons.info_outline),
                   ],
                 ),
-                if (_hasDeveloperControls(_currentUser))
+                if (_hasAdminControls(_currentUser))
                   _SettingsGroup(
-                    title: 'Developer / Admin Controls',
-                    subtitle:
-                        'Admin-only tools for user and content oversight.',
+                    title: 'Admin Responsibilities',
+                    subtitle: 'Admin tools are limited to these six duties.',
                     icon: Icons.admin_panel_settings_outlined,
                     children: [
+                      for (final duty in const [
+                        ('Live broadcast moderation', 'live_moderation'),
+                        ('Content & Link Hub moderation', 'content_moderation'),
+                        ('Account & birthday approvals', 'approvals'),
+                        ('User sanctions', 'sanctions'),
+                        (
+                          'Verification & role assignment (Moderators/badges only)',
+                          'verification',
+                        ),
+                        ('Global alerts', 'alerts'),
+                      ])
+                        ListTile(
+                          leading: const Icon(Icons.chevron_right),
+                          title: Text(duty.$1),
+                          onTap: () => _openAdminControls(duty.$2),
+                        ),
+                    ],
+                  ),
+                if (_hasDeveloperControls(_currentUser))
+                  _SettingsGroup(
+                    title: 'Developer Controls',
+                    subtitle: 'Developer access to all Deng Link controls.',
+                    icon: Icons.admin_panel_settings_outlined,
+                    children: [
+                      ListTile(
+                        leading: const Icon(Icons.manage_accounts_outlined),
+                        title: const Text('Admin Management'),
+                        subtitle: const Text(
+                          'Promote or remove admins and review the Admin Roles guide.',
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => _openAdminControls('admin_management'),
+                      ),
                       ListTile(
                         leading: const Icon(Icons.people_alt_outlined),
                         title: const Text('Manage Users & Roles'),
@@ -689,9 +738,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
 }
 
 bool _hasDeveloperControls(Map<String, dynamic> profile) =>
-    profile['is_founder'] == true ||
-    profile['is_admin'] == true ||
-    profile['role'] == 'founder';
+    profile['is_founder'] == true && profile['role'] == 'founder';
+
+bool _hasAdminControls(Map<String, dynamic> profile) =>
+    _hasDeveloperControls(profile) || profile['is_admin'] == true;
+
+bool _isNewerAppVersion(String latest, String current) {
+  List<int> parts(String version) => version
+      .trim()
+      .replaceFirst(RegExp(r'^[vV]'), '')
+      .split(RegExp(r'[^0-9]+'))
+      .where((part) => part.isNotEmpty)
+      .map(int.parse)
+      .toList();
+
+  final latestParts = parts(latest);
+  final currentParts = parts(current);
+  if (latestParts.isEmpty || currentParts.isEmpty) return false;
+  for (
+    var index = 0;
+    index < latestParts.length || index < currentParts.length;
+    index++
+  ) {
+    final latestPart = index < latestParts.length ? latestParts[index] : 0;
+    final currentPart = index < currentParts.length ? currentParts[index] : 0;
+    if (latestPart != currentPart) return latestPart > currentPart;
+  }
+  return false;
+}
 
 class _ChangePasswordScreen extends StatefulWidget {
   const _ChangePasswordScreen({required this.api});
@@ -2043,6 +2117,18 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
           ),
         ),
         const SizedBox(height: 14),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.system_update_alt_outlined),
+            title: const Text('Check for Updates'),
+            subtitle: const Text(
+              'Download and install the latest Deng Link version.',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: _checkForUpdates,
+          ),
+        ),
+        const SizedBox(height: 14),
         Text(
           'Platform Highlights',
           style: Theme.of(context).textTheme.titleMedium
@@ -2059,6 +2145,61 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
         ),
       ],
     );
+  }
+
+  Future<void> _checkForUpdates() async {
+    try {
+      final info = await widget.api.getAppVersion();
+      if (!mounted) return;
+      if (!_isNewerAppVersion(info['latest_version']!, currentAppVersion)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Deng Link is up to date.')),
+        );
+        return;
+      }
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text('Deng Link ${info['latest_version']} is available'),
+          content: Text(
+            info['release_notes']!.trim().isEmpty
+                ? 'Install the latest version now.'
+                : info['release_notes']!,
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Later'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                Navigator.pop(dialogContext);
+                try {
+                  await widget.api.downloadAndInstallUpdate(info['apk_url']!);
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Update download started.')),
+                    );
+                  }
+                } catch (error) {
+                  if (mounted) {
+                    ScaffoldMessenger.of(context)
+                        .showSnackBar(SnackBar(content: Text('$error')));
+                  }
+                }
+              },
+              child: const Text('Update Now'),
+            ),
+          ],
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not check for updates: $error')),
+        );
+      }
+    }
   }
 
   Future<void> _addBlockedPerson() async {
@@ -3067,7 +3208,7 @@ class _EditAppInfoScreenState extends State<_EditAppInfoScreen> {
       if (!mounted) return;
       _version.text = info['latest_version'] ?? '';
       _about.text = info['about_text'] ?? '';
-      _downloadUrl.text = info['download_url'] ?? '';
+      _downloadUrl.text = info['apk_url'] ?? info['download_url'] ?? '';
       _releaseNotes.text = info['release_notes'] ?? '';
     } catch (error) {
       if (mounted) {
@@ -3138,7 +3279,7 @@ class _EditAppInfoScreenState extends State<_EditAppInfoScreen> {
                     controller: _downloadUrl,
                     keyboardType: TextInputType.url,
                     decoration: const InputDecoration(
-                      labelText: 'Download URL',
+                      labelText: 'Direct APK URL',
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -3330,9 +3471,14 @@ class _ReportContentScreenState extends State<_ReportContentScreen> {
 }
 
 class _AdminControlsScreen extends StatefulWidget {
-  const _AdminControlsScreen({required this.api, this.initialTab});
+  const _AdminControlsScreen({
+    required this.api,
+    required this.isDeveloper,
+    this.initialTab,
+  });
 
   final ApiService api;
+  final bool isDeveloper;
   final String? initialTab;
 
   @override
@@ -3355,26 +3501,47 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
     super.initState();
     _selectedTab = widget.initialTab ?? 'users';
     _tabController = TabController(
-      length: 4,
+      length: widget.isDeveloper ? 5 : 6,
       vsync: this,
       initialIndex: _tabIndex(_selectedTab),
     );
     _loadAll();
   }
 
-  int _tabIndex(String tab) =>
-      const {'users': 0, 'audit': 1, 'verification': 2, 'service': 3}[tab]!;
+  int _tabIndex(String tab) {
+    if (!widget.isDeveloper) {
+      return const {
+        'live_moderation': 0,
+        'content_moderation': 1,
+        'approvals': 2,
+        'sanctions': 3,
+        'verification': 4,
+        'alerts': 5,
+        'audit': 0,
+        'service': 2,
+        'users': 3,
+      }[tab]!;
+    }
+    return const {
+      'users': 0,
+      'audit': 1,
+      'verification': 2,
+      'service': 3,
+      'admin_management': 4,
+    }[tab]!;
+  }
 
   Future<void> _loadAll() async {
     if (!mounted) return;
     setState(() => _loading = true);
     try {
-      await Future.wait([
+      final loads = <Future<void>>[
         _loadUsers(),
-        _loadAuditMessages(),
         _loadVerificationRequests(),
         _loadSupportTickets(),
-      ]);
+      ];
+      if (widget.isDeveloper) loads.add(_loadAuditMessages());
+      await Future.wait(loads);
     } catch (error) {
       if (!mounted) return;
       setState(() => _error = error is ApiException ? error.message : '$error');
@@ -3553,29 +3720,53 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
     return ResponsiveAppFrame(
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('Developer / Admin Controls'),
+          title: Text(
+            widget.isDeveloper ? 'Developer Controls' : 'Admin Controls',
+          ),
           bottom: TabBar(
             controller: _tabController,
             isScrollable: true,
             tabAlignment: TabAlignment.start,
-            tabs: const [
-              Tab(text: 'Users', icon: Icon(Icons.people_outline)),
-              Tab(text: 'Audit', icon: Icon(Icons.receipt_long_outlined)),
-              Tab(text: 'Blue Tick', icon: Icon(Icons.verified_outlined)),
-              Tab(
-                text: 'Service Desk',
-                icon: Icon(Icons.support_agent_outlined),
-              ),
-            ],
+            tabs: widget.isDeveloper
+                ? const [
+                    Tab(text: 'Users', icon: Icon(Icons.people_outline)),
+                    Tab(text: 'Audit', icon: Icon(Icons.receipt_long_outlined)),
+                    Tab(text: 'Blue Tick', icon: Icon(Icons.verified_outlined)),
+                    Tab(
+                      text: 'Service Desk',
+                      icon: Icon(Icons.support_agent_outlined),
+                    ),
+                    Tab(
+                      text: 'Admin Management',
+                      icon: Icon(Icons.manage_accounts_outlined),
+                    ),
+                  ]
+                : const [
+                    Tab(text: 'Live broadcasts'),
+                    Tab(text: 'Content & Link Hub'),
+                    Tab(text: 'Account & birthday approvals'),
+                    Tab(text: 'User sanctions'),
+                    Tab(text: 'Verification & roles'),
+                    Tab(text: 'Global alerts'),
+                  ],
             onTap: (index) {
-              setState(
-                () => _selectedTab = const [
-                  'users',
-                  'audit',
-                  'verification',
-                  'service',
-                ][index],
-              );
+              final sections = widget.isDeveloper
+                  ? const [
+                      'users',
+                      'audit',
+                      'verification',
+                      'service',
+                      'admin_management',
+                    ]
+                  : const [
+                      'live_moderation',
+                      'content_moderation',
+                      'approvals',
+                      'sanctions',
+                      'verification',
+                      'alerts',
+                    ];
+              setState(() => _selectedTab = sections[index]);
             },
           ),
         ),
@@ -3606,18 +3797,65 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
               )
             : TabBarView(
                 controller: _tabController,
-                children: [
-                  _buildUsersTab(),
-                  _buildAuditTab(),
-                  _buildVerificationTab(),
-                  _buildServiceDeskTab(),
-                ],
+                children: widget.isDeveloper
+                    ? [
+                        _buildUsersTab(),
+                        _buildAuditTab(),
+                        _buildVerificationTab(),
+                        _buildServiceDeskTab(),
+                        _buildAdminManagementTab(),
+                      ]
+                    : [
+                        _buildResponsibilityTab(
+                          'Live broadcast moderation',
+                          'Review live broadcasts and apply the community rules.',
+                        ),
+                        _buildResponsibilityTab(
+                          'Content & Link Hub moderation',
+                          'Review reported content and Link Hub activity.',
+                        ),
+                        _buildServiceDeskTab(),
+                        _buildUsersTab(),
+                        _buildVerificationTab(),
+                        _buildResponsibilityTab(
+                          'Global alerts',
+                          'Review service-wide alerts and coordinate urgent notices.',
+                        ),
+                      ],
               ),
       ),
     );
   }
 
   Widget _buildUsersTab() => _usersTabBody();
+
+  Widget _buildResponsibilityTab(String title, String detail) => Center(
+    child: Padding(
+      padding: const EdgeInsets.all(24),
+      child: Card(
+        child: ListTile(
+          leading: const Icon(Icons.admin_panel_settings_outlined),
+          title: Text(title),
+          subtitle: Text(detail),
+        ),
+      ),
+    ),
+  );
+
+  Widget _buildAdminManagementTab() => Column(
+    children: [
+      const ListTile(
+        leading: Icon(Icons.info_outline),
+        title: Text('Admin Roles guide'),
+        subtitle: Text(
+          'Admins handle moderation, approvals, sanctions, verification, and global alerts. '
+          'Only the Developer can promote or remove Admins.',
+        ),
+      ),
+      const Divider(height: 1),
+      Expanded(child: _usersTabBody()),
+    ],
+  );
 
   Widget _buildAuditTab() => _auditTabBody();
 
@@ -3740,19 +3978,22 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
                             color: isSuspended ? Colors.red : null,
                           ),
                         ),
-                        TextButton.icon(
-                          onPressed: () => _setUserStatus(
-                            int.parse('${user['id']}'),
-                            isAdmin: !isAdmin,
+                        if (widget.isDeveloper)
+                          TextButton.icon(
+                            onPressed: () => _setUserStatus(
+                              int.parse('${user['id']}'),
+                              isAdmin: !isAdmin,
+                            ),
+                            icon: Icon(
+                              isAdmin
+                                  ? Icons.remove_moderator_outlined
+                                  : Icons.admin_panel_settings_outlined,
+                              size: 18,
+                            ),
+                            label: Text(
+                              isAdmin ? 'Remove Admin' : 'Promote to Admin',
+                            ),
                           ),
-                          icon: Icon(
-                            isAdmin
-                                ? Icons.remove_moderator_outlined
-                                : Icons.admin_panel_settings_outlined,
-                            size: 18,
-                          ),
-                          label: Text(isAdmin ? 'Revoke Admin' : 'Grant Admin'),
-                        ),
                       ],
                     ),
                     trailing: Wrap(

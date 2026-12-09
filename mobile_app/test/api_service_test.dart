@@ -161,6 +161,7 @@ void main() {
           'latest_version': '1.1.0',
           'about_text': 'About Deng Link',
           'download_url': 'https://github.com',
+          'apk_url': 'https://github.com',
           'release_notes': 'Bug fixes and improvements.',
         }),
         200,
@@ -172,6 +173,7 @@ void main() {
       'latest_version': '1.1.0',
       'about_text': 'About Deng Link',
       'download_url': 'https://github.com',
+      'apk_url': 'https://github.com',
       'release_notes': 'Bug fixes and improvements.',
     });
     await api.dispose();

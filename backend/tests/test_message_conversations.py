@@ -71,6 +71,61 @@ def test_name_change_cooldown_reports_remaining_days():
     ) is None
 
 
+def test_global_feed_is_not_scoped_to_the_current_author():
+    class Cursor:
+        query = ""
+        parameters = ()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters):
+            self.query = query
+            self.parameters = parameters
+
+        def fetchall(self):
+            return []
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+    connection = Connection()
+    assert main._feed_records(connection, user_id=11, limit=20) == []
+    assert "p.audience = 'public'" in connection.fake_cursor.query
+    assert "AND p.author_id =" not in connection.fake_cursor.query
+    assert "ORDER BY p.created_at DESC, p.id DESC LIMIT %s" in (
+        connection.fake_cursor.query
+    )
+
+    main._feed_records(connection, user_id=11, author_id=42, limit=20)
+    assert "AND p.author_id = %s" in connection.fake_cursor.query
+    assert connection.fake_cursor.parameters[-2:] == [42, 20]
+
+
+def test_clips_feed_includes_reels_and_video_posts(monkeypatch):
+    observed = {}
+
+    def capture_feed(connection, user_id, **kwargs):
+        observed.update(kwargs)
+        return []
+
+    monkeypatch.setattr(main, "_expire_stories", lambda connection: None)
+    monkeypatch.setattr(main, "_feed_records", capture_feed)
+    monkeypatch.setattr(main, "_record_post_views", lambda *args: None)
+
+    result = main.get_clips(user_id=11, connection=object(), limit=25)
+
+    assert result == {"posts": []}
+    assert observed == {"clips_only": True, "limit": 25}
+
+
 def test_birthday_change_request_creates_service_desk_ticket():
     class Cursor:
         lastrowid = 91
@@ -250,6 +305,10 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
     conversations = response.json()["conversations"]
     assert [item["id"] for item in conversations] == [4, 2, 5]
     assert conversations[0]["last_message_preview"] == "Newest message"
+    assert conversations[0]["peer_id"] == 4
+    assert conversations[0]["peer_name"] == "Newest Recipient"
+    assert conversations[0]["last_message"] == "Newest message"
+    assert conversations[0]["updated_at"] == "2026-01-03T03:04:00"
     assert conversations[-1]["full_name"] == "Deng Link member"
     assert conversations[-1]["last_message_at"] is None
     assert messages_response.status_code == 200, messages_response.text

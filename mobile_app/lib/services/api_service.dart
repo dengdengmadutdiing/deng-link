@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 import 'package:image/image.dart' as image;
@@ -22,6 +23,8 @@ class ApiService {
   static const _authTokenPreferenceKey = 'deng_link_auth_token_v1';
   static const _userProfilePreferenceKey = 'deng_link_user_profile_v1';
   static const _conversationPreferencePrefix = 'deng_link_conversations_v1_';
+  static const _feedPreferencePrefix = 'deng_link_feed_v1_';
+  static const _updaterChannel = MethodChannel('deng_link/apk_updater');
 
   ApiService.forCurrentPlatform({http.Client? client})
     : baseUrl = 'https://deng-link-api.onrender.com',
@@ -124,10 +127,12 @@ class ApiService {
     final version = response['latest_version'];
     final aboutText = response['about_text'];
     final downloadUrl = response['download_url'];
+    final apkUrl = response['apk_url'] ?? downloadUrl;
     final releaseNotes = response['release_notes'] ?? '';
     if (version is! String ||
         aboutText is! String ||
         downloadUrl is! String ||
+        apkUrl is! String ||
         releaseNotes is! String) {
       throw const ApiException('The server returned invalid app version data.');
     }
@@ -136,8 +141,41 @@ class ApiService {
       'latest_version': version,
       'about_text': aboutText,
       'download_url': downloadUrl,
+      'apk_url': apkUrl,
       'release_notes': releaseNotes,
     };
+  }
+
+  Future<Map<String, dynamic>> getProfile(int userId) async {
+    final response = await _client.get(
+      Uri.parse('$baseUrl/profiles/$userId'),
+      headers: {..._authorizedHeaders(), 'Accept': 'application/json'},
+    );
+    return _mapFromResponse(response);
+  }
+
+  Future<void> downloadAndInstallUpdate(String apkUrl) async {
+    final uri = Uri.tryParse(apkUrl);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.host.isEmpty ||
+        !uri.path.toLowerCase().endsWith('.apk')) {
+      throw const ApiException('The APK update link is invalid.');
+    }
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      throw const ApiException(
+        'In-app APK installation is only available on Android.',
+      );
+    }
+    try {
+      await _updaterChannel.invokeMethod<void>('downloadAndInstall', {
+        'url': uri.toString(),
+      });
+    } on PlatformException catch (error) {
+      throw ApiException(error.message ?? 'Could not start the app update.');
+    } on MissingPluginException {
+      throw const ApiException('The in-app updater is unavailable.');
+    }
   }
 
   Future<Map<String, String>> updateAppInfo(Map<String, String> appInfo) async {
@@ -408,6 +446,64 @@ class ApiService {
     }
   }
 
+  String? _feedPreferenceKey({
+    int? authorId,
+    String? postType,
+    bool clipsOnly = false,
+  }) {
+    final userId = _cachedUserProfile?['id'];
+    if (userId == null) return null;
+    final scope = authorId == null ? 'all' : 'user-$authorId';
+    final type = clipsOnly ? 'clips' : postType ?? 'all';
+    return '$_feedPreferencePrefix$userId-$scope-$type';
+  }
+
+  Future<List<Map<String, dynamic>>> getCachedPosts({
+    int? authorId,
+    String? postType,
+    bool clipsOnly = false,
+  }) async {
+    final key = _feedPreferenceKey(
+      authorId: authorId,
+      postType: postType,
+      clipsOnly: clipsOnly,
+    );
+    if (key == null) return [];
+    final saved = (await SharedPreferences.getInstance()).getString(key);
+    if (saved == null) return [];
+    try {
+      final decoded = jsonDecode(saved);
+      if (decoded is! List) return [];
+      return decoded.whereType<Map<String, dynamic>>().toList();
+    } on FormatException {
+      debugPrint('Ignoring unreadable cached feed.');
+      return [];
+    }
+  }
+
+  Future<void> _cachePosts(
+    List<Map<String, dynamic>> posts, {
+    int? authorId,
+    String? postType,
+    bool clipsOnly = false,
+  }) async {
+    final key = _feedPreferenceKey(
+      authorId: authorId,
+      postType: postType,
+      clipsOnly: clipsOnly,
+    );
+    if (key == null) return;
+    try {
+      final saved = await (await SharedPreferences.getInstance()).setString(
+        key,
+        jsonEncode(posts),
+      );
+      if (!saved) debugPrint('Could not cache feed posts.');
+    } on Object catch (error) {
+      debugPrint('Could not cache feed posts: $error');
+    }
+  }
+
   Future<void> _cacheConversations(
     List<Map<String, dynamic>> conversations,
   ) async {
@@ -496,9 +592,37 @@ class ApiService {
     if (decoded is! Map<String, dynamic> || decoded['posts'] is! List) {
       throw const ApiException('The server returned an invalid feed.');
     }
-    return (decoded['posts'] as List)
+    final posts = (decoded['posts'] as List)
         .whereType<Map<String, dynamic>>()
         .toList();
+    await _cachePosts(posts, authorId: authorId, postType: postType);
+    return posts;
+  }
+
+  Future<List<Map<String, dynamic>>> getUserPosts(
+    int userId, {
+    String? postType,
+    int limit = 50,
+  }) async {
+    final uri = Uri.parse('$baseUrl/users/$userId/posts')
+        .replace(queryParameters: {'limit': '$limit', 'post_type': ?postType});
+    final posts = _listFromResponse(
+      await _client.get(uri, headers: _authorizedHeaders()),
+      'posts',
+    );
+    await _cachePosts(posts, authorId: userId, postType: postType);
+    return posts;
+  }
+
+  Future<List<Map<String, dynamic>>> getClips({int limit = 50}) async {
+    final uri = Uri.parse('$baseUrl/clips')
+        .replace(queryParameters: {'limit': '$limit'});
+    final posts = _listFromResponse(
+      await _client.get(uri, headers: _authorizedHeaders()),
+      'posts',
+    );
+    await _cachePosts(posts, clipsOnly: true);
+    return posts;
   }
 
   Future<List<Map<String, dynamic>>> getSavedPosts() async {

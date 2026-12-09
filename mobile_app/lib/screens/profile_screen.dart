@@ -10,17 +10,27 @@ import '../widgets/birthday_change_request_dialog.dart';
 import '../widgets/responsive_app_frame.dart';
 import '../widgets/interactive_video_player.dart';
 
+void _ignoreProfileUpdate(Map<String, dynamic> _) {}
+
+Future<void> _ignoreProfileAction() async {}
+
+Future<void> _ignorePostAction(Map<String, dynamic> _) async {}
+
+Future<bool> _keepPost(Map<String, dynamic> _) async => false;
+
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({
     required this.api,
     required this.profile,
-    required this.onProfileUpdated,
-    required this.onAddStory,
-    required this.onCreatePost,
-    required this.onOpenCreatorStudio,
-    required this.onEditPost,
-    required this.onErasePost,
+    this.onProfileUpdated = _ignoreProfileUpdate,
+    this.onAddStory = _ignoreProfileAction,
+    this.onCreatePost = _ignoreProfileAction,
+    this.onOpenCreatorStudio = _ignoreProfileAction,
+    this.onEditPost = _ignorePostAction,
+    this.onErasePost = _keepPost,
     this.onMessageFriend,
+    this.onOpenProfile,
+    this.isOwnProfile = true,
     super.key,
   });
 
@@ -33,6 +43,8 @@ class ProfileScreen extends StatefulWidget {
   final Future<void> Function(Map<String, dynamic>) onEditPost;
   final Future<bool> Function(Map<String, dynamic>) onErasePost;
   final Future<void> Function(Map<String, dynamic>)? onMessageFriend;
+  final ValueChanged<Map<String, dynamic>>? onOpenProfile;
+  final bool isOwnProfile;
 
   @override
   State<ProfileScreen> createState() => _ProfileScreenState();
@@ -44,6 +56,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   bool _loading = true;
   String? _error;
   bool _uploadingPhoto = false;
+  bool _friendRequestSent = false;
   String _selectedChronicleTab = 'All';
   Map<String, dynamic> _settings = {};
 
@@ -56,10 +69,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Future<void> _loadProfileContent() async {
     try {
       final result = await Future.wait([
-        widget.api.getPosts(authorId: widget.profile['id'] as int),
-        widget.api.getFriends(),
+        widget.api.getUserPosts(int.parse('${widget.profile['id']}')),
+        widget.isOwnProfile
+            ? widget.api.getFriends()
+            : Future.value(<Map<String, dynamic>>[]),
       ]);
-      final settings = await widget.api.getUserSettings();
+      final settings = widget.isOwnProfile
+          ? await widget.api.getUserSettings()
+          : <String, dynamic>{};
       if (!mounted) return;
       setState(() {
         _posts = result[0];
@@ -299,6 +316,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Future<void> _addStory() async {
     await widget.onAddStory();
     if (mounted) await _loadProfileContent();
+  }
+
+  Future<void> _sendFriendRequest() async {
+    try {
+      await widget.api.sendFriendRequest(int.parse('${widget.profile['id']}'));
+      if (!mounted) return;
+      setState(() => _friendRequestSent = true);
+      _showMessage('Connect request sent.');
+    } catch (error) {
+      if (mounted) {
+        _showMessage(error is ApiException ? error.message : '$error');
+      }
+    }
   }
 
   Future<void> _shareProfileLink() async {
@@ -542,7 +572,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }).toList();
     return ResponsiveAppFrame(
       child: Scaffold(
-        appBar: AppBar(title: const Text('My Chronicle')),
+        appBar: AppBar(
+          title: Text(widget.isOwnProfile ? 'My Chronicle' : 'Chronicle'),
+        ),
         body: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 760),
@@ -550,11 +582,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
               padding: const EdgeInsets.only(bottom: 28),
               children: [
                 SizedBox(
-                  height: 236,
+                  height: 284,
                   child: Stack(
                     clipBehavior: Clip.none,
                     children: [
-                      Positioned.fill(
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        height: 236,
                         child: coverPhoto == null
                             ? const DecoratedBox(
                                 decoration: BoxDecoration(
@@ -573,20 +609,21 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                     const ColoredBox(color: Color(0xFF0D47A1)),
                               ),
                       ),
-                      Positioned(
-                        right: 14,
-                        bottom: 14,
-                        child: IconButton.filledTonal(
-                          tooltip: 'Change cover photo',
-                          onPressed: _uploadingPhoto
-                              ? null
-                              : () => _uploadPhoto(cover: true),
-                          icon: const Icon(Icons.camera_alt_outlined),
+                      if (widget.isOwnProfile)
+                        Positioned(
+                          right: 14,
+                          bottom: 62,
+                          child: IconButton.filledTonal(
+                            tooltip: 'Change cover photo',
+                            onPressed: _uploadingPhoto
+                                ? null
+                                : () => _uploadPhoto(cover: true),
+                            icon: const Icon(Icons.camera_alt_outlined),
+                          ),
                         ),
-                      ),
                       Positioned(
                         left: 20,
-                        bottom: -48,
+                        bottom: 0,
                         child: Stack(
                           children: [
                             CircleAvatar(
@@ -626,17 +663,18 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                       ),
                               ),
                             ),
-                            Positioned(
-                              right: 4,
-                              bottom: 6,
-                              child: IconButton.filledTonal(
-                                tooltip: 'Change profile photo',
-                                onPressed: _uploadingPhoto
-                                    ? null
-                                    : () => _uploadPhoto(cover: false),
-                                icon: const Icon(Icons.camera_alt_outlined),
+                            if (widget.isOwnProfile)
+                              Positioned(
+                                right: 4,
+                                bottom: 6,
+                                child: IconButton.filledTonal(
+                                  tooltip: 'Change profile photo',
+                                  onPressed: _uploadingPhoto
+                                      ? null
+                                      : () => _uploadPhoto(cover: false),
+                                  icon: const Icon(Icons.camera_alt_outlined),
+                                ),
                               ),
-                            ),
                           ],
                         ),
                       ),
@@ -650,7 +688,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     ],
                   ),
                 ),
-                const SizedBox(height: 58),
+                const SizedBox(height: 18),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 20),
                   child: Column(
@@ -695,47 +733,91 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                   child: Text(widget.profile['bio'] as String),
                                 ),
                               const SizedBox(height: 14),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: FilledButton.icon(
-                                      onPressed: _addStory,
-                                      icon: const Icon(
-                                        Icons.add_circle_outline,
+                              if (widget.isOwnProfile) ...[
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: FilledButton.icon(
+                                        onPressed: _addStory,
+                                        icon: const Icon(
+                                          Icons.add_circle_outline,
+                                        ),
+                                        label: const Text(
+                                          'Share a Daily Moment',
+                                        ),
                                       ),
-                                      label: const Text('Share a Daily Moment'),
                                     ),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: OutlinedButton.icon(
-                                      onPressed: _editProfile,
-                                      icon: const Icon(Icons.edit_outlined),
-                                      label: const Text('Edit Profile'),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        onPressed: _editProfile,
+                                        icon: const Icon(Icons.edit_outlined),
+                                        label: const Text('Edit Profile'),
+                                      ),
                                     ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 10),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: OutlinedButton.icon(
-                                      onPressed: widget.onOpenCreatorStudio,
-                                      icon: const Icon(Icons.insights_outlined),
-                                      label: const Text('Creator Studio'),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        onPressed: widget.onOpenCreatorStudio,
+                                        icon: const Icon(
+                                          Icons.insights_outlined,
+                                        ),
+                                        label: const Text('Creator Studio'),
+                                      ),
                                     ),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: FilledButton.icon(
-                                      onPressed: widget.onCreatePost,
-                                      icon: const Icon(Icons.add),
-                                      label: const Text('+ Create'),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: FilledButton.icon(
+                                        onPressed: widget.onCreatePost,
+                                        icon: const Icon(Icons.add),
+                                        label: const Text('+ Create'),
+                                      ),
                                     ),
-                                  ),
-                                ],
-                              ),
+                                  ],
+                                ),
+                              ] else
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: FilledButton.icon(
+                                        onPressed: _friendRequestSent
+                                            ? null
+                                            : _sendFriendRequest,
+                                        icon: const Icon(
+                                          Icons.person_add_alt_1,
+                                        ),
+                                        label: Text(
+                                          _friendRequestSent
+                                              ? 'Request Sent'
+                                              : 'Add Friend',
+                                          maxLines: 1,
+                                          softWrap: false,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        onPressed:
+                                            widget.onMessageFriend == null
+                                            ? null
+                                            : () => widget.onMessageFriend!(
+                                                widget.profile,
+                                              ),
+                                        icon: const Icon(Icons.forum_outlined),
+                                        label: const Text(
+                                          'Message',
+                                          maxLines: 1,
+                                          softWrap: false,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
                             ],
                           ),
                         ),
@@ -751,122 +833,151 @@ class _ProfileScreenState extends State<ProfileScreen> {
                               label: widget.profile['residence'] == null
                                   ? null
                                   : 'Lives in ${widget.profile['residence']}',
-                              emptyLabel: 'Add your residence',
+                              emptyLabel: widget.isOwnProfile
+                                  ? 'Add your residence'
+                                  : 'Not shared',
                             ),
                             _AboutLine(
                               icon: Icons.school_outlined,
                               label: widget.profile['education'] == null
                                   ? null
                                   : 'Studied at ${widget.profile['education']}',
-                              emptyLabel: 'Add your education',
+                              emptyLabel: widget.isOwnProfile
+                                  ? 'Add your education'
+                                  : 'Not shared',
                             ),
                             _AboutLine(
                               icon: Icons.work_outline,
                               label: widget.profile['workplace'] == null
                                   ? null
                                   : 'Works at ${widget.profile['workplace']}',
-                              emptyLabel: 'Add your workplace',
+                              emptyLabel: widget.isOwnProfile
+                                  ? 'Add your workplace'
+                                  : 'Not shared',
                             ),
                             _AboutLine(
                               icon: Icons.cake_outlined,
                               label: widget.profile['dob'] == null
                                   ? null
                                   : 'Born ${widget.profile['dob']}',
-                              emptyLabel: 'Add your date of birth',
+                              emptyLabel: widget.isOwnProfile
+                                  ? 'Add your date of birth'
+                                  : 'Not shared',
                             ),
                           ],
                         ),
                       ),
-                      const SizedBox(height: 14),
-                      _ProfileSectionCard(
-                        title: 'Connections',
-                        icon: Icons.people_outline,
-                        trailing: Text('${_friends.length}'),
-                        child: _loading
-                            ? const LinearProgressIndicator()
-                            : _error != null
-                            ? Text(_error!)
-                            : _friends.isEmpty
-                            ? const Text('Your friends will appear here.')
-                            : GridView.builder(
-                                shrinkWrap: true,
-                                physics: const NeverScrollableScrollPhysics(),
-                                itemCount: friends.length,
-                                gridDelegate:
-                                    const SliverGridDelegateWithFixedCrossAxisCount(
-                                      crossAxisCount: 3,
-                                      crossAxisSpacing: 10,
-                                      mainAxisSpacing: 12,
-                                      childAspectRatio: 0.82,
-                                    ),
-                                itemBuilder: (context, index) {
-                                  final friend = friends[index];
-                                  final friendName =
-                                      '${friend['full_name'] ?? 'Friend'}';
-                                  final photo = friend['profile_photo']
-                                      ?.toString();
-                                  return Column(
-                                    children: [
-                                      Expanded(
-                                        child: ClipRRect(
-                                          borderRadius: BorderRadius.circular(
-                                            12,
-                                          ),
-                                          child: photo == null
-                                              ? Container(
-                                                  width: double.infinity,
-                                                  color: Theme.of(context)
-                                                      .colorScheme
-                                                      .primaryContainer,
-                                                  child: Center(
-                                                    child: Text(
-                                                      friendName[0]
-                                                          .toUpperCase(),
-                                                      style: Theme.of(context)
-                                                          .textTheme
-                                                          .headlineMedium,
-                                                    ),
+                      if (widget.isOwnProfile) ...[
+                        const SizedBox(height: 14),
+                        _ProfileSectionCard(
+                          title: 'Connections',
+                          icon: Icons.people_outline,
+                          trailing: Text('${_friends.length}'),
+                          child: _loading
+                              ? const LinearProgressIndicator()
+                              : _error != null
+                              ? Text(_error!)
+                              : _friends.isEmpty
+                              ? const Text('Your friends will appear here.')
+                              : GridView.builder(
+                                  shrinkWrap: true,
+                                  physics: const NeverScrollableScrollPhysics(),
+                                  itemCount: friends.length,
+                                  gridDelegate:
+                                      const SliverGridDelegateWithFixedCrossAxisCount(
+                                        crossAxisCount: 3,
+                                        crossAxisSpacing: 10,
+                                        mainAxisSpacing: 12,
+                                        childAspectRatio: 0.82,
+                                      ),
+                                  itemBuilder: (context, index) {
+                                    final friend = friends[index];
+                                    final friendName =
+                                        '${friend['full_name'] ?? 'Friend'}';
+                                    final photo = friend['profile_photo']
+                                        ?.toString();
+                                    return Column(
+                                      children: [
+                                        Expanded(
+                                          child: InkWell(
+                                            onTap: widget.onOpenProfile == null
+                                                ? null
+                                                : () => widget.onOpenProfile!(
+                                                    friend,
                                                   ),
-                                                )
-                                              : Image.network(
-                                                  _mediaUrl(photo),
-                                                  width: double.infinity,
-                                                  fit: BoxFit.cover,
+                                            child: ClipRRect(
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
+                                              child: photo == null
+                                                  ? Container(
+                                                      width: double.infinity,
+                                                      color: Theme.of(context)
+                                                          .colorScheme
+                                                          .primaryContainer,
+                                                      child: Center(
+                                                        child: Text(
+                                                          friendName[0]
+                                                              .toUpperCase(),
+                                                          style: Theme.of(context)
+                                                              .textTheme
+                                                              .headlineMedium,
+                                                        ),
+                                                      ),
+                                                    )
+                                                  : Image.network(
+                                                      _mediaUrl(photo),
+                                                      width: double.infinity,
+                                                      fit: BoxFit.cover,
+                                                    ),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 5),
+                                        InkWell(
+                                          onTap: widget.onOpenProfile == null
+                                              ? null
+                                              : () => widget.onOpenProfile!(
+                                                  friend,
                                                 ),
-                                        ),
-                                      ),
-                                      const SizedBox(height: 5),
-                                      Text(
-                                        friendName,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                      if (widget.onMessageFriend != null)
-                                        TextButton.icon(
-                                          onPressed: () => unawaited(
-                                            widget.onMessageFriend!(friend),
+                                          child: Text(
+                                            friendName,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w600,
+                                            ),
                                           ),
-                                          style: TextButton.styleFrom(
-                                            visualDensity:
-                                                VisualDensity.compact,
-                                          ),
-                                          icon: const Icon(
-                                            Icons.forum_outlined,
-                                            size: 15,
-                                          ),
-                                          label: const Text('Message'),
                                         ),
-                                    ],
-                                  );
-                                },
-                              ),
-                      ),
+                                        if (widget.onMessageFriend != null)
+                                          TextButton.icon(
+                                            onPressed: () => unawaited(
+                                              widget.onMessageFriend!(friend),
+                                            ),
+                                            style: TextButton.styleFrom(
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                            ),
+                                            icon: const Icon(
+                                              Icons.forum_outlined,
+                                              size: 15,
+                                            ),
+                                            label: const Text(
+                                              'Message',
+                                              maxLines: 1,
+                                              softWrap: false,
+                                            ),
+                                          ),
+                                      ],
+                                    );
+                                  },
+                                ),
+                        ),
+                      ],
                       const SizedBox(height: 14),
                       _ProfileSectionCard(
-                        title: 'My Chronicle',
+                        title: widget.isOwnProfile
+                            ? 'My Chronicle'
+                            : 'Chronicle',
                         icon: Icons.article_outlined,
                         trailing: IconButton(
                           tooltip: 'Share Profile Link',
@@ -926,8 +1037,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                               ) &&
                                           widget.profile['is_verified'] ==
                                               true),
+                                  isOwner: widget.isOwnProfile,
                                   onPin: () => _togglePinned(post),
                                   onActions: () => _showChronicleActions(post),
+                                  onOpenProfile: widget.onOpenProfile == null
+                                      ? null
+                                      : () => widget.onOpenProfile!({
+                                          'id': post['author_id'],
+                                        }),
                                 ),
                           ],
                         ),
@@ -1094,12 +1211,19 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
               ),
               const SizedBox(height: 16),
               _editField(_name, 'Full Name'),
-              const Align(
+              Align(
                 alignment: Alignment.centerLeft,
                 child: Padding(
-                  padding: EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.only(bottom: 10),
                   child: Text(
-                    'You can change your full name once every 30 days.',
+                    (int.tryParse(
+                                  '${widget.profile['name_change_days_remaining'] ?? ''}',
+                                ) ??
+                                0) >
+                            0
+                        ? 'Full names can be changed once every 30 days. '
+                              '${widget.profile['name_change_days_remaining']} day(s) remaining.'
+                        : 'You can change your full name once every 30 days.',
                   ),
                 ),
               ),
@@ -1269,8 +1393,10 @@ class _ChroniclePost extends StatelessWidget {
     required this.profilePhoto,
     required this.audience,
     required this.authorVerified,
+    required this.isOwner,
     required this.onPin,
     required this.onActions,
+    this.onOpenProfile,
   });
 
   final Map<String, dynamic> post;
@@ -1278,8 +1404,10 @@ class _ChroniclePost extends StatelessWidget {
   final String? profilePhoto;
   final String audience;
   final bool authorVerified;
+  final bool isOwner;
   final VoidCallback onPin;
   final VoidCallback onActions;
+  final VoidCallback? onOpenProfile;
 
   @override
   Widget build(BuildContext context) {
@@ -1299,24 +1427,31 @@ class _ChroniclePost extends StatelessWidget {
           children: [
             Row(
               children: [
-                CircleAvatar(
-                  radius: 18,
-                  backgroundImage: authorPhoto == null
-                      ? null
-                      : NetworkImage(mediaUrl(authorPhoto)),
-                  child: authorPhoto == null
-                      ? const Icon(Icons.person_outline, size: 20)
-                      : null,
+                InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: onOpenProfile,
+                  child: CircleAvatar(
+                    radius: 18,
+                    backgroundImage: authorPhoto == null
+                        ? null
+                        : NetworkImage(mediaUrl(authorPhoto)),
+                    child: authorPhoto == null
+                        ? const Icon(Icons.person_outline, size: 20)
+                        : null,
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Row(
                     children: [
                       Flexible(
-                        child: Text(
-                          '${post['author_name'] ?? 'Deng Link member'}',
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        child: InkWell(
+                          onTap: onOpenProfile,
+                          child: Text(
+                            '${post['author_name'] ?? 'Deng Link member'}',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
                         ),
                       ),
                       if (authorVerified) ...[
@@ -1330,27 +1465,29 @@ class _ChroniclePost extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (post['is_pinned'] == true)
+                if (isOwner && post['is_pinned'] == true)
                   const Padding(
                     padding: EdgeInsets.only(right: 6),
                     child: Icon(Icons.push_pin_rounded, size: 17),
                   ),
-                IconButton(
-                  tooltip: post['is_pinned'] == true
-                      ? 'Unpin from Chronicle'
-                      : 'Pin to Chronicle',
-                  onPressed: onPin,
-                  icon: Icon(
-                    post['is_pinned'] == true
-                        ? Icons.push_pin_rounded
-                        : Icons.push_pin_outlined,
+                if (isOwner)
+                  IconButton(
+                    tooltip: post['is_pinned'] == true
+                        ? 'Unpin from Chronicle'
+                        : 'Pin to Chronicle',
+                    onPressed: onPin,
+                    icon: Icon(
+                      post['is_pinned'] == true
+                          ? Icons.push_pin_rounded
+                          : Icons.push_pin_outlined,
+                    ),
                   ),
-                ),
-                IconButton(
-                  tooltip: 'Post actions',
-                  onPressed: onActions,
-                  icon: const Icon(Icons.more_horiz_rounded),
-                ),
+                if (isOwner)
+                  IconButton(
+                    tooltip: 'Post actions',
+                    onPressed: onActions,
+                    icon: const Icon(Icons.more_horiz_rounded),
+                  ),
               ],
             ),
             const SizedBox(height: 4),

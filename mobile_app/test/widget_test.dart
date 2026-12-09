@@ -127,7 +127,7 @@ void main() {
 
     expect(find.text('Deng Link 1.0.1 is available'), findsOneWidget);
     expect(find.text('Improved messaging and photo uploads.'), findsOneWidget);
-    expect(find.text('Update now'), findsOneWidget);
+    expect(find.text('Update Now'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await api.dispose();

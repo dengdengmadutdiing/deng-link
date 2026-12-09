@@ -1,5 +1,99 @@
 package com.example.mobile_app
 
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.os.Build
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
 
-class MainActivity : FlutterActivity()
+class MainActivity : FlutterActivity() {
+    private val updaterChannel = "deng_link/apk_updater"
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, updaterChannel)
+            .setMethodCallHandler { call, result ->
+                if (call.method != "downloadAndInstall") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val url = call.argument<String>("url")
+                if (url == null || !url.startsWith("https://")) {
+                    result.error("invalid_url", "A valid HTTPS APK URL is required.", null)
+                    return@setMethodCallHandler
+                }
+                downloadAndInstall(url, result)
+            }
+    }
+
+    private fun downloadAndInstall(url: String, result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
+            result.error(
+                "install_permission_required",
+                "Allow Deng Link to install updates, then check again.",
+                null,
+            )
+            return
+        }
+
+        val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val request = DownloadManager.Request(Uri.parse(url))
+            .setTitle("Deng Link update")
+            .setDescription("Downloading the latest Deng Link release")
+            .setMimeType("application/vnd.android.package-archive")
+            .setNotificationVisibility(
+                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
+            )
+            .setAllowedOverMetered(true)
+            .setAllowedOverRoaming(false)
+        val downloadId = manager.enqueue(request)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1) != downloadId) {
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    unregisterReceiver(this)
+                } else {
+                    unregisterReceiver(this)
+                }
+                val query = DownloadManager.Query().setFilterById(downloadId)
+                manager.query(query).use { cursor ->
+                    if (!cursor.moveToFirst()) return
+                    val statusColumn = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                    if (statusColumn < 0 ||
+                        cursor.getInt(statusColumn) != DownloadManager.STATUS_SUCCESSFUL
+                    ) {
+                        return
+                    }
+                }
+                val apkUri = manager.getUriForDownloadedFile(downloadId) ?: return
+                val installIntent = Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(installIntent)
+            }
+        }
+        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(receiver, filter)
+        }
+        result.success(downloadId)
+    }
+}

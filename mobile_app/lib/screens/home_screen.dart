@@ -505,6 +505,7 @@ class _HomeScreenState extends State<HomeScreen> {
           api: widget.api,
           currentUserId: widget.profile['id'] as int,
           friend: friend,
+          onOpenProfile: _openUserProfile,
         ),
       ),
     );
@@ -598,10 +599,32 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _loadInitialContent() async {
     try {
+      final cached = await Future.wait([
+        widget.api.getCachedPosts(postType: 'post'),
+        widget.api.getCachedPosts(postType: 'story'),
+        widget.api.getCachedPosts(clipsOnly: true),
+        widget.api.getCachedPosts(postType: 'event'),
+      ]);
+      if (mounted && cached.any((posts) => posts.isNotEmpty)) {
+        setState(() {
+          _posts =
+              [
+                ...cached[0].map(_withAuthorVerification),
+                ...cached[3].map(_withAuthorVerification),
+              ]..sort(
+                (first, second) => '${second['created_at']}'.compareTo(
+                  '${first['created_at']}',
+                ),
+              );
+          _stories = cached[1].map(_withAuthorVerification).toList();
+          _reels = cached[2].map(_withAuthorVerification).toList();
+          _isLoadingFeed = false;
+        });
+      }
       final results = await Future.wait([
         widget.api.getPosts(postType: 'post'),
         widget.api.getPosts(postType: 'story'),
-        widget.api.getPosts(postType: 'reel'),
+        widget.api.getClips(),
         widget.api.getPosts(postType: 'event'),
       ]);
       if (!mounted) return;
@@ -1155,6 +1178,7 @@ class _HomeScreenState extends State<HomeScreen> {
         api: widget.api,
         post: post,
         currentUserId: int.tryParse('${widget.profile['id']}') ?? -1,
+        onOpenProfile: (user) => unawaited(_openUserProfile(user)),
         onCommentsCountChanged: (count) {
           if (!mounted) return;
           setState(
@@ -1256,8 +1280,11 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _showMessenger() async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (context) =>
-            MessengerScreen(api: widget.api, profile: widget.profile),
+        builder: (context) => MessengerScreen(
+          api: widget.api,
+          profile: widget.profile,
+          onOpenProfile: _openUserProfile,
+        ),
       ),
     );
     unawaited(_refreshUnreadMessages());
@@ -1569,10 +1596,39 @@ class _HomeScreenState extends State<HomeScreen> {
           onEditPost: _editPost,
           onErasePost: _deletePost,
           onMessageFriend: _openChat,
+          onOpenProfile: _openUserProfile,
         ),
       ),
     );
     _scaffoldKey.currentState?.closeDrawer();
+  }
+
+  Future<void> _openUserProfile(Map<String, dynamic> user) async {
+    final userId = int.tryParse('${user['id'] ?? user['user_id']}');
+    if (userId == null) return;
+    if (userId == int.tryParse('${widget.profile['id']}')) {
+      await _showProfile();
+      return;
+    }
+    try {
+      final profile = await widget.api.getProfile(userId);
+      if (!mounted) return;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (context) => ProfileScreen(
+            api: widget.api,
+            profile: profile,
+            isOwnProfile: false,
+            onMessageFriend: _openChat,
+            onOpenProfile: _openUserProfile,
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        _showMessage(error is ApiException ? error.message : '$error');
+      }
+    }
   }
 
   Future<void> _showSettings({String? section}) async {
@@ -1973,6 +2029,7 @@ class _HomeScreenState extends State<HomeScreen> {
               onReact: () => _chooseReaction(post),
               onEdit: () => _editPost(post),
               onDelete: () => _deletePost(post),
+              onOpenProfile: () => _openUserProfile({'id': post['author_id']}),
             ),
       ],
     );
@@ -2088,6 +2145,8 @@ class _HomeScreenState extends State<HomeScreen> {
       child: Column(
         children: [
           const TabBar(
+            isScrollable: true,
+            tabAlignment: TabAlignment.center,
             tabs: [
               Tab(text: 'My Friends'),
               Tab(text: 'Friend Requests'),
@@ -2294,7 +2353,7 @@ class _HomeScreenState extends State<HomeScreen> {
             : '${person['phone_or_email'] ?? ''}',
       ),
       trailing: trailing,
-      onTap: () => _openChat(person),
+      onTap: () => _openUserProfile(person),
     );
   }
 
@@ -2438,7 +2497,15 @@ class _HomeScreenState extends State<HomeScreen> {
             backgroundColor: Theme.of(context).colorScheme.primaryContainer,
             child: Icon(_notificationIcon(notification['event_type'])),
           ),
-          title: Text(_notificationTitle(notification)),
+          title: GestureDetector(
+            onTap: () {
+              final actorId = int.tryParse('${notification['actor_id']}');
+              if (actorId != null) {
+                unawaited(_openUserProfile({'id': actorId}));
+              }
+            },
+            child: Text(_notificationTitle(notification)),
+          ),
           subtitle: Text(_notificationDetail(notification)),
           onTap: () => _openNotification(notification),
         );
@@ -3591,6 +3658,7 @@ class _PostCard extends StatelessWidget {
     required this.onReact,
     required this.onEdit,
     required this.onDelete,
+    required this.onOpenProfile,
   });
 
   final Map<String, dynamic> post;
@@ -3604,6 +3672,7 @@ class _PostCard extends StatelessWidget {
   final VoidCallback onReact;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final VoidCallback onOpenProfile;
 
   @override
   Widget build(BuildContext context) {
@@ -3648,15 +3717,19 @@ class _PostCard extends StatelessWidget {
                 Stack(
                   clipBehavior: Clip.none,
                   children: [
-                    CircleAvatar(
-                      foregroundImage: profilePhoto == null
-                          ? null
-                          : NetworkImage(
-                              _absoluteMediaUrl(baseUrl, profilePhoto),
-                            ),
-                      child: profilePhoto == null
-                          ? Text(name.isEmpty ? 'D' : name[0].toUpperCase())
-                          : null,
+                    InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: onOpenProfile,
+                      child: CircleAvatar(
+                        foregroundImage: profilePhoto == null
+                            ? null
+                            : NetworkImage(
+                                _absoluteMediaUrl(baseUrl, profilePhoto),
+                              ),
+                        child: profilePhoto == null
+                            ? Text(name.isEmpty ? 'D' : name[0].toUpperCase())
+                            : null,
+                      ),
                     ),
                     if (post['author_is_online'] == true)
                       Positioned(
@@ -3685,12 +3758,15 @@ class _PostCard extends StatelessWidget {
                       Row(
                         children: [
                           Flexible(
-                            child: Text(
-                              name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
+                            child: InkWell(
+                              onTap: onOpenProfile,
+                              child: Text(
+                                name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                ),
                               ),
                             ),
                           ),
@@ -4117,12 +4193,14 @@ class _CommentsSheet extends StatefulWidget {
     required this.api,
     required this.post,
     required this.currentUserId,
+    required this.onOpenProfile,
     required this.onCommentsCountChanged,
   });
 
   final ApiService api;
   final Map<String, dynamic> post;
   final int currentUserId;
+  final ValueChanged<Map<String, dynamic>> onOpenProfile;
   final ValueChanged<int> onCommentsCountChanged;
 
   @override
@@ -4359,11 +4437,22 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                       itemBuilder: (context, index) {
                         final comment = _comments[index];
                         return ListTile(
-                          leading: const CircleAvatar(
-                            child: Icon(Icons.person_outline),
+                          leading: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: () => widget.onOpenProfile({
+                              'id': comment['user_id'],
+                            }),
+                            child: const CircleAvatar(
+                              child: Icon(Icons.person_outline),
+                            ),
                           ),
-                          title: Text(
-                            '${comment['author_name'] ?? 'Deng Link member'}',
+                          title: GestureDetector(
+                            onTap: () => widget.onOpenProfile({
+                              'id': comment['user_id'],
+                            }),
+                            child: Text(
+                              '${comment['author_name'] ?? 'Deng Link member'}',
+                            ),
                           ),
                           subtitle: Text(
                             '${comment['content'] ?? ''}${comment['edited'] == true ? ' (Edited)' : ''}',

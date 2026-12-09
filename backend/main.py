@@ -495,6 +495,7 @@ def initialize_database() -> None:
                     is_founder BOOLEAN NOT NULL DEFAULT FALSE,
                     role VARCHAR(32) NOT NULL DEFAULT 'member',
                     last_name_changed_at DATETIME NULL DEFAULT NULL,
+                    last_seen_at DATETIME NULL DEFAULT NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
@@ -1117,6 +1118,7 @@ def initialize_database() -> None:
                 ("is_founder", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("role", "VARCHAR(32) NOT NULL DEFAULT 'member'"),
                 ("last_name_changed_at", "DATETIME NULL DEFAULT NULL"),
+                ("last_seen_at", "DATETIME NULL DEFAULT NULL"),
             ):
                 cursor.execute(
                     """
@@ -1580,6 +1582,20 @@ def require_admin(connection: pymysql.Connection, user_id: int) -> None:
         )
 
 
+def require_founder(connection: pymysql.Connection, user_id: int) -> None:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT is_founder, role FROM users WHERE id = %s",
+            (user_id,),
+        )
+        account = cursor.fetchone()
+    if account is None or not account[0] or account[1] != "founder":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the Developer can manage administrator roles.",
+        )
+
+
 def get_user_by_id(connection: pymysql.Connection, user_id: int) -> dict[str, Any] | None:
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
@@ -1632,6 +1648,9 @@ def profile_response(user: dict[str, Any]) -> dict[str, Any]:
     profile["is_suspended"] = bool(profile["is_suspended"])
     profile["is_admin"] = bool(profile["is_admin"])
     profile["is_founder"] = bool(profile["is_founder"])
+    profile["name_change_days_remaining"] = _name_change_days_remaining(
+        profile.get("last_name_changed_at")
+    )
     return profile
 
 
@@ -1749,6 +1768,11 @@ def current_user_id(
                 detail="This account is suspended for a Community Standards "
                 "violation. Contact Help & Support to appeal.",
             )
+        cursor.execute(
+            "UPDATE users SET last_seen_at = NOW() WHERE id = %s",
+            (user_id,),
+        )
+    connection.commit()
     return user_id
 
 
@@ -1781,6 +1805,13 @@ def get_app_version(
             detail="App information has not been configured",
         )
     app_info["release_notes"] = app_info.get("release_notes") or ""
+    download_url = str(app_info.get("download_url") or "").strip()
+    if download_url.rstrip("/") in {"https://github.com", "https://www.github.com"}:
+        download_url = ""
+    app_info["apk_url"] = download_url or (
+        "https://github.com/dengdengmadutdiing/deng-link/"
+        "releases/download/latest/DengLink-v1.0.0.apk"
+    )
     return app_info
 
 
@@ -1790,7 +1821,7 @@ def update_app_info(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, str]:
-    require_admin(connection, user_id)
+    require_founder(connection, user_id)
     updates = {
         field: value.strip()
         for field, value in payload.model_dump(exclude_unset=True).items()
@@ -4120,17 +4151,7 @@ def toggle_admin_role(
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     require_admin(connection, user_id)
-    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
-        cursor.execute(
-            "SELECT id, phone_or_email, is_founder, role FROM users WHERE id = %s",
-            (user_id,),
-        )
-        actor = cursor.fetchone()
-    if actor is None or not actor["is_founder"] or actor["role"] != "founder":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only the founder can toggle administrator roles",
-        )
+    require_founder(connection, user_id)
     try:
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             cursor.execute(
@@ -4677,7 +4698,7 @@ async def update_me(
             cursor.execute(
                 """
                 SELECT full_name, last_name_changed_at, dob
-                FROM users WHERE id = %s
+                FROM users WHERE id = %s FOR UPDATE
                 """,
                 (user_id,),
             )
@@ -5073,6 +5094,7 @@ def _feed_records(
     post_type: str | None = None,
     author_id: int | None = None,
     saved_by_user_id: int | None = None,
+    clips_only: bool = False,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     query = """
@@ -5198,6 +5220,8 @@ def _feed_records(
     if post_type is not None:
         query += " AND p.post_type = %s"
         parameters.append(post_type)
+    if clips_only:
+        query += " AND (p.post_type = 'reel' OR p.media_type = 'video')"
     if author_id is not None:
         query += " AND p.author_id = %s"
         parameters.append(author_id)
@@ -6142,6 +6166,23 @@ def get_user_posts(
     return {"posts": posts}
 
 
+@app.get("/clips")
+def get_clips(
+    limit: int = Query(default=50, ge=1, le=100),
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+):
+    _expire_stories(connection)
+    posts = _feed_records(
+        connection,
+        user_id,
+        clips_only=True,
+        limit=limit,
+    )
+    _record_post_views(connection, user_id, posts)
+    return {"posts": posts}
+
+
 @app.post("/posts/{post_id}/share", status_code=status.HTTP_201_CREATED)
 async def record_post_share(
     post_id: int,
@@ -6209,7 +6250,9 @@ def get_shareable_profile(
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT u.full_name, u.profile_photo,
+            SELECT u.id, u.full_name, u.dob, u.residence, u.education,
+                   u.workplace, u.profile_photo,
+                   u.cover_photo, u.is_online, u.is_verified,
                    COALESCE((
                        SELECT bio FROM deng_link_user_preferences
                        WHERE user_id = u.id
@@ -6231,6 +6274,16 @@ def get_shareable_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Profile not found",
         )
+
+    if "application/json" in request.headers.get("accept", ""):
+        profile["bio"] = profile.get("bio") or ""
+        profile["is_online"] = bool(profile.get("is_online"))
+        profile["is_verified"] = bool(profile.get("is_verified"))
+        if profile.get("dob") is not None:
+            profile["dob"] = profile["dob"].isoformat()
+        profile["profile_pic"] = profile.get("profile_photo")
+        profile["avatar_url"] = profile.get("profile_photo")
+        return JSONResponse(content=profile)
 
     name = html.escape(str(profile["full_name"]), quote=True)
     is_locked = bool(profile["profile_locked"])
@@ -7596,10 +7649,13 @@ def get_active_users(
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT id, full_name, profile_photo, is_online
-            FROM users
-            WHERE id != %s AND is_online = TRUE AND is_suspended = FALSE
-            ORDER BY full_name ASC, id ASC
+            SELECT u.id, u.full_name, u.profile_photo, TRUE AS is_online
+            FROM users u
+            LEFT JOIN deng_link_user_preferences pref ON pref.user_id = u.id
+            WHERE u.id != %s AND u.is_suspended = FALSE
+              AND COALESCE(pref.show_online, TRUE) = TRUE
+              AND u.last_seen_at >= NOW() - INTERVAL 5 MINUTE
+            ORDER BY u.last_seen_at DESC, u.full_name ASC, u.id ASC
             """,
             (user_id,),
         )
@@ -7731,101 +7787,76 @@ async def get_conversations(
         )
     conversation_queries = (
         """
-            SELECT CASE
-                       WHEN f.requester_id = %s THEN f.addressee_id
-                       ELSE f.requester_id
-                   END AS id,
-                   COALESCE(u.full_name, 'Deng Link member') AS full_name,
-                   u.phone_or_email, u.profile_photo,
-                   COALESCE(u.is_online, FALSE) AS is_online,
-                   f.id AS friendship_id,
-                   CASE
-                       WHEN COALESCE(m.unsent_after_window, FALSE) = TRUE
-                           THEN 'Message unsent'
-                       WHEN m.message_type = 'voice' THEN 'Voice note'
-                       WHEN m.message_type = 'media'
-                           THEN COALESCE(m.content, 'Attachment')
-                       ELSE COALESCE(m.content, 'Start a conversation')
-                   END AS last_message_preview,
-                   m.created_at AS last_message_at
-            FROM deng_link_friendships f
-            LEFT JOIN users u ON u.id = CASE
-                WHEN f.requester_id = %s THEN f.addressee_id
-                ELSE f.requester_id
-            END
-            LEFT JOIN deng_link_messages m ON m.id = (
-                SELECT latest.id
-                FROM deng_link_messages latest
-                WHERE ((latest.sender_id = %s AND latest.recipient_id = CASE
-                           WHEN f.requester_id = %s THEN f.addressee_id
-                           ELSE f.requester_id
-                       END)
-                   OR (latest.sender_id = CASE
-                           WHEN f.requester_id = %s THEN f.addressee_id
-                           ELSE f.requester_id
-                       END AND latest.recipient_id = %s))
-                  AND (
-                      (latest.sender_id = %s
-                       AND COALESCE(latest.deleted_for_sender, FALSE) = FALSE)
-                      OR (latest.recipient_id = %s
-                          AND COALESCE(latest.deleted_for_recipient, FALSE) = FALSE)
-                      OR COALESCE(latest.unsent_after_window, FALSE) = TRUE
-                  )
-                  AND (
-                      latest.expires_at IS NULL
-                      OR latest.expires_at > NOW()
-                      OR COALESCE(latest.unsent_after_window, FALSE) = TRUE
-                  )
-                ORDER BY latest.created_at DESC, latest.id DESC
-                LIMIT 1
-            )
-            WHERE f.status = 'accepted'
-              AND (f.requester_id = %s OR f.addressee_id = %s)
-              AND m.id IS NOT NULL
-            ORDER BY m.created_at DESC, u.is_online DESC, u.full_name ASC
-            """,
+        SELECT peers.peer_id AS id,
+               COALESCE(u.full_name, 'Deng Link member') AS full_name,
+               u.phone_or_email, u.profile_photo,
+               COALESCE(u.is_online, FALSE) AS is_online,
+               m.id AS last_message_id,
+               CASE
+                   WHEN COALESCE(m.unsent_after_window, FALSE) = TRUE
+                       THEN 'Message unsent'
+                   WHEN m.message_type = 'voice' THEN 'Voice note'
+                   WHEN m.message_type = 'media'
+                       THEN COALESCE(m.content, 'Attachment')
+                   ELSE COALESCE(m.content, 'Start a conversation')
+               END AS last_message_preview,
+               m.created_at AS last_message_at
+        FROM (
+            SELECT recipient_id AS peer_id
+            FROM deng_link_messages WHERE sender_id = %s
+            UNION
+            SELECT sender_id AS peer_id
+            FROM deng_link_messages WHERE recipient_id = %s
+        ) peers
+        JOIN users u ON u.id = peers.peer_id AND u.is_suspended = FALSE
+        JOIN deng_link_messages m ON m.id = (
+            SELECT latest.id
+            FROM deng_link_messages latest
+            WHERE ((latest.sender_id = %s AND latest.recipient_id = peers.peer_id)
+                OR (latest.sender_id = peers.peer_id AND latest.recipient_id = %s))
+              AND (
+                  (latest.sender_id = %s
+                   AND COALESCE(latest.deleted_for_sender, FALSE) = FALSE)
+                  OR (latest.recipient_id = %s
+                      AND COALESCE(latest.deleted_for_recipient, FALSE) = FALSE)
+                  OR COALESCE(latest.unsent_after_window, FALSE) = TRUE
+              )
+              AND (latest.expires_at IS NULL OR latest.expires_at > NOW()
+                   OR COALESCE(latest.unsent_after_window, FALSE) = TRUE)
+            ORDER BY latest.created_at DESC, latest.id DESC
+            LIMIT 1
+        )
+        ORDER BY m.created_at DESC, m.id DESC
+        """,
         """
-            SELECT CASE
-                       WHEN f.requester_id = %s THEN f.addressee_id
-                       ELSE f.requester_id
-                   END AS id,
-                   COALESCE(u.full_name, 'Deng Link member') AS full_name,
-                   u.phone_or_email, u.profile_photo,
-                   COALESCE(u.is_online, FALSE) AS is_online,
-                   f.id AS friendship_id,
-                   COALESCE(m.content, 'Start a conversation')
-                       AS last_message_preview,
-                   m.created_at AS last_message_at
-            FROM deng_link_friendships f
-            LEFT JOIN users u ON u.id = CASE
-                WHEN f.requester_id = %s THEN f.addressee_id
-                ELSE f.requester_id
-            END
-            LEFT JOIN deng_link_messages m ON m.id = (
-                SELECT latest.id
-                FROM deng_link_messages latest
-                WHERE ((latest.sender_id = %s AND latest.recipient_id = CASE
-                           WHEN f.requester_id = %s THEN f.addressee_id
-                           ELSE f.requester_id
-                       END)
-                   OR (latest.sender_id = CASE
-                           WHEN f.requester_id = %s THEN f.addressee_id
-                           ELSE f.requester_id
-                       END AND latest.recipient_id = %s))
-                ORDER BY latest.created_at DESC, latest.id DESC
-                LIMIT 1
-            )
-            WHERE f.status = 'accepted'
-              AND (f.requester_id = %s OR f.addressee_id = %s)
-              AND m.id IS NOT NULL
-            ORDER BY m.created_at IS NULL ASC, m.created_at DESC,
-                     u.is_online DESC, u.full_name ASC
-            """,
+        SELECT peers.peer_id AS id,
+               COALESCE(u.full_name, 'Deng Link member') AS full_name,
+               u.phone_or_email, u.profile_photo,
+               COALESCE(u.is_online, FALSE) AS is_online,
+               m.id AS last_message_id,
+               COALESCE(m.content, 'Start a conversation')
+                   AS last_message_preview,
+               m.created_at AS last_message_at
+        FROM (
+            SELECT recipient_id AS peer_id
+            FROM deng_link_messages WHERE sender_id = %s
+            UNION
+            SELECT sender_id AS peer_id
+            FROM deng_link_messages WHERE recipient_id = %s
+        ) peers
+        JOIN users u ON u.id = peers.peer_id AND u.is_suspended = FALSE
+        JOIN deng_link_messages m ON m.id = (
+            SELECT latest.id
+            FROM deng_link_messages latest
+            WHERE ((latest.sender_id = %s AND latest.recipient_id = peers.peer_id)
+                OR (latest.sender_id = peers.peer_id AND latest.recipient_id = %s))
+            ORDER BY latest.created_at DESC, latest.id DESC
+            LIMIT 1
+        )
+        ORDER BY m.created_at DESC, m.id DESC
+        """,
     )
-    parameters = (
-        (user_id,) * 10,
-        (user_id,) * 8,
-    )
+    parameters = ((user_id,) * 6, (user_id,) * 4)
     conversations: list[dict[str, Any]] = []
     for query_index, query in enumerate(conversation_queries):
         try:
@@ -7855,6 +7886,17 @@ async def get_conversations(
                 detail="Unable to load conversations",
             ) from exc
     for conversation in conversations:
+        conversation["peer_id"] = conversation.get("id")
+        conversation["peer_name"] = (
+            str(conversation.get("full_name") or "Deng Link member")
+        )
+        conversation["peer_avatar"] = conversation.get("profile_photo")
+        conversation["last_message"] = (
+            conversation.get("last_message_preview") or "Start a conversation"
+        )
+        conversation["updated_at"] = _serialize_message_timestamp(
+            conversation.get("last_message_at")
+        )
         conversation["full_name"] = (
             str(conversation.get("full_name") or "Deng Link member")
         )
@@ -8037,7 +8079,7 @@ def get_audit_messages(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
-    require_admin(connection, user_id)
+    require_founder(connection, user_id)
     message_query = """
         SELECT m.id, 'message' AS record_type,
                m.sender_id, COALESCE(sender.full_name,

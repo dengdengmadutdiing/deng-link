@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import 'app_version.dart';
 import 'services/api_service.dart';
@@ -161,26 +160,18 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
           FilledButton(
             onPressed: () async {
               Navigator.pop(dialogContext);
-              final downloadUrl = Uri.tryParse(appInfo['download_url']!);
-              if (downloadUrl == null || !downloadUrl.hasScheme) {
+              try {
+                await _api.downloadAndInstallUpdate(appInfo['apk_url']!);
                 _messengerKey.currentState?.showSnackBar(
-                  const SnackBar(content: Text('The update link is invalid.')),
+                  const SnackBar(content: Text('Update download started.')),
                 );
-                return;
-              }
-              final opened = await launchUrl(
-                downloadUrl,
-                mode: LaunchMode.externalApplication,
-              );
-              if (!opened) {
+              } catch (error) {
                 _messengerKey.currentState?.showSnackBar(
-                  const SnackBar(
-                    content: Text('Could not open the update link.'),
-                  ),
+                  SnackBar(content: Text('$error')),
                 );
               }
             },
-            child: const Text('Update now'),
+            child: const Text('Update Now'),
           ),
         ],
       ),
