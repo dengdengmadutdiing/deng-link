@@ -522,8 +522,12 @@ class ApiService {
     Map<String, dynamic> first,
     Map<String, dynamic> second,
   ) {
-    final firstTime = DateTime.tryParse('${first['last_message_at'] ?? ''}');
-    final secondTime = DateTime.tryParse('${second['last_message_at'] ?? ''}');
+    final firstTime = DateTime.tryParse(
+      '${first['updated_at'] ?? first['last_message_at'] ?? ''}',
+    );
+    final secondTime = DateTime.tryParse(
+      '${second['updated_at'] ?? second['last_message_at'] ?? ''}',
+    );
     if (firstTime == null) return secondTime == null ? 0 : 1;
     if (secondTime == null) return -1;
     return secondTime.compareTo(firstTime);
@@ -1072,6 +1076,15 @@ class ApiService {
     return _mapFromResponse(await http.Response.fromStream(streamedResponse));
   }
 
+  Future<Map<String, dynamic>> endAdminLiveBroadcast(int broadcastId) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/admin/live/$broadcastId/end'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
   Future<List<Map<String, dynamic>>> getUsers({String search = ''}) async {
     final uri = Uri.parse('$baseUrl/users').replace(
       queryParameters: search.trim().isEmpty ? null : {'search': search.trim()},
@@ -1113,13 +1126,42 @@ class ApiService {
   }
 
   Future<List<Map<String, dynamic>>> getConversations() async {
-    final conversations = _listFromResponse(
+    final responseConversations = _listFromResponse(
       await _client.get(
         Uri.parse('$baseUrl/conversations'),
         headers: _authorizedHeaders(),
       ),
       'conversations',
     );
+    final conversations = responseConversations.map((conversation) {
+      final peerId = conversation['peer_id'] ?? conversation['id'];
+      final peerName =
+          conversation['peer_name'] ??
+          conversation['full_name'] ??
+          'Deng Link member';
+      final peerAvatar =
+          conversation['peer_avatar'] ?? conversation['profile_photo'];
+      final lastMessage =
+          conversation['last_message'] ??
+          conversation['last_message_preview'] ??
+          'Start a conversation';
+      final updatedAt =
+          conversation['updated_at'] ?? conversation['last_message_at'];
+      return {
+        ...conversation,
+        'peer_id': peerId,
+        'peer_name': peerName,
+        'peer_avatar': peerAvatar,
+        'last_message': lastMessage,
+        'updated_at': updatedAt,
+        'unread_count': conversation['unread_count'] ?? 0,
+        'id': peerId,
+        'full_name': peerName,
+        'profile_photo': peerAvatar,
+        'last_message_preview': lastMessage,
+        'last_message_at': updatedAt,
+      };
+    }).toList();
     conversations.sort(_compareConversationRecency);
     await _cacheConversations(conversations);
     return conversations;
@@ -1282,6 +1324,32 @@ class ApiService {
     );
   }
 
+  Future<List<Map<String, dynamic>>> getAdminContentReports() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/admin/content-reports'),
+        headers: _authorizedHeaders(),
+      ),
+      'reports',
+    );
+  }
+
+  Future<Map<String, dynamic>> updateAdminContentReport(
+    int reportId,
+    String status,
+  ) async {
+    if (!const {'reviewing', 'resolved'}.contains(status)) {
+      throw const ApiException('Choose a valid report status.');
+    }
+    return _mapFromResponse(
+      await _client.put(
+        Uri.parse('$baseUrl/admin/content-reports/$reportId'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'status': status}),
+      ),
+    );
+  }
+
   Future<List<Map<String, dynamic>>> getAdminUsers({String search = ''}) async {
     final uri = Uri.parse('$baseUrl/admin/users').replace(
       queryParameters: search.trim().isEmpty ? null : {'search': search.trim()},
@@ -1297,14 +1365,19 @@ class ApiService {
     bool? isVerified,
     bool? isSuspended,
     bool? isAdmin,
+    String? role,
   }) async {
-    if (isVerified == null && isSuspended == null && isAdmin == null) {
+    if (isVerified == null &&
+        isSuspended == null &&
+        isAdmin == null &&
+        role == null) {
       throw const ApiException('Choose an account status to update.');
     }
     final status = <String, dynamic>{};
     if (isVerified != null) status['is_verified'] = isVerified;
     if (isSuspended != null) status['is_suspended'] = isSuspended;
     if (isAdmin != null) status['is_admin'] = isAdmin;
+    if (role != null) status['role'] = role;
     return _mapFromResponse(
       await _client.put(
         Uri.parse('$baseUrl/admin/users/$userId/status'),
@@ -1717,6 +1790,34 @@ class ApiService {
         Uri.parse('$baseUrl/admin/support-tickets/$ticketId/reply'),
         headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
         body: jsonEncode({'reply': reply, 'resolved': resolved}),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> decideBirthdayChange(
+    int ticketId, {
+    required bool approved,
+    String? reply,
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/admin/support-tickets/$ticketId/birthday-decision'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'approved': approved, 'reply': reply}),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> sendGlobalAlert(String message) async {
+    final trimmedMessage = message.trim();
+    if (trimmedMessage.isEmpty) {
+      throw const ApiException('Enter an alert message.');
+    }
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/admin/global-alerts'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'message': trimmedMessage}),
       ),
     );
   }

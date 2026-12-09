@@ -117,6 +117,7 @@ MESSAGE_FILE_CONTENT_TYPES = {
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 bearer_scheme = HTTPBearer(auto_error=False)
 logger = logging.getLogger(__name__)
+DEFAULT_APP_DOWNLOAD_URL = "https://deng-link.pages.dev/DengLink.apk"
 
 
 def connect_to_mysql(database: str | None = DATABASE_NAME) -> pymysql.Connection:
@@ -884,7 +885,10 @@ def initialize_database() -> None:
                         "DENG_LINK_ABOUT_TEXT",
                         "Deng Link connects people, families, and communities.",
                     ),
-                    os.getenv("DENG_LINK_APP_DOWNLOAD_URL", "https://github.com"),
+                    os.getenv(
+                        "DENG_LINK_APP_DOWNLOAD_URL",
+                        DEFAULT_APP_DOWNLOAD_URL,
+                    ),
                     os.getenv(
                         "DENG_LINK_RELEASE_NOTES",
                         "Official Deng Link release 1.0.0.",
@@ -1505,6 +1509,7 @@ class AdminAccountStatusRequest(BaseModel):
     is_verified: bool | None = None
     is_suspended: bool | None = None
     is_admin: bool | None = None
+    role: Literal["member", "moderator"] | None = None
 
 
 class ConversationTimerRequest(BaseModel):
@@ -1516,6 +1521,14 @@ class ContentReportRequest(BaseModel):
     content_id: str = Field(min_length=1, max_length=100)
     reason: str = Field(min_length=3, max_length=100)
     details: str | None = Field(default=None, max_length=2000)
+
+
+class ContentReportDecisionRequest(BaseModel):
+    status: Literal["reviewing", "resolved"]
+
+
+class GlobalAlertRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=500)
 
 
 class ActivityRequest(BaseModel):
@@ -1776,9 +1789,31 @@ def current_user_id(
     return user_id
 
 
+def optional_current_user_id(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    connection: pymysql.Connection = Depends(get_db),
+) -> int | None:
+    if credentials is None:
+        return None
+    return current_user_id(credentials, connection)
+
+
 @app.get("/")
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+def _configured_apk_url(value: Any) -> str:
+    download_url = str(value or "").strip()
+    if (
+        not download_url
+        or download_url.rstrip("/")
+        in {"https://github.com", "https://www.github.com"}
+        or "github.com/dengdengmadutdiing/deng-link/releases/download/"
+        in download_url
+    ):
+        return DEFAULT_APP_DOWNLOAD_URL
+    return download_url
 
 
 @app.get("/app-version")
@@ -1805,13 +1840,9 @@ def get_app_version(
             detail="App information has not been configured",
         )
     app_info["release_notes"] = app_info.get("release_notes") or ""
-    download_url = str(app_info.get("download_url") or "").strip()
-    if download_url.rstrip("/") in {"https://github.com", "https://www.github.com"}:
-        download_url = ""
-    app_info["apk_url"] = download_url or (
-        "https://github.com/dengdengmadutdiing/deng-link/"
-        "releases/download/latest/DengLink-v1.0.0.apk"
-    )
+    download_url = _configured_apk_url(app_info.get("download_url"))
+    app_info["download_url"] = download_url
+    app_info["apk_url"] = download_url
     return app_info
 
 
@@ -1868,11 +1899,12 @@ def update_app_info(
 
 @app.get("/invite", response_class=HTMLResponse)
 def invite_page() -> HTMLResponse:
-    download_url = os.getenv("DENG_LINK_APP_DOWNLOAD_URL")
+    download_url = _configured_apk_url(
+        os.getenv("DENG_LINK_APP_DOWNLOAD_URL", DEFAULT_APP_DOWNLOAD_URL)
+    )
     call_to_action = (
-        f'<a href="{html.escape(download_url, quote=True)}">Get Deng Link</a>'
-        if download_url
-        else "Open the Deng Link app or install it from your device’s app store."
+        f'<a href="{html.escape(download_url, quote=True)}">'
+        "Download Deng Link APK</a>"
     )
     return HTMLResponse(
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
@@ -3796,7 +3828,7 @@ def get_admin_users(
     require_admin(connection, user_id)
     query = """
         SELECT id, full_name, phone_or_email, is_verified, is_suspended,
-               is_admin, created_at,
+               is_admin, is_founder, role, created_at,
                (SELECT COUNT(*) FROM deng_link_sessions s
                 WHERE s.user_id = users.id AND s.revoked_at IS NULL
                   AND s.created_at > DATE_SUB(NOW(), INTERVAL 24 HOUR))
@@ -3821,6 +3853,8 @@ def get_admin_users(
         account["is_verified"] = bool(account["is_verified"])
         account["is_suspended"] = bool(account["is_suspended"])
         account["is_admin"] = bool(account["is_admin"])
+        account["is_founder"] = bool(account["is_founder"])
+        account["role"] = str(account.get("role") or "member")
         account["active_sessions"] = int(account["active_sessions"])
         account["security_alerts_count"] = int(account["security_alerts_count"])
         account["created_at"] = account["created_at"].isoformat()
@@ -4048,10 +4082,11 @@ def update_admin_user_status(
     if (
         payload.is_verified is None
         and payload.is_suspended is None
+        and payload.role is None
     ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Provide a verification, suspension, or admin status to change",
+            detail="Provide a verification, suspension, or moderator role to change",
         )
     if target_user_id == user_id:
         raise HTTPException(
@@ -4062,7 +4097,7 @@ def update_admin_user_status(
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             cursor.execute(
                 """
-                SELECT is_admin, is_verified, is_suspended
+                SELECT is_admin, is_founder, is_verified, is_suspended, role
                 FROM users WHERE id = %s FOR UPDATE
                 """,
                 (target_user_id,),
@@ -4073,10 +4108,10 @@ def update_admin_user_status(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Account not found",
                 )
-            if target["is_admin"]:
+            if target["is_admin"] or target["is_founder"]:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Administrator accounts are managed out of band",
+                    detail="Administrator and Developer accounts are managed out of band",
                 )
             if payload.is_verified is not None:
                 cursor.execute(
@@ -4121,8 +4156,22 @@ def update_admin_user_status(
                     """,
                     (user_id, target_user_id, f"is_suspended={payload.is_suspended}"),
                 )
+            if payload.role is not None and payload.role != target["role"]:
+                cursor.execute(
+                    "UPDATE users SET role = %s WHERE id = %s",
+                    (payload.role, target_user_id),
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO deng_link_admin_actions
+                        (admin_id, target_user_id, action_type, detail)
+                    VALUES (%s, %s, 'moderator_role', %s)
+                    """,
+                    (user_id, target_user_id, f"role={payload.role}"),
+                )
             cursor.execute(
-                "SELECT is_verified, is_suspended, is_admin FROM users WHERE id = %s",
+                "SELECT is_verified, is_suspended, is_admin, role "
+                "FROM users WHERE id = %s",
                 (target_user_id,),
             )
             updated = cursor.fetchone()
@@ -4141,6 +4190,7 @@ def update_admin_user_status(
         "is_verified": bool(updated["is_verified"]),
         "is_suspended": bool(updated["is_suspended"]),
         "is_admin": bool(updated["is_admin"]),
+        "role": updated["role"],
     }
 
 
@@ -4237,6 +4287,121 @@ def report_content(
             detail="Unable to submit content report",
         ) from exc
     return {"report_id": report_id, "status": "received"}
+
+
+@app.get("/admin/content-reports")
+def get_admin_content_reports(
+    request_status: Literal["received", "reviewing", "resolved"] | None = Query(
+        default=None,
+        alias="status",
+    ),
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, list[dict[str, Any]]]:
+    require_admin(connection, user_id)
+    query = """
+        SELECT r.id, r.reporter_id, reporter.full_name AS reporter_name,
+               r.content_type, r.content_id, r.reason, r.details,
+               r.status, r.created_at
+        FROM deng_link_content_reports r
+        JOIN users reporter ON reporter.id = r.reporter_id
+    """
+    parameters: tuple[Any, ...] = ()
+    if request_status is not None:
+        query += " WHERE r.status = %s"
+        parameters = (request_status,)
+    query += " ORDER BY r.created_at DESC, r.id DESC LIMIT 250"
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(query, parameters)
+        reports = cursor.fetchall() or []
+    for report in reports:
+        report["created_at"] = _serialize_message_timestamp(
+            report.get("created_at")
+        )
+    return {"reports": reports}
+
+
+@app.put("/admin/content-reports/{report_id}")
+def decide_admin_content_report(
+    report_id: int,
+    payload: ContentReportDecisionRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    require_admin(connection, user_id)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE deng_link_content_reports SET status = %s
+            WHERE id = %s AND status != 'resolved'
+            """,
+            (payload.status, report_id),
+        )
+        if cursor.rowcount == 0:
+            cursor.execute(
+                "SELECT status FROM deng_link_content_reports WHERE id = %s",
+                (report_id,),
+            )
+            report = cursor.fetchone()
+            if report is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Content report not found",
+                )
+            if report[0] == "resolved":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This content report has already been resolved",
+                )
+    connection.commit()
+    return {"report_id": report_id, "status": payload.status}
+
+
+@app.post("/admin/global-alerts")
+async def send_admin_global_alert(
+    payload: GlobalAlertRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    require_admin(connection, user_id)
+    message = payload.message.strip()
+    if not message:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Alert message cannot be empty",
+        )
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO deng_link_notifications
+                    (recipient_id, actor_id, event_type, target_id, detail)
+                SELECT id, %s, 'global_alert', 0, %s
+                FROM users
+                WHERE is_suspended = FALSE
+                """,
+                (user_id, message),
+            )
+            recipient_count = cursor.rowcount
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to send global alert",
+        ) from exc
+    await connection_manager.broadcast(
+        {
+            "type": "notification",
+            "notification": {
+                "event_type": "global_alert",
+                "actor_id": user_id,
+                "target_id": 0,
+                "detail": message,
+            },
+        }
+    )
+    return {"sent": True, "recipient_count": recipient_count}
 
 
 @app.get("/me/sessions")
@@ -5778,6 +5943,68 @@ async def get_active_live_broadcasts(
     return {"broadcasts": broadcasts}
 
 
+@app.post("/admin/live/{broadcast_id}/end")
+async def admin_end_live_broadcast(
+    broadcast_id: int,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    require_admin(connection, user_id)
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT host_id, status FROM deng_link_live_broadcasts
+                WHERE id = %s FOR UPDATE
+                """,
+                (broadcast_id,),
+            )
+            broadcast = cursor.fetchone()
+            if broadcast is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Live broadcast not found",
+                )
+            if broadcast["status"] != "live":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Live broadcast has already ended",
+                )
+            cursor.execute(
+                """
+                UPDATE deng_link_live_broadcasts
+                SET status = 'ended', ended_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND status = 'live'
+                """,
+                (broadcast_id,),
+            )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to end live broadcast",
+        ) from exc
+    viewer_count = await connection_manager.clear_live_viewers(broadcast_id)
+    await connection_manager.broadcast(
+        {
+            "type": "live_ended",
+            "broadcast_id": broadcast_id,
+            "host_id": broadcast["host_id"],
+            "moderated_by": user_id,
+            "viewer_count": viewer_count,
+        }
+    )
+    return {
+        "broadcast_id": broadcast_id,
+        "status": "ended",
+        "viewer_count": viewer_count,
+    }
+
+
 @app.get("/live/{broadcast_id}/comments")
 def get_live_comments(
     broadcast_id: int,
@@ -6245,6 +6472,7 @@ async def record_post_share(
 def get_shareable_profile(
     profile_id: int,
     request: Request,
+    current_user: int | None = Depends(optional_current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ):
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
@@ -6276,6 +6504,28 @@ def get_shareable_profile(
         )
 
     if "application/json" in request.headers.get("accept", ""):
+        friendship_status = "none"
+        if current_user is not None and current_user != profile_id:
+            with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+                cursor.execute(
+                    """
+                    SELECT requester_id, status
+                    FROM deng_link_friendships
+                    WHERE (requester_id = %s AND addressee_id = %s)
+                       OR (requester_id = %s AND addressee_id = %s)
+                    LIMIT 1
+                    """,
+                    (current_user, profile_id, profile_id, current_user),
+                )
+                friendship = cursor.fetchone()
+            if friendship is not None:
+                if friendship["status"] == "accepted":
+                    friendship_status = "friends"
+                elif friendship["requester_id"] == current_user:
+                    friendship_status = "request_sent"
+                else:
+                    friendship_status = "request_received"
+        profile["friendship_status"] = friendship_status
         profile["bio"] = profile.get("bio") or ""
         profile["is_online"] = bool(profile.get("is_online"))
         profile["is_verified"] = bool(profile.get("is_verified"))
@@ -7654,7 +7904,7 @@ def get_active_users(
             LEFT JOIN deng_link_user_preferences pref ON pref.user_id = u.id
             WHERE u.id != %s AND u.is_suspended = FALSE
               AND COALESCE(pref.show_online, TRUE) = TRUE
-              AND u.last_seen_at >= NOW() - INTERVAL 5 MINUTE
+              AND u.last_seen_at >= NOW() - INTERVAL 15 MINUTE
             ORDER BY u.last_seen_at DESC, u.full_name ASC, u.id ASC
             """,
             (user_id,),
@@ -7788,10 +8038,19 @@ async def get_conversations(
     conversation_queries = (
         """
         SELECT peers.peer_id AS id,
+               peers.peer_id AS peer_id,
                COALESCE(u.full_name, 'Deng Link member') AS full_name,
                u.phone_or_email, u.profile_photo,
                COALESCE(u.is_online, FALSE) AS is_online,
                m.id AS last_message_id,
+               (SELECT COUNT(*) FROM deng_link_messages unread
+                WHERE unread.sender_id = peers.peer_id
+                  AND unread.recipient_id = %s
+                  AND unread.read_at IS NULL
+                  AND COALESCE(unread.deleted_for_recipient, FALSE) = FALSE
+                  AND COALESCE(unread.unsent_after_window, FALSE) = FALSE
+                  AND (unread.expires_at IS NULL OR unread.expires_at > NOW())
+               ) AS unread_count,
                CASE
                    WHEN COALESCE(m.unsent_after_window, FALSE) = TRUE
                        THEN 'Message unsent'
@@ -7809,7 +8068,7 @@ async def get_conversations(
             FROM deng_link_messages WHERE recipient_id = %s
         ) peers
         JOIN users u ON u.id = peers.peer_id AND u.is_suspended = FALSE
-        JOIN deng_link_messages m ON m.id = (
+        LEFT JOIN deng_link_messages m ON m.id = (
             SELECT latest.id
             FROM deng_link_messages latest
             WHERE ((latest.sender_id = %s AND latest.recipient_id = peers.peer_id)
@@ -7830,10 +8089,16 @@ async def get_conversations(
         """,
         """
         SELECT peers.peer_id AS id,
+               peers.peer_id AS peer_id,
                COALESCE(u.full_name, 'Deng Link member') AS full_name,
                u.phone_or_email, u.profile_photo,
                COALESCE(u.is_online, FALSE) AS is_online,
                m.id AS last_message_id,
+               (SELECT COUNT(*) FROM deng_link_messages unread
+                WHERE unread.sender_id = peers.peer_id
+                  AND unread.recipient_id = %s
+                  AND unread.read_at IS NULL
+               ) AS unread_count,
                COALESCE(m.content, 'Start a conversation')
                    AS last_message_preview,
                m.created_at AS last_message_at
@@ -7845,7 +8110,7 @@ async def get_conversations(
             FROM deng_link_messages WHERE recipient_id = %s
         ) peers
         JOIN users u ON u.id = peers.peer_id AND u.is_suspended = FALSE
-        JOIN deng_link_messages m ON m.id = (
+        LEFT JOIN deng_link_messages m ON m.id = (
             SELECT latest.id
             FROM deng_link_messages latest
             WHERE ((latest.sender_id = %s AND latest.recipient_id = peers.peer_id)
@@ -7856,7 +8121,7 @@ async def get_conversations(
         ORDER BY m.created_at DESC, m.id DESC
         """,
     )
-    parameters = ((user_id,) * 6, (user_id,) * 4)
+    parameters = ((user_id,) * 7, (user_id,) * 5)
     conversations: list[dict[str, Any]] = []
     for query_index, query in enumerate(conversation_queries):
         try:
@@ -7886,7 +8151,9 @@ async def get_conversations(
                 detail="Unable to load conversations",
             ) from exc
     for conversation in conversations:
-        conversation["peer_id"] = conversation.get("id")
+        conversation["peer_id"] = conversation.get(
+            "peer_id", conversation.get("id")
+        )
         conversation["peer_name"] = (
             str(conversation.get("full_name") or "Deng Link member")
         )
@@ -7894,6 +8161,7 @@ async def get_conversations(
         conversation["last_message"] = (
             conversation.get("last_message_preview") or "Start a conversation"
         )
+        conversation["unread_count"] = int(conversation.get("unread_count") or 0)
         conversation["updated_at"] = _serialize_message_timestamp(
             conversation.get("last_message_at")
         )
@@ -9035,6 +9303,12 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
         if get_user_by_id(connection, user_id) is None:
             await websocket.close(code=1008, reason="User not found")
             return
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE users SET last_seen_at = NOW() WHERE id = %s",
+                (user_id,),
+            )
+        connection.commit()
         await connection_manager.connect(user_id, websocket)
         registered = True
         online = set_online_status(user_id, True)
@@ -9048,6 +9322,12 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                 continue
 
             if event.get("type") == "ping":
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE users SET last_seen_at = NOW() WHERE id = %s",
+                        (user_id,),
+                    )
+                connection.commit()
                 await websocket.send_json({"type": "pong"})
                 continue
 

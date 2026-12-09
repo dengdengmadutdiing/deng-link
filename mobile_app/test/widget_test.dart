@@ -246,13 +246,84 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('First Name'), findsOneWidget);
-    expect(find.text('Second Name'), findsOneWidget);
-    expect(find.text('Third Name'), findsOneWidget);
+    expect(find.text('Middle Name (optional)'), findsOneWidget);
+    expect(find.text('Last Name'), findsOneWidget);
     expect(find.text('Address (optional)'), findsOneWidget);
     expect(find.text('City (optional)'), findsOneWidget);
     expect(find.text('Country (optional)'), findsOneWidget);
     expect(find.text('Phone or Email'), findsOneWidget);
     expect(find.text('Date of Birth'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
+  testWidgets('registers without a middle name and joins the full name', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = ApiService(
+      baseUrl: 'https://deng-link-api.onrender.com',
+      client: MockClient((request) async {
+        expect(request.url.path, '/register');
+        expect(
+          jsonDecode(request.body),
+          containsPair('full_name', 'Deng Madut'),
+        );
+        return http.Response(
+          jsonEncode({
+            'token': 'registered-token',
+            'user': {'id': 42, 'full_name': 'Deng Madut'},
+          }),
+          201,
+        );
+      }),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AuthScreen(api: api, onAuthenticated: (_) async {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Create New Account'));
+    await tester.pumpAndSettle();
+
+    final signUpForm = find.ancestor(
+      of: find.text('Create your account'),
+      matching: find.byType(Form),
+    );
+    final fields = find.descendant(
+      of: signUpForm,
+      matching: find.byType(TextFormField),
+    );
+    await tester.ensureVisible(fields.at(0));
+    await tester.enterText(fields.at(0), 'Deng');
+    await tester.ensureVisible(fields.at(2));
+    await tester.enterText(fields.at(2), 'Madut');
+    await tester.ensureVisible(fields.at(3));
+    await tester.enterText(fields.at(3), 'deng@example.test');
+    await tester.ensureVisible(fields.at(4));
+    await tester.enterText(fields.at(4), 'password-123');
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pumpAndSettle();
+    final dateOfBirthButton = find.descendant(
+      of: signUpForm,
+      matching: find.byType(OutlinedButton),
+    );
+    await tester.ensureVisible(dateOfBirthButton);
+    await tester.pumpAndSettle();
+    await tester.tap(dateOfBirthButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Create Account'));
+    await tester.tap(find.text('Create Account'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Create your account'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     await api.dispose();
   });

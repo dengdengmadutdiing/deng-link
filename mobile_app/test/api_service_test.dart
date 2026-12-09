@@ -102,17 +102,19 @@ void main() {
     });
     final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
     await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
-    expect(await api.getConversations(), [conversation, olderConversation]);
+    final conversations = await api.getConversations();
+    expect(conversations.map((item) => item['peer_id']).toList(), [7, 8]);
+    expect(conversations.first['peer_name'], 'Cached Conversation');
+    expect(conversations.first['last_message'], 'Hello');
+    expect(conversations.first['updated_at'], '2026-05-02T12:00:00');
+    expect(conversations.first['unread_count'], 0);
 
     final restoredApi = ApiService(
       baseUrl: 'http://127.0.0.1:8000',
       client: client,
     );
     await restoredApi.restoreSession();
-    expect(await restoredApi.getCachedConversations(), [
-      conversation,
-      olderConversation,
-    ]);
+    expect(await restoredApi.getCachedConversations(), conversations);
     expect(conversationRequests, 1);
     await api.dispose();
     await restoredApi.dispose();
@@ -1169,13 +1171,57 @@ void main() {
         expect(jsonDecode(request.body), {
           'is_verified': true,
           'is_suspended': false,
+          'role': 'moderator',
         });
         return http.Response(
           jsonEncode({
             'user_id': 9,
             'is_verified': true,
             'is_suspended': false,
+            'role': 'moderator',
           }),
+          200,
+        );
+      }
+      if (request.url.path == '/admin/content-reports' &&
+          request.method == 'GET') {
+        return http.Response(
+          jsonEncode({
+            'reports': [
+              {'id': 12, 'status': 'received'},
+            ],
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/admin/content-reports/12' &&
+          request.method == 'PUT') {
+        expect(jsonDecode(request.body), {'status': 'reviewing'});
+        return http.Response(
+          jsonEncode({'report_id': 12, 'status': 'reviewing'}),
+          200,
+        );
+      }
+      if (request.url.path == '/admin/live/13/end' &&
+          request.method == 'POST') {
+        return http.Response(
+          jsonEncode({'broadcast_id': 13, 'status': 'ended'}),
+          200,
+        );
+      }
+      if (request.url.path == '/admin/support-tickets/14/birthday-decision' &&
+          request.method == 'POST') {
+        expect(jsonDecode(request.body), {'approved': true, 'reply': null});
+        return http.Response(
+          jsonEncode({'ticket_id': 14, 'approved': true}),
+          200,
+        );
+      }
+      if (request.url.path == '/admin/global-alerts' &&
+          request.method == 'POST') {
+        expect(jsonDecode(request.body), {'message': 'Service update'});
+        return http.Response(
+          jsonEncode({'sent': true, 'recipient_count': 11}),
           200,
         );
       }
@@ -1215,57 +1261,75 @@ void main() {
       9,
       isVerified: true,
       isSuspended: false,
+      role: 'moderator',
     );
     expect(updatedUser['is_verified'], isTrue);
+    expect((await api.getAdminContentReports()).single['id'], 12);
+    expect(
+      (await api.updateAdminContentReport(12, 'reviewing'))['status'],
+      'reviewing',
+    );
+    expect((await api.endAdminLiveBroadcast(13))['status'], 'ended');
+    expect(
+      (await api.decideBirthdayChange(14, approved: true))['approved'],
+      isTrue,
+    );
+    expect(
+      (await api.sendGlobalAlert(' Service update '))['recipient_count'],
+      11,
+    );
     expect((await api.getAdminAuditMessages()).single['id'], 24);
     await api.dispose();
   });
 
-  test('uploads a chat attachment through the persistent media endpoint', () async {
-    final client = MockClient((request) async {
-      if (request.url.path == '/login') {
+  test(
+    'uploads a chat attachment through the persistent media endpoint',
+    () async {
+      final client = MockClient((request) async {
+        if (request.url.path == '/login') {
+          return http.Response(
+            jsonEncode({
+              'token': 'media-token',
+              'user': {'id': 42, 'full_name': 'Test User'},
+            }),
+            200,
+          );
+        }
+        expect(request.url.path, '/messages/media');
+        expect(request.method, 'POST');
+        expect(request.headers['Authorization'], 'Bearer media-token');
+        expect(
+          request.headers['content-type'],
+          startsWith('multipart/form-data; boundary='),
+        );
+        expect(request.body, contains('name="to_user_id"'));
+        expect(request.body, contains('name="media"; filename="photo.jpg"'));
+        expect(request.body, contains('name="content"'));
+        expect(request.body, contains('photo.jpg'));
         return http.Response(
           jsonEncode({
-            'token': 'media-token',
-            'user': {'id': 42, 'full_name': 'Test User'},
+            'id': 11,
+            'message_type': 'media',
+            'media_type': 'image/jpeg',
+            'media_url': '/media/abc',
           }),
-          200,
+          201,
         );
-      }
-      expect(request.url.path, '/messages/media');
-      expect(request.method, 'POST');
-      expect(request.headers['Authorization'], 'Bearer media-token');
-      expect(
-        request.headers['content-type'],
-        startsWith('multipart/form-data; boundary='),
-      );
-      expect(request.body, contains('name="to_user_id"'));
-      expect(request.body, contains('name="media"; filename="photo.jpg"'));
-      expect(request.body, contains('name="content"'));
-      expect(request.body, contains('photo.jpg'));
-      return http.Response(
-        jsonEncode({
-          'id': 11,
-          'message_type': 'media',
-          'media_type': 'image/jpeg',
-          'media_url': '/media/abc',
-        }),
-        201,
-      );
-    });
-    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
-    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+      });
+      final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+      await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
 
-    final result = await api.sendMediaMessage(
-      18,
-      bytes: Uint8List.fromList([1, 2, 3]),
-      fileName: 'photo.jpg',
-      content: 'photo.jpg',
-    );
+      final result = await api.sendMediaMessage(
+        18,
+        bytes: Uint8List.fromList([1, 2, 3]),
+        fileName: 'photo.jpg',
+        content: 'photo.jpg',
+      );
 
-    expect(result['media_url'], '/media/abc');
-    await api.dispose();
-  });
+      expect(result['media_url'], '/media/abc');
+      await api.dispose();
+    },
+  );
 
   test('uses HTTP fallback endpoints for call signaling', () async {
     final client = MockClient((request) async {

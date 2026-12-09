@@ -778,8 +778,8 @@ class SignUpSheet extends StatefulWidget {
 class _SignUpSheetState extends State<SignUpSheet> {
   final _formKey = GlobalKey<FormState>();
   final _firstNameController = TextEditingController();
-  final _secondNameController = TextEditingController();
-  final _thirdNameController = TextEditingController();
+  final _middleNameController = TextEditingController();
+  final _lastNameController = TextEditingController();
   final _phoneOrEmailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _addressController = TextEditingController();
@@ -792,8 +792,8 @@ class _SignUpSheetState extends State<SignUpSheet> {
   @override
   void dispose() {
     _firstNameController.dispose();
-    _secondNameController.dispose();
-    _thirdNameController.dispose();
+    _middleNameController.dispose();
+    _lastNameController.dispose();
     _phoneOrEmailController.dispose();
     _passwordController.dispose();
     _addressController.dispose();
@@ -828,8 +828,8 @@ class _SignUpSheetState extends State<SignUpSheet> {
       final profile = await widget.api.register(
         fullName: [
           _firstNameController.text.trim(),
-          _secondNameController.text.trim(),
-          _thirdNameController.text.trim(),
+          _middleNameController.text.trim(),
+          _lastNameController.text.trim(),
         ].where((name) => name.isNotEmpty).join(' '),
         phoneOrEmail: _phoneOrEmailController.text.trim(),
         password: _passwordController.text,
@@ -897,6 +897,7 @@ class _SignUpSheetState extends State<SignUpSheet> {
                     textCapitalization: TextCapitalization.words,
                     decoration: const InputDecoration(
                       labelText: 'First Name',
+                      hintText: 'Enter first name',
                       prefixIcon: Icon(Icons.badge_outlined),
                     ),
                     validator: (value) => value == null || value.trim().isEmpty
@@ -905,26 +906,25 @@ class _SignUpSheetState extends State<SignUpSheet> {
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
-                    controller: _secondNameController,
+                    controller: _middleNameController,
                     textCapitalization: TextCapitalization.words,
                     decoration: const InputDecoration(
-                      labelText: 'Second Name',
+                      labelText: 'Middle Name (optional)',
+                      hintText: 'Enter middle name (optional)',
                       prefixIcon: Icon(Icons.badge_outlined),
                     ),
-                    validator: (value) => value == null || value.trim().isEmpty
-                        ? 'Enter your second name'
-                        : null,
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
-                    controller: _thirdNameController,
+                    controller: _lastNameController,
                     textCapitalization: TextCapitalization.words,
                     decoration: const InputDecoration(
-                      labelText: 'Third Name',
+                      labelText: 'Last Name',
+                      hintText: 'Enter last name',
                       prefixIcon: Icon(Icons.badge_outlined),
                     ),
                     validator: (value) => value == null || value.trim().isEmpty
-                        ? 'Enter your third name'
+                        ? 'Enter your last name'
                         : null,
                   ),
                   const SizedBox(height: 12),

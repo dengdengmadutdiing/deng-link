@@ -57,30 +57,42 @@ class _ProfileScreenState extends State<ProfileScreen> {
   String? _error;
   bool _uploadingPhoto = false;
   bool _friendRequestSent = false;
+  String _friendshipStatus = 'none';
   String _selectedChronicleTab = 'All';
   Map<String, dynamic> _settings = {};
 
   @override
   void initState() {
     super.initState();
+    _friendshipStatus =
+        widget.profile['friendship_status']?.toString() ?? 'none';
+    _friendRequestSent = _friendshipStatus == 'request_sent';
     unawaited(_loadProfileContent());
   }
 
   Future<void> _loadProfileContent() async {
     try {
-      final result = await Future.wait([
-        widget.api.getUserPosts(int.parse('${widget.profile['id']}')),
-        widget.isOwnProfile
-            ? widget.api.getFriends()
-            : Future.value(<Map<String, dynamic>>[]),
-      ]);
-      final settings = widget.isOwnProfile
-          ? await widget.api.getUserSettings()
-          : <String, dynamic>{};
+      final posts = await widget.api.getUserPosts(
+        int.parse('${widget.profile['id']}'),
+      );
+      var friends = <Map<String, dynamic>>[];
+      var settings = <String, dynamic>{};
+      if (widget.isOwnProfile) {
+        try {
+          friends = await widget.api.getFriends();
+        } catch (error) {
+          debugPrint('Could not load profile connections: $error');
+        }
+        try {
+          settings = await widget.api.getUserSettings();
+        } catch (error) {
+          debugPrint('Could not load Chronicle preferences: $error');
+        }
+      }
       if (!mounted) return;
       setState(() {
-        _posts = result[0];
-        _friends = result[1];
+        _posts = posts;
+        _friends = friends;
         _settings = settings;
         _loading = false;
         _error = null;
@@ -322,8 +334,44 @@ class _ProfileScreenState extends State<ProfileScreen> {
     try {
       await widget.api.sendFriendRequest(int.parse('${widget.profile['id']}'));
       if (!mounted) return;
-      setState(() => _friendRequestSent = true);
+      setState(() {
+        _friendRequestSent = true;
+        _friendshipStatus = 'request_sent';
+      });
       _showMessage('Connect request sent.');
+    } catch (error) {
+      if (mounted) {
+        _showMessage(error is ApiException ? error.message : '$error');
+      }
+    }
+  }
+
+  Future<void> _confirmRemoveFriend() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Remove connection?'),
+        content: Text(
+          'Remove ${widget.profile['full_name'] ?? 'this person'} from your friends?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Unfriend'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await widget.api.removeFriend(int.parse('${widget.profile['id']}'));
+      if (!mounted) return;
+      setState(() => _friendshipStatus = 'none');
+      _showMessage('Connection removed.');
     } catch (error) {
       if (mounted) {
         _showMessage(error is ApiException ? error.message : '$error');
@@ -783,21 +831,42 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                 Row(
                                   children: [
                                     Expanded(
-                                      child: FilledButton.icon(
-                                        onPressed: _friendRequestSent
-                                            ? null
-                                            : _sendFriendRequest,
-                                        icon: const Icon(
-                                          Icons.person_add_alt_1,
-                                        ),
-                                        label: Text(
-                                          _friendRequestSent
-                                              ? 'Request Sent'
-                                              : 'Add Friend',
-                                          maxLines: 1,
-                                          softWrap: false,
-                                        ),
-                                      ),
+                                      child: _friendshipStatus == 'friends'
+                                          ? OutlinedButton.icon(
+                                              onPressed: _confirmRemoveFriend,
+                                              icon: const Icon(
+                                                Icons.people_alt_outlined,
+                                              ),
+                                              label: const Text(
+                                                'Friends ✓',
+                                                maxLines: 1,
+                                                softWrap: false,
+                                              ),
+                                            )
+                                          : FilledButton.icon(
+                                              onPressed:
+                                                  _friendshipStatus ==
+                                                          'request_sent' ||
+                                                      _friendshipStatus ==
+                                                          'request_received'
+                                                  ? null
+                                                  : _sendFriendRequest,
+                                              icon: const Icon(
+                                                Icons.person_add_alt_1,
+                                              ),
+                                              label: Text(
+                                                _friendshipStatus ==
+                                                            'request_sent' ||
+                                                        _friendRequestSent
+                                                    ? 'Request Sent'
+                                                    : _friendshipStatus ==
+                                                          'request_received'
+                                                    ? 'Request Received'
+                                                    : 'Add Friend',
+                                                maxLines: 1,
+                                                softWrap: false,
+                                              ),
+                                            ),
                                     ),
                                     const SizedBox(width: 10),
                                     Expanded(

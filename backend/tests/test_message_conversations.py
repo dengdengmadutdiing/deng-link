@@ -2,10 +2,12 @@ import asyncio
 from io import BytesIO
 import os
 from datetime import datetime, timezone
+import json
 from uuid import uuid4
 
 import pymysql
 import pytest
+from starlette.requests import Request
 from fastapi.testclient import TestClient
 
 from backend import main
@@ -69,6 +71,126 @@ def test_name_change_cooldown_reports_remaining_days():
         last_changed,
         now=datetime(2026, 1, 31, tzinfo=timezone.utc),
     ) is None
+
+
+def test_app_version_replaces_personal_github_asset_with_branded_url():
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, *_):
+            return None
+
+        def fetchone(self):
+            return {
+                "latest_version": "1.0.1",
+                "about_text": "Deng Link",
+                "download_url": (
+                    "https://github.com/dengdengmadutdiing/deng-link/"
+                    "releases/download/latest/DengLink-v1.0.0.apk"
+                ),
+                "release_notes": None,
+            }
+
+    class Connection:
+        def cursor(self, *_):
+            return Cursor()
+
+    result = main.get_app_version(connection=Connection())
+
+    assert result["download_url"] == main.DEFAULT_APP_DOWNLOAD_URL
+    assert result["apk_url"] == main.DEFAULT_APP_DOWNLOAD_URL
+
+
+def test_active_users_query_uses_fifteen_minute_window():
+    class Cursor:
+        query = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, _):
+            self.query = query
+
+        def fetchall(self):
+            return []
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+    connection = Connection()
+
+    assert main.get_active_users(user_id=1, connection=connection) == {
+        "users": []
+    }
+    assert "INTERVAL 15 MINUTE" in connection.fake_cursor.query
+
+
+def test_json_profile_includes_friendship_status():
+    class Cursor:
+        def __init__(self):
+            self.query = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, _):
+            self.query = query
+
+        def fetchone(self):
+            if "FROM users u" in self.query:
+                return {
+                    "id": 2,
+                    "full_name": "Profile Owner",
+                    "dob": None,
+                    "profile_photo": None,
+                    "cover_photo": None,
+                    "bio": "",
+                    "profile_locked": False,
+                    "is_online": False,
+                    "is_verified": False,
+                }
+            return {"requester_id": 2, "status": "pending"}
+
+    class Connection:
+        def cursor(self, *_):
+            return Cursor()
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/profiles/2",
+            "headers": [(b"accept", b"application/json")],
+            "query_string": b"",
+            "server": ("testserver", 80),
+            "client": ("testclient", 123),
+            "scheme": "http",
+            "http_version": "1.1",
+            "root_path": "",
+        }
+    )
+    response = main.get_shareable_profile(
+        profile_id=2,
+        request=request,
+        current_user=1,
+        connection=Connection(),
+    )
+
+    assert json.loads(response.body)["friendship_status"] == "request_received"
 
 
 def test_global_feed_is_not_scoped_to_the_current_author():
@@ -251,6 +373,7 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
         "friendship_id": 3,
         "last_message_preview": "A message",
         "last_message_at": datetime(2026, 1, 2, 3, 4),
+        "unread_count": 3,
     }
     newest = {
         **row,
@@ -267,6 +390,7 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
         "is_online": None,
         "last_message_preview": None,
         "last_message_at": None,
+        "unread_count": 0,
     }
 
     class Cursor:
@@ -309,7 +433,14 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
     assert conversations[0]["peer_name"] == "Newest Recipient"
     assert conversations[0]["last_message"] == "Newest message"
     assert conversations[0]["updated_at"] == "2026-01-03T03:04:00"
+    assert conversations[0]["unread_count"] == 3
+    assert conversations[0]["peer_avatar"] is None
     assert conversations[-1]["full_name"] == "Deng Link member"
+    assert conversations[-1]["peer_id"] == 5
+    assert conversations[-1]["peer_name"] == "Deng Link member"
+    assert conversations[-1]["last_message"] == "Start a conversation"
+    assert conversations[-1]["updated_at"] is None
+    assert conversations[-1]["unread_count"] == 0
     assert conversations[-1]["last_message_at"] is None
     assert messages_response.status_code == 200, messages_response.text
     assert messages_response.json()["conversations"] == conversations

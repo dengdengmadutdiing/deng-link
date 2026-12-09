@@ -2514,6 +2514,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   IconData _notificationIcon(dynamic eventType) => switch (eventType) {
+    'global_alert' => Icons.campaign_outlined,
     'message' => Icons.forum_outlined,
     'friend_request' || 'friend_accepted' => Icons.people_outline,
     'post_comment' => Icons.chat_bubble_outline,
@@ -2525,6 +2526,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _notificationTitle(Map<String, dynamic> notification) {
     final actor = notification['actor_name'] ?? 'A Deng Link member';
     return switch (notification['event_type']) {
+      'global_alert' => 'Deng Link global alert',
       'message' => '$actor sent you a message',
       'friend_request' => '$actor sent a connection request',
       'friend_accepted' => '$actor accepted your connection request',

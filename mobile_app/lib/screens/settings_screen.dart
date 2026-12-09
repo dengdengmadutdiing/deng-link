@@ -14,6 +14,8 @@ import '../widgets/deng_link_brand.dart';
 import '../widgets/interactive_video_player.dart';
 import '../widgets/responsive_app_frame.dart';
 
+const _defaultApkDownloadUrl = 'https://deng-link.pages.dev/DengLink.apk';
+
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     required this.api,
@@ -109,16 +111,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: Text('Edit $label'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          textCapitalization: field == 'full_name'
-              ? TextCapitalization.words
-              : field == 'bio' || field == 'status'
-              ? TextCapitalization.sentences
-              : TextCapitalization.none,
-          decoration: InputDecoration(labelText: label),
-        ),
+        content: field == 'full_name'
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    (int.tryParse(
+                                  '${widget.profile['name_change_days_remaining'] ?? ''}',
+                                ) ??
+                                0) >
+                            0
+                        ? 'Your Deng Link name can only be changed once every '
+                              '30 days. ${widget.profile['name_change_days_remaining']} '
+                              'day(s) remain.'
+                        : 'Your Deng Link name can only be changed once every '
+                              '30 days.',
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: controller,
+                    autofocus: true,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: InputDecoration(labelText: label),
+                  ),
+                ],
+              )
+            : TextField(
+                controller: controller,
+                autofocus: true,
+                textCapitalization: field == 'bio' || field == 'status'
+                    ? TextCapitalization.sentences
+                    : TextCapitalization.none,
+                decoration: InputDecoration(labelText: label),
+              ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
@@ -3208,7 +3234,11 @@ class _EditAppInfoScreenState extends State<_EditAppInfoScreen> {
       if (!mounted) return;
       _version.text = info['latest_version'] ?? '';
       _about.text = info['about_text'] ?? '';
-      _downloadUrl.text = info['apk_url'] ?? info['download_url'] ?? '';
+      final downloadUrl =
+          info['apk_url'] ?? info['download_url'] ?? _defaultApkDownloadUrl;
+      _downloadUrl.text = downloadUrl.isEmpty
+          ? _defaultApkDownloadUrl
+          : downloadUrl;
       _releaseNotes.text = info['release_notes'] ?? '';
     } catch (error) {
       if (mounted) {
@@ -3280,6 +3310,7 @@ class _EditAppInfoScreenState extends State<_EditAppInfoScreen> {
                     keyboardType: TextInputType.url,
                     decoration: const InputDecoration(
                       labelText: 'Direct APK URL',
+                      hintText: _defaultApkDownloadUrl,
                     ),
                   ),
                   const SizedBox(height: 12),
@@ -3488,6 +3519,7 @@ class _AdminControlsScreen extends StatefulWidget {
 class _AdminControlsScreenState extends State<_AdminControlsScreen>
     with SingleTickerProviderStateMixin {
   late TabController _tabController;
+  final TextEditingController _globalAlertController = TextEditingController();
   String _selectedTab = 'users';
   bool _loading = true;
   String? _error;
@@ -3495,6 +3527,8 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
   List<Map<String, dynamic>> _auditMessages = [];
   List<Map<String, dynamic>> _verificationRequests = [];
   List<Map<String, dynamic>> _supportTickets = [];
+  List<Map<String, dynamic>> _activeBroadcasts = [];
+  List<Map<String, dynamic>> _contentReports = [];
 
   @override
   void initState() {
@@ -3540,7 +3574,13 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
         _loadVerificationRequests(),
         _loadSupportTickets(),
       ];
-      if (widget.isDeveloper) loads.add(_loadAuditMessages());
+      if (widget.isDeveloper) {
+        loads.add(_loadAuditMessages());
+      } else {
+        loads
+          ..add(_loadActiveBroadcasts())
+          ..add(_loadContentReports());
+      }
       await Future.wait(loads);
     } catch (error) {
       if (!mounted) return;
@@ -3568,6 +3608,103 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
   Future<void> _loadSupportTickets() async {
     final tickets = await widget.api.getAdminSupportTickets();
     if (mounted) setState(() => _supportTickets = tickets);
+  }
+
+  Future<void> _loadActiveBroadcasts() async {
+    final broadcasts = await widget.api.getActiveLiveBroadcasts();
+    if (mounted) setState(() => _activeBroadcasts = broadcasts);
+  }
+
+  Future<void> _loadContentReports() async {
+    final reports = await widget.api.getAdminContentReports();
+    if (mounted) setState(() => _contentReports = reports);
+  }
+
+  Future<void> _endAdminBroadcast(Map<String, dynamic> broadcast) async {
+    try {
+      await widget.api.endAdminLiveBroadcast(int.parse('${broadcast['id']}'));
+      await _loadActiveBroadcasts();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(error is ApiException ? error.message : '$error'),
+            backgroundColor: Theme.of(context).colorScheme.error,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _updateContentReport(
+    Map<String, dynamic> report,
+    String status,
+  ) async {
+    try {
+      await widget.api.updateAdminContentReport(
+        int.parse('${report['id']}'),
+        status,
+      );
+      await _loadContentReports();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(error is ApiException ? error.message : '$error'),
+            backgroundColor: Theme.of(context).colorScheme.error,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _decideBirthdayTicket(
+    Map<String, dynamic> ticket,
+    bool approved,
+  ) async {
+    try {
+      await widget.api.decideBirthdayChange(
+        int.parse('${ticket['id']}'),
+        approved: approved,
+      );
+      await _loadSupportTickets();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(error is ApiException ? error.message : '$error'),
+            backgroundColor: Theme.of(context).colorScheme.error,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _sendGlobalAlert() async {
+    try {
+      final result = await widget.api.sendGlobalAlert(
+        _globalAlertController.text,
+      );
+      _globalAlertController.clear();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Alert sent to ${result['recipient_count'] ?? 0} accounts.',
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(error is ApiException ? error.message : '$error'),
+            backgroundColor: Theme.of(context).colorScheme.error,
+          ),
+        );
+      }
+    }
   }
 
   Future<void> _replyToSupportTicket(Map<String, dynamic> ticket) async {
@@ -3660,6 +3797,7 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
     bool? isAdmin,
     bool? isVerified,
     bool? isSuspended,
+    String? role,
   }) async {
     try {
       if (isAdmin != null) {
@@ -3669,6 +3807,7 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
           userId,
           isVerified: isVerified,
           isSuspended: isSuspended,
+          role: role,
         );
       }
       await _loadUsers();
@@ -3712,6 +3851,7 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
   @override
   void dispose() {
     _tabController.dispose();
+    _globalAlertController.dispose();
     super.dispose();
   }
 
@@ -3742,12 +3882,12 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
                     ),
                   ]
                 : const [
-                    Tab(text: 'Live broadcasts'),
-                    Tab(text: 'Content & Link Hub'),
-                    Tab(text: 'Account & birthday approvals'),
-                    Tab(text: 'User sanctions'),
-                    Tab(text: 'Verification & roles'),
-                    Tab(text: 'Global alerts'),
+                    Tab(text: 'Live Streams'),
+                    Tab(text: 'Content / Audit & Reports'),
+                    Tab(text: 'Birthday & Account Approvals'),
+                    Tab(text: 'User Sanctions / Bans'),
+                    Tab(text: 'Blue Tick & Moderator Roles'),
+                    Tab(text: 'Send Global Alert'),
                   ],
             onTap: (index) {
               final sections = widget.isDeveloper
@@ -3806,21 +3946,12 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
                         _buildAdminManagementTab(),
                       ]
                     : [
-                        _buildResponsibilityTab(
-                          'Live broadcast moderation',
-                          'Review live broadcasts and apply the community rules.',
-                        ),
-                        _buildResponsibilityTab(
-                          'Content & Link Hub moderation',
-                          'Review reported content and Link Hub activity.',
-                        ),
-                        _buildServiceDeskTab(),
+                        _buildLiveModerationTab(),
+                        _buildContentModerationTab(),
+                        _buildApprovalsTab(),
                         _buildUsersTab(),
                         _buildVerificationTab(),
-                        _buildResponsibilityTab(
-                          'Global alerts',
-                          'Review service-wide alerts and coordinate urgent notices.',
-                        ),
+                        _buildGlobalAlertTab(),
                       ],
               ),
       ),
@@ -3829,17 +3960,226 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
 
   Widget _buildUsersTab() => _usersTabBody();
 
-  Widget _buildResponsibilityTab(String title, String detail) => Center(
-    child: Padding(
-      padding: const EdgeInsets.all(24),
-      child: Card(
-        child: ListTile(
-          leading: const Icon(Icons.admin_panel_settings_outlined),
-          title: Text(title),
-          subtitle: Text(detail),
+  Widget _buildLiveModerationTab() {
+    return RefreshIndicator(
+      onRefresh: _loadActiveBroadcasts,
+      child: _activeBroadcasts.isEmpty
+          ? ListView(
+              children: const [
+                SizedBox(height: 180),
+                Center(child: Text('There are no active live streams.')),
+              ],
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.all(12),
+              itemCount: _activeBroadcasts.length,
+              itemBuilder: (context, index) {
+                final broadcast = _activeBroadcasts[index];
+                return Card(
+                  child: ListTile(
+                    leading: const Icon(Icons.live_tv_outlined),
+                    title: Text('${broadcast['title'] ?? 'Live stream'}'),
+                    subtitle: Text(
+                      '${broadcast['host_name'] ?? 'Member'}'
+                      ' · ${broadcast['viewer_count'] ?? 0} viewers'
+                      '\nStarted ${broadcast['started_at'] ?? ''}',
+                    ),
+                    isThreeLine: true,
+                    trailing: IconButton(
+                      tooltip: 'End live stream',
+                      color: Theme.of(context).colorScheme.error,
+                      icon: const Icon(Icons.stop_circle_outlined),
+                      onPressed: () => _endAdminBroadcast(broadcast),
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+
+  Widget _buildContentModerationTab() {
+    return RefreshIndicator(
+      onRefresh: _loadContentReports,
+      child: _contentReports.isEmpty
+          ? ListView(
+              children: const [
+                SizedBox(height: 180),
+                Center(
+                  child: Text('No content or Link Hub reports to review.'),
+                ),
+              ],
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.all(12),
+              itemCount: _contentReports.length,
+              itemBuilder: (context, index) {
+                final report = _contentReports[index];
+                final resolved = report['status'] == 'resolved';
+                return Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.flag_outlined),
+                          title: Text(
+                            '${report['content_type']} report · '
+                            '#${report['content_id']}',
+                          ),
+                          subtitle: Text(
+                            'Reported by ${report['reporter_name'] ?? 'Member'}'
+                            ' · ${report['created_at'] ?? ''}'
+                            '\nReason: ${report['reason'] ?? ''}'
+                            '\nStatus: ${report['status'] ?? 'received'}',
+                          ),
+                          isThreeLine: true,
+                        ),
+                        if (report['details']?.toString().isNotEmpty == true)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Text('${report['details']}'),
+                          ),
+                        Wrap(
+                          spacing: 8,
+                          children: [
+                            if (!resolved && report['status'] != 'reviewing')
+                              OutlinedButton(
+                                onPressed: () =>
+                                    _updateContentReport(report, 'reviewing'),
+                                child: const Text('Mark Reviewing'),
+                              ),
+                            if (!resolved)
+                              FilledButton(
+                                onPressed: () =>
+                                    _updateContentReport(report, 'resolved'),
+                                child: const Text('Resolve Report'),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+
+  Widget _buildApprovalsTab() => DefaultTabController(
+    length: 2,
+    child: Column(
+      children: [
+        const TabBar(
+          tabs: [
+            Tab(text: 'Birthday Requests'),
+            Tab(text: 'Account Review'),
+          ],
+        ),
+        Expanded(
+          child: TabBarView(
+            children: [_buildBirthdayApprovalsTab(), _buildUsersTab()],
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _buildBirthdayApprovalsTab() {
+    final requests = _supportTickets
+        .where(
+          (ticket) =>
+              ticket['ticket_type'] == 'birthday_change' &&
+              ticket['status'] == 'open',
+        )
+        .toList();
+    return RefreshIndicator(
+      onRefresh: _loadSupportTickets,
+      child: requests.isEmpty
+          ? ListView(
+              children: const [
+                SizedBox(height: 180),
+                Center(child: Text('No pending birthday change requests.')),
+              ],
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.all(12),
+              itemCount: requests.length,
+              itemBuilder: (context, index) {
+                final request = requests[index];
+                return Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.cake_outlined),
+                          title: Text(
+                            '${request['full_name'] ?? 'Member'} · '
+                            '${request['requested_birthday'] ?? ''}',
+                          ),
+                          subtitle: Text(
+                            '${request['reason'] ?? request['message'] ?? ''}',
+                          ),
+                        ),
+                        Wrap(
+                          spacing: 8,
+                          children: [
+                            OutlinedButton(
+                              onPressed: () =>
+                                  _decideBirthdayTicket(request, false),
+                              child: const Text('Decline'),
+                            ),
+                            FilledButton(
+                              onPressed: () =>
+                                  _decideBirthdayTicket(request, true),
+                              child: const Text('Approve'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+
+  Widget _buildGlobalAlertTab() => ListView(
+    padding: const EdgeInsets.all(20),
+    children: [
+      const ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: Icon(Icons.campaign_outlined),
+        title: Text('Send Global Alert'),
+        subtitle: Text(
+          'This alert will appear in notifications for all non-suspended accounts.',
         ),
       ),
-    ),
+      const SizedBox(height: 12),
+      TextField(
+        controller: _globalAlertController,
+        minLines: 3,
+        maxLines: 6,
+        maxLength: 500,
+        decoration: const InputDecoration(
+          labelText: 'Alert message',
+          alignLabelWithHint: true,
+          border: OutlineInputBorder(),
+        ),
+      ),
+      const SizedBox(height: 12),
+      FilledButton.icon(
+        onPressed: _sendGlobalAlert,
+        icon: const Icon(Icons.send_outlined),
+        label: const Text('Send to All Users'),
+      ),
+    ],
   );
 
   Widget _buildAdminManagementTab() => Column(
@@ -3859,7 +4199,80 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
 
   Widget _buildAuditTab() => _auditTabBody();
 
-  Widget _buildVerificationTab() => _verificationTabBody();
+  Widget _buildVerificationTab() => DefaultTabController(
+    length: 2,
+    child: Column(
+      children: [
+        const TabBar(
+          tabs: [
+            Tab(text: 'Blue Tick Requests'),
+            Tab(text: 'Moderator Roles'),
+          ],
+        ),
+        Expanded(
+          child: TabBarView(
+            children: [_verificationTabBody(), _buildModeratorRoleTabBody()],
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _buildModeratorRoleTabBody() {
+    final users = _users
+        .where((user) => user['is_admin'] != true && user['is_founder'] != true)
+        .toList();
+    return RefreshIndicator(
+      onRefresh: _loadUsers,
+      child: users.isEmpty
+          ? ListView(
+              children: const [
+                SizedBox(height: 180),
+                Center(
+                  child: Text('No accounts available for moderator roles.'),
+                ),
+              ],
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.all(12),
+              itemCount: users.length,
+              itemBuilder: (context, index) {
+                final user = users[index];
+                final role = user['role'] == 'moderator'
+                    ? 'moderator'
+                    : 'member';
+                return Card(
+                  child: ListTile(
+                    leading: const Icon(Icons.shield_outlined),
+                    title: Text('${user['full_name'] ?? 'Member'}'),
+                    subtitle: Text('${user['phone_or_email'] ?? ''}'),
+                    trailing: DropdownButton<String>(
+                      value: role,
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'member',
+                          child: Text('Member'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'moderator',
+                          child: Text('Moderator'),
+                        ),
+                      ],
+                      onChanged: (value) {
+                        if (value != null && value != role) {
+                          _setUserStatus(
+                            int.parse('${user['id']}'),
+                            role: value,
+                          );
+                        }
+                      },
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
 
   Widget _buildServiceDeskTab() {
     return RefreshIndicator(
