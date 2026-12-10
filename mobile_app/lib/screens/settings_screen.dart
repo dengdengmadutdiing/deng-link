@@ -279,13 +279,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Future<void> _openAdminControls(String tab) async {
+  Future<void> _openAdminControls(
+    String tab, {
+    bool adminResponsibility = false,
+  }) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (context) => _AdminControlsScreen(
           api: widget.api,
           initialTab: tab,
-          isDeveloper: _hasDeveloperControls(_currentUser),
+          isDeveloper:
+              !adminResponsibility && _hasDeveloperControls(_currentUser),
         ),
       ),
     );
@@ -684,7 +688,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ListTile(
                           leading: const Icon(Icons.chevron_right),
                           title: Text(duty.$1),
-                          onTap: () => _openAdminControls(duty.$2),
+                          onTap: () => _openAdminControls(
+                            duty.$2,
+                            adminResponsibility: true,
+                          ),
                         ),
                     ],
                   ),

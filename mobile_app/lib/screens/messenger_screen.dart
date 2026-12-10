@@ -40,6 +40,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   bool _loading = true;
   bool _loadingActiveUsers = true;
   bool _hasLoadedConversations = false;
+  String? _conversationError;
   String? _activeUsersError;
 
   @override
@@ -86,12 +87,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
             'is_online': event['is_online'] == true,
           };
         }
-        if (event['is_online'] != true && activeIndex >= 0) {
-          _activeUsers.removeAt(activeIndex);
-        } else if (activeIndex >= 0) {
+        if (activeIndex >= 0) {
           _activeUsers[activeIndex] = {
             ..._activeUsers[activeIndex],
-            'is_online': true,
+            'is_online': event['is_online'] == true,
           };
         }
       });
@@ -102,21 +101,79 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _loadConversations() async {
+    List<Map<String, dynamic>> conversations = [];
+    Object? loadError;
     try {
-      final conversations = await widget.api.getConversations();
-      if (!mounted) return;
-      setState(() {
-        _conversations = conversations;
-        _loading = false;
-        _hasLoadedConversations = true;
-      });
+      conversations = await widget.api.getConversations();
     } catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-      });
-      debugPrint('Conversation refresh failed; showing cached results: $error');
+      loadError = error;
+      debugPrint('Conversation refresh failed; loading friend history: $error');
     }
+
+    if (conversations.isEmpty) {
+      try {
+        final friends = await widget.api.getFriends();
+        conversations = await _loadFriendConversationsWithHistory(friends);
+      } catch (error) {
+        debugPrint(
+          'Could not load accepted-friend conversation history: $error',
+        );
+        loadError ??= error;
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _conversations = conversations;
+      _conversationError = conversations.isEmpty && loadError != null
+          ? loadError is ApiException
+                ? loadError.message
+                : '$loadError'
+          : null;
+      _loading = false;
+      _hasLoadedConversations = true;
+    });
+  }
+
+  Future<List<Map<String, dynamic>>> _loadFriendConversationsWithHistory(
+    List<Map<String, dynamic>> friends,
+  ) async {
+    final conversations = <Map<String, dynamic>>[];
+    for (final friend in friends) {
+      final friendId = int.tryParse('${friend['id']}');
+      if (friendId == null) continue;
+      try {
+        final messages = await widget.api.getMessages(friendId);
+        if (messages.isEmpty) continue;
+        final latest = messages.last;
+        final name = friend['full_name'] ?? 'Deng Link member';
+        final avatar = friend['profile_photo'] ?? friend['avatar_url'];
+        final preview =
+            latest['content'] ??
+            (latest['message_type'] == 'voice' ? 'Voice note' : 'Attachment');
+        conversations.add({
+          ...friend,
+          'id': friendId,
+          'peer_id': friendId,
+          'user_id': friendId,
+          'peer_name': name,
+          'full_name': name,
+          'peer_avatar': avatar,
+          'avatar_url': avatar,
+          'profile_photo': avatar,
+          'last_message': preview,
+          'last_message_preview': preview,
+          'updated_at': latest['created_at'],
+          'last_message_at': latest['created_at'],
+          'unread_count': 0,
+        });
+      } catch (error) {
+        debugPrint(
+          'Could not load message history for accepted friend $friendId: $error',
+        );
+      }
+    }
+    return conversations;
   }
 
   Future<void> _loadCachedConversations() async {
@@ -139,21 +196,54 @@ class _MessengerScreenState extends State<MessengerScreen> {
         _activeUsersError = null;
       });
     }
+    List<Map<String, dynamic>> users = [];
+    Object? activeUsersError;
     try {
-      final users = await widget.api.getActiveUsers();
-      if (!mounted) return;
-      setState(() {
-        _activeUsers = users;
-        _loadingActiveUsers = false;
-        _activeUsersError = null;
-      });
+      users = await widget.api.getActiveUsers();
     } catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _loadingActiveUsers = false;
-        _activeUsersError = error is ApiException ? error.message : '$error';
-      });
+      activeUsersError = error;
+      debugPrint(
+        'Active-user refresh failed; showing accepted friends: $error',
+      );
     }
+
+    List<Map<String, dynamic>> friends = [];
+    try {
+      friends = await widget.api.getFriends();
+    } catch (error) {
+      debugPrint('Could not load accepted friends for Active Now: $error');
+      activeUsersError ??= error;
+    }
+
+    final liveUsers = <String, Map<String, dynamic>>{
+      for (final user in users)
+        if (user['id'] != null) '${user['id']}': user,
+    };
+    final mergedUsers = <String, Map<String, dynamic>>{...liveUsers};
+    for (final friend in friends) {
+      final id = friend['id'];
+      if (id == null) continue;
+      final key = '$id';
+      mergedUsers.putIfAbsent(
+        key,
+        () => {
+          ...friend,
+          'is_online': activeUsersError == null
+              ? false
+              : friend['is_online'] == true,
+        },
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _activeUsers = mergedUsers.values.toList();
+      _loadingActiveUsers = false;
+      _activeUsersError = activeUsersError == null
+          ? null
+          : activeUsersError is ApiException
+          ? activeUsersError.message
+          : '$activeUsersError';
+    });
   }
 
   Future<void> _openConversation(Map<String, dynamic> friend) async {
@@ -226,6 +316,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
   Widget _buildConversationList() {
     if (_loading) return const Center(child: CircularProgressIndicator());
     if (_filteredConversations.isEmpty) {
+      if (_conversationError != null) {
+        return _SimpleError(
+          message: _conversationError!,
+          onRetry: _loadConversations,
+        );
+      }
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(28),
@@ -274,7 +370,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     if (_loadingActiveUsers) {
       return const Center(child: CircularProgressIndicator());
     }
-    if (_activeUsersError != null) {
+    if (_filteredActiveUsers.isEmpty && _activeUsersError != null) {
       return _SimpleError(
         message: _activeUsersError!,
         onRetry: _loadActiveUsers,
@@ -291,34 +387,62 @@ class _MessengerScreenState extends State<MessengerScreen> {
         ),
       );
     }
-    return ListView.separated(
-      itemCount: _filteredActiveUsers.length,
-      separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (context, index) {
-        final friend = _filteredActiveUsers[index];
-        return ListTile(
-          leading: InkWell(
-            customBorder: const CircleBorder(),
-            onTap: widget.onOpenProfile == null
-                ? null
-                : () => widget.onOpenProfile!(friend),
-            child: _OnlineAvatar(user: friend, baseUrl: widget.api.baseUrl),
+    return Column(
+      children: [
+        if (_activeUsersError != null)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Text(
+              'Live status is unavailable. Showing accepted connections.',
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
           ),
-          title: InkWell(
-            onTap: widget.onOpenProfile == null
-                ? null
-                : () => widget.onOpenProfile!(friend),
-            child: Text('${friend['full_name'] ?? 'Deng Link member'}'),
+        Expanded(
+          child: ListView.separated(
+            itemCount: _filteredActiveUsers.length,
+            separatorBuilder: (_, _) => const Divider(height: 1),
+            itemBuilder: (context, index) {
+              final friend = _filteredActiveUsers[index];
+              final isOnline = friend['is_online'] == true;
+              return ListTile(
+                leading: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: widget.onOpenProfile == null
+                      ? null
+                      : () => widget.onOpenProfile!(friend),
+                  child: _OnlineAvatar(
+                    user: friend,
+                    baseUrl: widget.api.baseUrl,
+                  ),
+                ),
+                title: InkWell(
+                  onTap: widget.onOpenProfile == null
+                      ? null
+                      : () => widget.onOpenProfile!(friend),
+                  child: Text('${friend['full_name'] ?? 'Deng Link member'}'),
+                ),
+                subtitle: Row(
+                  children: [
+                    Icon(
+                      Icons.circle,
+                      size: 9,
+                      color: isOnline ? Colors.green : Colors.grey,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(isOnline ? 'Online' : 'Offline'),
+                  ],
+                ),
+                trailing: IconButton(
+                  tooltip: 'Message connection',
+                  onPressed: () => _openConversation(friend),
+                  icon: const Icon(Icons.chat_bubble_outline),
+                ),
+                onTap: () => _openConversation(friend),
+              );
+            },
           ),
-          subtitle: const Text('Active now'),
-          trailing: IconButton(
-            tooltip: 'Message connection',
-            onPressed: () => _openConversation(friend),
-            icon: const Icon(Icons.chat_bubble_outline),
-          ),
-          onTap: () => _openConversation(friend),
-        );
-      },
+        ),
+      ],
     );
   }
 
@@ -949,20 +1073,27 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() => _startingCall = true);
     try {
       final call = await widget.api.startCall(_friendId, video: video);
+      final isOffline = call['status'] == 'offline';
       final callId = call['call_id']?.toString();
-      if (callId == null || callId.isEmpty) {
+      if (!isOffline && (callId == null || callId.isEmpty)) {
         throw const ApiException('The server did not create a call session.');
       }
       if (!mounted) return;
+      final name =
+          call['user_name']?.toString() ??
+          '${widget.friend['full_name'] ?? 'Friend'}';
       await Navigator.of(context).push<void>(
         MaterialPageRoute(
           builder: (context) => CallScreen(
             api: widget.api,
             otherUserId: _friendId,
-            otherUserName: '${widget.friend['full_name'] ?? 'Friend'}',
-            callId: callId,
+            otherUserName: name,
+            callId: isOffline ? '' : callId!,
             isVideo: video,
             isIncoming: false,
+            initialError: isOffline
+                ? '$name is offline or not connected to the internet'
+                : null,
           ),
         ),
       );

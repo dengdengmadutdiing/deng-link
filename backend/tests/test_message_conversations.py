@@ -506,11 +506,13 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
     assert [item["id"] for item in conversations] == [4, 2, 5]
     assert conversations[0]["last_message_preview"] == "Newest message"
     assert conversations[0]["peer_id"] == 4
+    assert conversations[0]["user_id"] == 4
     assert conversations[0]["peer_name"] == "Newest Recipient"
     assert conversations[0]["last_message"] == "Newest message"
     assert conversations[0]["updated_at"] == "2026-01-03T03:04:00"
     assert conversations[0]["unread_count"] == 3
     assert conversations[0]["peer_avatar"] is None
+    assert conversations[0]["avatar_url"] is None
     assert conversations[-1]["full_name"] == "Deng Link member"
     assert conversations[-1]["peer_id"] == 5
     assert conversations[-1]["peer_name"] == "Deng Link member"
@@ -520,6 +522,51 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
     assert conversations[-1]["last_message_at"] is None
     assert messages_response.status_code == 200, messages_response.text
     assert messages_response.json()["conversations"] == conversations
+
+
+def test_start_call_reports_offline_user_without_creating_call(monkeypatch):
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters):
+            assert "SELECT full_name FROM users" in query
+            assert parameters == (2,)
+
+        def fetchone(self):
+            return {"full_name": "Offline Friend"}
+
+    class Connection:
+        def cursor(self, *_):
+            return Cursor()
+
+    async def has_no_connections(_user_id):
+        return False
+
+    monkeypatch.setattr(main, "_require_message_user", lambda *_: None)
+    monkeypatch.setattr(main, "_require_friendship", lambda *_: None)
+    monkeypatch.setattr(
+        main.connection_manager,
+        "has_connections",
+        has_no_connections,
+    )
+    original_overrides = dict(main.app.dependency_overrides)
+    main.app.dependency_overrides[main.current_user_id] = lambda: 1
+    main.app.dependency_overrides[main.get_db] = lambda: Connection()
+    try:
+        response = TestClient(main.app).post(
+            "/calls/start",
+            json={"to_user_id": 2, "call_type": "audio"},
+        )
+    finally:
+        main.app.dependency_overrides.clear()
+        main.app.dependency_overrides.update(original_overrides)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "offline", "user_name": "Offline Friend"}
 
 
 def test_persisted_media_round_trips_through_database(monkeypatch):

@@ -2078,14 +2078,27 @@ async def _broadcast_call_signal(
     )
 
 
-@app.post("/calls/start", status_code=status.HTTP_201_CREATED)
-def start_call(
+@app.post("/calls/start", response_model=None)
+async def start_call(
     request: CallStartRequest,
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
-) -> dict[str, Any]:
+) -> dict[str, Any] | JSONResponse:
     _require_message_user(connection, user_id, request.to_user_id)
     _require_friendship(connection, user_id, request.to_user_id)
+    if not await connection_manager.has_connections(request.to_user_id):
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                "SELECT full_name FROM users WHERE id = %s",
+                (request.to_user_id,),
+            )
+            target = cursor.fetchone()
+        return JSONResponse(
+            content={
+                "status": "offline",
+                "user_name": str((target or {}).get("full_name") or "This person"),
+            }
+        )
     call_id = uuid4().hex
     try:
         with connection.cursor() as cursor:
@@ -2107,7 +2120,11 @@ def start_call(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to start this call. Please try again.",
         ) from exc
-    return {"call_id": call_id, "call_type": request.call_type}
+    return {
+        "call_id": call_id,
+        "call_type": request.call_type,
+        "status": "ringing",
+    }
 
 
 @app.get("/calls/incoming")
@@ -8138,10 +8155,16 @@ async def get_conversations(
         conversation["peer_id"] = conversation.get(
             "peer_id", conversation.get("id")
         )
+        conversation["user_id"] = conversation.get(
+            "user_id", conversation["peer_id"]
+        )
         conversation["peer_name"] = (
             str(conversation.get("full_name") or "Deng Link member")
         )
         conversation["peer_avatar"] = conversation.get("profile_photo")
+        conversation["avatar_url"] = conversation.get(
+            "avatar_url", conversation["peer_avatar"]
+        )
         conversation["last_message"] = (
             conversation.get("last_message_preview") or "Start a conversation"
         )

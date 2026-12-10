@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:just_audio/just_audio.dart';
 
 import '../services/api_service.dart';
 import '../widgets/responsive_app_frame.dart';
@@ -15,6 +16,7 @@ class CallScreen extends StatefulWidget {
     required this.callId,
     required this.isVideo,
     required this.isIncoming,
+    this.initialError,
     this.initialSignal,
     this.initialCandidates = const [],
     this.onSignalingReady,
@@ -27,6 +29,7 @@ class CallScreen extends StatefulWidget {
   final String callId;
   final bool isVideo;
   final bool isIncoming;
+  final String? initialError;
   final Map<String, dynamic>? initialSignal;
   final List<Map<String, dynamic>> initialCandidates;
   final VoidCallback? onSignalingReady;
@@ -37,6 +40,7 @@ class CallScreen extends StatefulWidget {
 
 class _CallScreenState extends State<CallScreen> {
   late final StreamSubscription<Map<String, dynamic>> _subscription;
+  final AudioPlayer _ringbackPlayer = AudioPlayer();
   final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
   final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
   final List<RTCIceCandidate> _pendingCandidates = [];
@@ -65,17 +69,18 @@ class _CallScreenState extends State<CallScreen> {
   void initState() {
     super.initState();
     _subscription = widget.api.events.listen(_handleEvent);
-    _lastSignalId =
-        int.tryParse('${widget.initialSignal?['signal_id']}') ?? 0;
+    if (widget.initialError != null) {
+      _ended = true;
+      _error = widget.initialError;
+      return;
+    }
+    _lastSignalId = int.tryParse('${widget.initialSignal?['signal_id']}') ?? 0;
     widget.onSignalingReady?.call();
-    _signalPollingTimer = Timer.periodic(
-      const Duration(seconds: 2),
-      (_) {
-        if (!widget.api.isWebSocketConnected) {
-          unawaited(_pollCallSignals());
-        }
-      },
-    );
+    _signalPollingTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (!widget.api.isWebSocketConnected) {
+        unawaited(_pollCallSignals());
+      }
+    });
     unawaited(_prepareCall());
   }
 
@@ -85,8 +90,13 @@ class _CallScreenState extends State<CallScreen> {
     _durationTimer?.cancel();
     _ringTimer?.cancel();
     _signalPollingTimer?.cancel();
-    unawaited(_releaseMedia(disposeRenderers: true));
+    unawaited(_disposeCallResources());
     super.dispose();
+  }
+
+  Future<void> _disposeCallResources() async {
+    await _releaseMedia(disposeRenderers: true);
+    await _ringbackPlayer.dispose();
   }
 
   Future<void> _prepareCall() async {
@@ -159,9 +169,6 @@ class _CallScreenState extends State<CallScreen> {
         await _acceptOffer(initialSignal);
       } else {
         await _createOffer();
-        _ringTimer = Timer(const Duration(seconds: 45), () {
-          unawaited(_finishUnansweredCall());
-        });
       }
       await _drainDeferredSignals();
     } catch (error) {
@@ -177,6 +184,21 @@ class _CallScreenState extends State<CallScreen> {
     final offer = await connection.createOffer();
     await connection.setLocalDescription(offer);
     _sendSignal('offer', sdp: offer.sdp);
+    _ringTimer = Timer(const Duration(seconds: 25), () {
+      unawaited(_finishUnansweredCall());
+    });
+    unawaited(_startRingback());
+  }
+
+  Future<void> _startRingback() async {
+    try {
+      await _ringbackPlayer.setAsset('assets/audio/ringback.wav');
+      await _ringbackPlayer.setLoopMode(LoopMode.one);
+      if (!mounted || _connected || _ended) return;
+      await _ringbackPlayer.play();
+    } on Object catch (error) {
+      debugPrint('Could not play call ringback tone: $error');
+    }
   }
 
   Future<void> _acceptOffer(Map<String, dynamic> signal) async {
@@ -222,7 +244,8 @@ class _CallScreenState extends State<CallScreen> {
         if (mounted) {
           setState(() {
             _ended = true;
-            _error = 'This person is unavailable right now.';
+            _error =
+                '${widget.otherUserName} is offline or not connected to the internet';
           });
         }
         return;
@@ -363,9 +386,7 @@ class _CallScreenState extends State<CallScreen> {
       );
     } on Object catch (error) {
       _showError(
-        error is ApiException
-            ? error.message
-            : 'Call signaling is temporarily unavailable. Please reconnect and try again.',
+        error is ApiException ? error.message : 'Call signaling is temporarily unavailable. Please reconnect and try again.',
       );
     }
   }
@@ -406,6 +427,7 @@ class _CallScreenState extends State<CallScreen> {
   void _handleConnectionState(RTCPeerConnectionState state) {
     if (state.toString().toLowerCase().contains('connected')) {
       _ringTimer?.cancel();
+      unawaited(_ringbackPlayer.stop());
       _startCallTimer();
     } else if (state.toString().toLowerCase().contains('failed')) {
       _showError(
@@ -427,6 +449,11 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   String get _status {
+    if (_error?.startsWith('No answer') == true) return 'No answer';
+    if (_error?.contains('is offline or not connected to the internet') ==
+        true) {
+      return 'Offline';
+    }
     if (_ended) return 'Call ended';
     if (_connected) {
       final minutes = _duration.inMinutes.toString().padLeft(2, '0');
@@ -474,6 +501,7 @@ class _CallScreenState extends State<CallScreen> {
   Future<void> _releaseMedia({bool disposeRenderers = false}) async {
     _ringTimer?.cancel();
     _durationTimer?.cancel();
+    await _ringbackPlayer.stop();
     final connection = _peerConnection;
     _peerConnection = null;
     await connection?.close();
