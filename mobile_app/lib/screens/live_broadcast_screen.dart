@@ -456,32 +456,60 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     if (recorder != null) await recorder.stop();
   }
 
+  Future<void> _stopLocalMedia() async {
+    final stream = _localStream;
+    _localStream = null;
+    if (_rendererReady) _renderer.srcObject = null;
+    if (stream == null) return;
+    for (final track in stream.getTracks()) {
+      track.stop();
+    }
+    await stream.dispose();
+  }
+
   Future<void> _endBroadcast() async {
     final broadcastId = _broadcastId;
     if (broadcastId == null || _isEnding) return;
     setState(() => _isEnding = true);
 
-    Uint8List? replay;
     String? replayWarning;
-    try {
-      replay = await _finishRecording();
-    } catch (error) {
+    final endRequest = widget.api.endLiveBroadcast(
+      broadcastId: broadcastId,
+      content:
+          'Live studio broadcast by '
+          '${widget.profile['full_name'] ?? 'a Deng Link member'} has ended.',
+    );
+    final replayRequest = _finishRecording().catchError((Object error) {
       replayWarning = 'The video replay could not be saved: $error';
-    }
-
+      return null;
+    });
     try {
-      await widget.api.endLiveBroadcast(
-        broadcastId: broadcastId,
-        content: replay == null
-            ? 'Live studio broadcast by '
-                  '${widget.profile['full_name'] ?? 'a Deng Link member'} has ended.'
-            : 'Live broadcast replay from '
+      await _stopLocalMedia();
+      final response = await endRequest;
+      final replay = await replayRequest;
+      if (replay != null) {
+        final post = response['post'];
+        final postId = post is Map<String, dynamic>
+            ? int.tryParse('${post['id']}')
+            : null;
+        if (postId == null) {
+          replayWarning =
+              'The live ended, but its replay could not be attached.';
+        } else {
+          try {
+            await widget.api.updatePost(
+              postId: postId,
+              content:
+                  'Live broadcast replay from '
                   '${widget.profile['full_name'] ?? 'a Deng Link member'}.',
-        replayBytes: replay,
-        replayName: replay == null
-            ? null
-            : (kIsWeb ? 'live_replay.webm' : 'live_replay.mp4'),
-      );
+              mediaBytes: replay,
+              mediaName: kIsWeb ? 'live_replay.webm' : 'live_replay.mp4',
+            );
+          } catch (error) {
+            replayWarning = 'The video replay could not be saved: $error';
+          }
+        }
+      }
       if (!mounted) return;
       _durationTimer?.cancel();
       setState(() {
@@ -492,16 +520,24 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
       await _closeViewerConnections();
       if (!mounted) return;
       _showMessage(
-        replay == null
+        replayWarning == null
             ? 'Live broadcast ended. A Link Stream update was saved.'
-            : 'Live ended. Your replay is now on Link Stream.',
+            : 'Live broadcast ended.',
       );
-      if (replayWarning != null) _showMessage(replayWarning);
+      if (replayWarning != null) _showMessage(replayWarning!);
       Navigator.of(context).pop();
     } catch (error) {
       if (!mounted) return;
-      setState(() => _isEnding = false);
+      _durationTimer?.cancel();
+      await _closeViewerConnections();
+      if (!mounted) return;
+      setState(() {
+        _isEnding = false;
+        _isLive = false;
+        _broadcastId = null;
+      });
       _showMessage(error is ApiException ? error.message : '$error');
+      Navigator.of(context).pop();
     }
   }
 

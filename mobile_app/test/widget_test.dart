@@ -8,6 +8,7 @@ import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:mobile_app/main.dart';
+import 'package:mobile_app/app_version.dart';
 import 'package:mobile_app/screens/auth_screen.dart';
 import 'package:mobile_app/screens/home_screen.dart';
 import 'package:mobile_app/screens/link_hub_screen.dart';
@@ -113,7 +114,10 @@ void main() {
               'latest_version': '1.0.1',
               'about_text': 'About Deng Link',
               'download_url': 'https://github.com/example/deng-link/releases',
+              'apk_url': 'https://github.com/example/deng-link/releases/latest/download/DengLink.apk',
               'release_notes': 'Improved messaging and photo uploads.',
+              'release_id': '123',
+              'published_at': '2026-06-01T12:00:00Z',
             }),
             200,
           );
@@ -122,11 +126,20 @@ void main() {
       }),
     );
 
+    expect(
+      await api.isUpdateAvailable(await api.getAppVersion(), currentAppVersion),
+      isTrue,
+    );
     await tester.pumpWidget(DengLinkApp(api: api));
     await tester.pumpAndSettle();
 
-    expect(find.text('Deng Link 1.0.1 is available'), findsOneWidget);
-    expect(find.text('Improved messaging and photo uploads.'), findsOneWidget);
+    expect(
+      find.text(
+        'Deng Link 1.0.1 is available.\n\n'
+        'Improved messaging and photo uploads.',
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Update Now'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -643,7 +656,8 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
-    expect(find.text('No messages yet.'), findsOneWidget);
+    expect(find.text('No messages yet.'), findsNothing);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
     expect(find.text('Unable to load conversations'), findsNothing);
 
     failedRefresh.complete(

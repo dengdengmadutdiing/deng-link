@@ -164,6 +164,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         unawaited(_showUpdatePrompt());
       });
+      WidgetsBinding.instance.scheduleFrame();
     } catch (error) {
       debugPrint('Deng Link update check is unavailable: $error');
     }
@@ -215,6 +216,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
 
   Future<void> _handleAuthenticated(Map<String, dynamic> profile) async {
     _startForegroundHeartbeat();
+    unawaited(_api.prefetchConversations());
     var language = _language;
     try {
       await _api.connectWebSocket(profile);

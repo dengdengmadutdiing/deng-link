@@ -53,11 +53,29 @@ def api_client(monkeypatch):
 def test_message_timestamp_serializes_database_strings_and_datetimes():
     timestamp = datetime(2026, 1, 2, 3, 4, tzinfo=timezone.utc)
 
-    assert main._serialize_message_timestamp(timestamp) == timestamp.isoformat()
+    assert main._serialize_message_timestamp(timestamp) == "2026-01-02T03:04:00Z"
     assert main._serialize_message_timestamp("2026-01-02 03:04:00") == (
-        "2026-01-02 03:04:00"
+        "2026-01-02T03:04:00Z"
     )
     assert main._serialize_message_timestamp(None) is None
+
+
+def test_json_response_normalizes_naive_and_offset_timestamps_to_utc_z():
+    normalized = main._normalize_timestamp_fields(
+        {
+            "created_at": "2026-01-02T03:04:00",
+            "updated_at": "2026-01-02T05:04:00+02:00",
+            "last_seen_at": datetime(2026, 1, 2, 3, 4),
+            "label": "unchanged",
+        }
+    )
+
+    assert normalized == {
+        "created_at": "2026-01-02T03:04:00Z",
+        "updated_at": "2026-01-02T03:04:00Z",
+        "last_seen_at": "2026-01-02T03:04:00Z",
+        "label": "unchanged",
+    }
 
 
 def test_name_change_cooldown_reports_remaining_days():
@@ -155,7 +173,45 @@ def test_latest_github_release_metadata_is_cached_for_60_seconds(monkeypatch):
     assert cached == first
     assert refreshed == first
     assert len(requests) == 2
-    assert requests[0][1] == 5
+    assert requests[0][1] == 3
+
+
+def test_app_version_uses_tidb_values_when_github_release_lookup_fails(monkeypatch):
+    def fail_github_lookup():
+        raise main.HTTPException(status_code=503, detail="Rate limited")
+
+    monkeypatch.setattr(main, "_latest_github_release", fail_github_lookup)
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, *_):
+            return None
+
+        def fetchone(self):
+            return {
+                "latest_version": "1.5.0",
+                "about_text": "About from TiDB",
+                "download_url": "https://example.test/old.apk",
+                "release_notes": "TiDB notes",
+            }
+
+    class Connection:
+        def cursor(self, *_):
+            return Cursor()
+
+    result = main.get_app_version(connection=Connection())
+
+    assert result["latest_version"] == "1.5.0"
+    assert result["about_text"] == "About from TiDB"
+    assert result["release_notes"] == "TiDB notes"
+    assert result["apk_url"] == main.DEFAULT_APP_DOWNLOAD_URL
+    assert result["release_id"] == ""
+    assert result["published_at"] == ""
 
 
 def test_heartbeat_updates_online_presence():
@@ -613,7 +669,7 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
     assert conversations[0]["user_id"] == 4
     assert conversations[0]["peer_name"] == "Newest Recipient"
     assert conversations[0]["last_message"] == "Newest message"
-    assert conversations[0]["updated_at"] == "2026-01-03T03:04:00"
+    assert conversations[0]["updated_at"] == "2026-01-03T03:04:00Z"
     assert conversations[0]["unread_count"] == 3
     assert conversations[0]["peer_avatar"] is None
     assert conversations[0]["avatar_url"] is None

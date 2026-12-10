@@ -108,6 +108,8 @@ void main() {
     expect(conversations.first['last_message'], 'Hello');
     expect(conversations.first['updated_at'], '2026-05-02T12:00:00');
     expect(conversations.first['unread_count'], 0);
+    final preferences = await SharedPreferences.getInstance();
+    expect(preferences.getString('cached_conversations_v1'), isNotNull);
 
     final restoredApi = ApiService(
       baseUrl: 'http://127.0.0.1:8000',
@@ -165,6 +167,8 @@ void main() {
           'download_url': 'https://github.com',
           'apk_url': 'https://github.com',
           'release_notes': 'Bug fixes and improvements.',
+          'release_id': '23',
+          'published_at': '2026-05-01T12:00:00Z',
         }),
         200,
       );
@@ -177,8 +181,35 @@ void main() {
       'download_url': 'https://github.com',
       'apk_url': 'https://github.com',
       'release_notes': 'Bug fixes and improvements.',
+      'release_id': '23',
+      'published_at': '2026-05-01T12:00:00Z',
     });
     await api.dispose();
+  });
+
+  test('uses the cached app version when the network is unavailable', () async {
+    final appInfo = {
+      'latest_version': '1.2.0',
+      'about_text': 'About Deng Link',
+      'download_url': 'https://github.com/example.apk',
+      'apk_url': 'https://github.com/example.apk',
+      'release_notes': 'Release notes',
+      'release_id': '42',
+      'published_at': '2026-06-01T00:00:00Z',
+    };
+    final onlineApi = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: MockClient((_) async => http.Response(jsonEncode(appInfo), 200)),
+    );
+    expect(await onlineApi.getAppVersion(), appInfo);
+    await onlineApi.dispose();
+
+    final offlineApi = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: MockClient((_) async => http.Response('Unavailable', 503)),
+    );
+    expect(await offlineApi.getAppVersion(), appInfo);
+    await offlineApi.dispose();
   });
 
   test('submits birthday requests with the uploaded ID attachment', () async {

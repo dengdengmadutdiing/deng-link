@@ -128,6 +128,41 @@ _github_release_cache_lock = threading.Lock()
 _github_release_cache: tuple[float, dict[str, str]] | None = None
 
 
+def _utc_timestamp_string(value: Any) -> Any:
+    if isinstance(value, datetime):
+        timestamp = value
+    elif isinstance(value, str):
+        try:
+            timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value
+    else:
+        return value
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _normalize_timestamp_fields(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: (
+                _utc_timestamp_string(item)
+                if key.endswith("_at")
+                else _normalize_timestamp_fields(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_normalize_timestamp_fields(item) for item in value]
+    return value
+
+
+class UTCJSONResponse(JSONResponse):
+    def render(self, content: Any) -> bytes:
+        return super().render(_normalize_timestamp_fields(content))
+
+
 def connect_to_mysql(database: str | None = DATABASE_NAME) -> pymysql.Connection:
     options: dict[str, Any] = {
         "host": os.getenv("DB_HOST", "127.0.0.1"),
@@ -263,6 +298,7 @@ def ensure_message_columns(cursor: Any) -> None:
         ("media_url", "VARCHAR(512) NULL"),
         ("message_type", "ENUM('text', 'voice', 'media') NOT NULL DEFAULT 'text'"),
         ("media_type", "VARCHAR(255) NULL"),
+        ("call_metadata", "JSON NULL"),
         ("created_at", "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP"),
         ("delivered_at", "DATETIME NULL DEFAULT NULL"),
         ("read_at", "DATETIME NULL DEFAULT NULL"),
@@ -387,6 +423,20 @@ def ensure_call_status_values(cursor: Any) -> None:
     )
 
 
+def ensure_call_timestamp_columns(cursor: Any) -> None:
+    cursor.execute("SHOW COLUMNS FROM `deng_link_calls`")
+    columns = {row[0] for row in cursor.fetchall()}
+    for column_name, definition in (
+        ("answered_at", "TIMESTAMP NULL DEFAULT NULL"),
+    ):
+        if column_name not in columns:
+            add_column_if_missing(
+                cursor,
+                "deng_link_calls",
+                column_name,
+                definition,
+            )
+            columns.add(column_name)
 def cleanup_demo_accounts(cursor: Any) -> None:
     migration_key = "remove_seeded_demo_accounts_v1"
     cursor.execute(
@@ -658,6 +708,7 @@ def initialize_database() -> None:
                                 'no_answer', 'ended')
                         NOT NULL DEFAULT 'calling',
                     incoming_notified_at DATETIME NULL DEFAULT NULL,
+                    answered_at TIMESTAMP NULL DEFAULT NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                         ON UPDATE CURRENT_TIMESTAMP,
@@ -670,6 +721,7 @@ def initialize_database() -> None:
                 """
             )
             ensure_call_status_values(cursor)
+            ensure_call_timestamp_columns(cursor)
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS deng_link_call_signals (
@@ -1270,7 +1322,12 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Deng Link API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(
+    title="Deng Link API",
+    version="1.0.0",
+    lifespan=lifespan,
+    default_response_class=UTCJSONResponse,
+)
 allowed_origins = [
     origin.strip()
     for origin in os.getenv("ALLOWED_ORIGINS", "*").split(",")
@@ -1867,9 +1924,14 @@ def _latest_github_release() -> dict[str, str]:
             },
         )
         try:
-            with urlopen(request, timeout=5) as response:
+            with urlopen(request, timeout=3) as response:
                 release = json.loads(response.read().decode("utf-8"))
-        except (OSError, TimeoutError, json.JSONDecodeError) as exc:
+        except (
+            OSError,
+            TimeoutError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+        ) as exc:
             logger.exception("Unable to load the latest GitHub release")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1921,13 +1983,22 @@ def get_app_version(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="App information has not been configured",
         )
-    release = _latest_github_release()
-    app_info["latest_version"] = release["latest_version"]
-    app_info["release_id"] = release["release_id"]
-    app_info["published_at"] = release["published_at"]
-    app_info["release_notes"] = (
-        release["release_notes"] or app_info.get("release_notes") or ""
-    )
+    release: dict[str, str] | None = None
+    try:
+        release = _latest_github_release()
+    except (HTTPException, OSError, TimeoutError, ValueError, TypeError) as exc:
+        logger.warning("GitHub release lookup failed; using TiDB app info: %s", exc)
+    if release is not None:
+        app_info["latest_version"] = release["latest_version"]
+        app_info["release_id"] = release.get("release_id", "")
+        app_info["published_at"] = release.get("published_at", "")
+        app_info["release_notes"] = (
+            release.get("release_notes") or app_info.get("release_notes") or ""
+        )
+    else:
+        app_info["release_id"] = ""
+        app_info["published_at"] = ""
+        app_info["release_notes"] = app_info.get("release_notes") or ""
     download_url = _configured_apk_url(app_info.get("download_url"))
     app_info["download_url"] = download_url
     app_info["apk_url"] = DEFAULT_APP_DOWNLOAD_URL
@@ -2135,7 +2206,8 @@ def _call_for_participant(
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT call_id, caller_id, recipient_id, call_type, status, expires_at
+            SELECT call_id, caller_id, recipient_id, call_type, status,
+                   expires_at, created_at, answered_at
             FROM deng_link_calls
             WHERE call_id = %s AND (caller_id = %s OR recipient_id = %s)
             """,
@@ -2148,6 +2220,75 @@ def _call_for_participant(
             detail="Call not found",
         )
     return call
+
+
+def _format_call_duration(seconds: int) -> str:
+    minutes, remaining_seconds = divmod(max(seconds, 0), 60)
+    if minutes:
+        return f"{minutes}m {remaining_seconds}s"
+    return f"{remaining_seconds}s"
+
+
+def _record_call_log(
+    cursor: Any,
+    call: dict[str, Any],
+    outcome: str,
+) -> int:
+    call_type = str(call["call_type"])
+    duration_seconds = 0
+    answered_at = call.get("answered_at")
+    if outcome == "completed" and isinstance(answered_at, datetime):
+        if answered_at.tzinfo is None:
+            answered_at = answered_at.replace(tzinfo=timezone.utc)
+        duration_seconds = max(
+            0,
+            int((datetime.now(timezone.utc) - answered_at).total_seconds()),
+        )
+        content = (
+            f"{call_type.title()} call · "
+            f"{_format_call_duration(duration_seconds)}"
+        )
+    elif outcome == "missed":
+        content = f"Missed {call_type} call"
+    else:
+        content = f"{call_type.title()} call cancelled"
+    metadata = {
+        "call_type": call_type,
+        "outcome": outcome,
+        "duration_seconds": duration_seconds,
+    }
+    cursor.execute(
+        """
+        INSERT INTO deng_link_messages
+            (sender_id, recipient_id, content, message_type, call_metadata)
+        VALUES (%s, %s, %s, 'text', %s)
+        """,
+        (
+            call["caller_id"],
+            call["recipient_id"],
+            content,
+            json.dumps(metadata),
+        ),
+    )
+    return int(cursor.lastrowid)
+
+
+async def _broadcast_call_log(
+    connection: pymysql.Connection,
+    message_id: int,
+    caller_id: int,
+    recipient_id: int,
+) -> None:
+    message = _message_record(connection, message_id)
+    if message is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Call ended but its Link Chat log could not be loaded",
+        )
+    await connection_manager.broadcast(
+        {"type": "message", "message": message},
+        recipient_id={caller_id, recipient_id},
+    )
 
 
 async def _user_is_online(
@@ -2177,6 +2318,7 @@ async def _refresh_call_state(
     call = _call_for_participant(connection, call_id, user_id)
     if call["status"] not in {"calling", "ringing"}:
         return call
+    call_log_id: int | None = None
     with connection.cursor() as cursor:
         cursor.execute(
             """
@@ -2188,7 +2330,15 @@ async def _refresh_call_state(
         )
         expired = cursor.rowcount > 0
     if expired:
+        with connection.cursor() as cursor:
+            call_log_id = _record_call_log(cursor, call, "missed")
         connection.commit()
+        await _broadcast_call_log(
+            connection,
+            call_log_id,
+            int(call["caller_id"]),
+            int(call["recipient_id"]),
+        )
         return _call_for_participant(connection, call_id, user_id)
 
     recipient_online = await _user_is_online(connection, int(call["recipient_id"]))
@@ -2197,11 +2347,13 @@ async def _refresh_call_state(
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                UPDATE deng_link_calls SET status = %s
+                UPDATE deng_link_calls
+                SET status = %s,
+                    expires_at = TIMESTAMPADD(SECOND, %s, NOW())
                 WHERE call_id = %s AND status IN ('calling', 'ringing')
                   AND expires_at > NOW()
                 """,
-                (expected_status, call_id),
+                (expected_status, 25 if expected_status == "ringing" else 8, call_id),
             )
         connection.commit()
     return _call_for_participant(connection, call_id, user_id)
@@ -2257,11 +2409,8 @@ async def start_call(
 ) -> dict[str, Any] | JSONResponse:
     _require_message_user(connection, user_id, request.to_user_id)
     _require_friendship(connection, user_id, request.to_user_id)
-    initial_status = (
-        "ringing"
-        if await _user_is_online(connection, request.to_user_id)
-        else "calling"
-    )
+    recipient_online = await _user_is_online(connection, request.to_user_id)
+    initial_status = "ringing" if recipient_online else "calling"
     call_id = uuid4().hex
     try:
         with connection.cursor() as cursor:
@@ -2271,7 +2420,7 @@ async def start_call(
                     (call_id, caller_id, recipient_id, call_type, status,
                      expires_at)
                 VALUES (%s, %s, %s, %s, %s,
-                        TIMESTAMPADD(SECOND, 25, NOW()))
+                        TIMESTAMPADD(SECOND, %s, NOW()))
                 """,
                 (
                     call_id,
@@ -2279,6 +2428,7 @@ async def start_call(
                     request.to_user_id,
                     request.call_type,
                     initial_status,
+                    25 if recipient_online else 8,
                 ),
             )
         connection.commit()
@@ -2293,6 +2443,7 @@ async def start_call(
         "call_id": call_id,
         "call_type": request.call_type,
         "status": initial_status,
+        "recipient_online": recipient_online,
     }
 
 
@@ -2516,12 +2667,15 @@ async def respond_to_call(
         if user_id == call["caller_id"]
         else call["caller_id"]
     )
+    call_log_id: int | None = None
     try:
         updated = False
         with connection.cursor() as cursor:
             cursor.execute(
                 f"""
-                UPDATE deng_link_calls SET status = %s
+                UPDATE deng_link_calls
+                SET status = %s
+                    {" , answered_at = NOW()" if action == "answer" else ""}
                 WHERE call_id = %s AND status IN ({allowed_status})
                   AND {expiry_condition}
                 """,
@@ -2529,6 +2683,12 @@ async def respond_to_call(
             )
             updated = cursor.rowcount > 0
             if updated:
+                if next_status in {"cancelled", "no_answer"}:
+                    call_log_id = _record_call_log(
+                        cursor,
+                        call,
+                        "missed" if next_status == "no_answer" else "cancelled",
+                    )
                 signal_id = _insert_call_signal(
                     cursor,
                     call_id,
@@ -2558,6 +2718,13 @@ async def respond_to_call(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to respond to this call",
         ) from exc
+    if call_log_id is not None:
+        await _broadcast_call_log(
+            connection,
+            call_log_id,
+            int(call["caller_id"]),
+            int(call["recipient_id"]),
+        )
     await _broadcast_call_signal(
         signal_id, call, user_id, recipient_id, signal_action, payload
     )
@@ -2583,6 +2750,7 @@ async def end_call(
         call["recipient_id"] if user_id == call["caller_id"] else call["caller_id"]
     )
     next_status = "ended" if call["status"] == "answered" else "cancelled"
+    call_log_id: int | None = None
     try:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -2609,6 +2777,11 @@ async def end_call(
                 request.action,
                 {},
             )
+            call_log_id = _record_call_log(
+                cursor,
+                call,
+                "completed" if next_status == "ended" else "cancelled",
+            )
         connection.commit()
     except pymysql.MySQLError as exc:
         connection.rollback()
@@ -2617,6 +2790,13 @@ async def end_call(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to end this call",
         ) from exc
+    if call_log_id is not None:
+        await _broadcast_call_log(
+            connection,
+            call_log_id,
+            int(call["caller_id"]),
+            int(call["recipient_id"]),
+        )
     await _broadcast_call_signal(
         signal_id, call, user_id, recipient_id, request.action, {}
     )
@@ -3658,7 +3838,7 @@ def export_account_data(
             (user_id, user_id),
         ),
     }
-    return JSONResponse(
+    return UTCJSONResponse(
         content=export,
         headers={
             "Content-Disposition": 'attachment; filename="deng-link-account-export.json"'
@@ -6879,7 +7059,7 @@ def get_shareable_profile(
             profile["dob"] = profile["dob"].isoformat()
         profile["profile_pic"] = profile.get("profile_photo")
         profile["avatar_url"] = profile.get("profile_photo")
-        return JSONResponse(content=profile)
+        return UTCJSONResponse(content=profile)
 
     name = html.escape(str(profile["full_name"]), quote=True)
     is_locked = bool(profile["profile_locked"])
@@ -8098,10 +8278,12 @@ def _is_missing_column_error(error: pymysql.MySQLError) -> bool:
 def _serialize_message_timestamp(value: Any) -> str | None:
     if value is None:
         return None
-    if isinstance(value, (date, datetime)):
+    if isinstance(value, datetime):
+        return _utc_timestamp_string(value)
+    if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, str):
-        return value
+        return _utc_timestamp_string(value)
     return str(value)
 
 
@@ -8114,6 +8296,16 @@ def _database_bool(value: Any) -> bool:
 def _serialize_message(message: dict[str, Any]) -> dict[str, Any]:
     for field in ("created_at", "delivered_at", "read_at", "expires_at"):
         message[field] = _serialize_message_timestamp(message.get(field))
+    metadata = message.get("call_metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except json.JSONDecodeError:
+            logger.warning("Ignoring malformed call metadata on message %s", message.get("id"))
+            metadata = None
+    if isinstance(metadata, dict):
+        message["call_metadata"] = metadata
+        message["message_type"] = "call_log"
     message["is_deleted_by_user"] = bool(message.get("is_deleted_by_user", False))
     message["unsent_after_window"] = bool(message.get("unsent_after_window", False))
     message["deleted_for_sender"] = bool(message.get("deleted_for_sender", False))
@@ -8134,7 +8326,8 @@ def _message_record(
             cursor.execute(
                 """
             SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                   m.message_type, m.media_type, m.created_at, m.delivered_at, m.read_at,
+                   m.message_type, m.media_type, m.call_metadata,
+                   m.created_at, m.delivered_at, m.read_at,
                    m.expires_at,
                    m.is_deleted_by_user, m.unsent_after_window,
                    m.deleted_for_sender, m.deleted_for_recipient,
@@ -8161,7 +8354,7 @@ def _message_record(
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
                        CASE WHEN m.media_url IS NULL THEN 'text' ELSE 'media' END
                            AS message_type,
-                       NULL AS media_type, m.created_at,
+                       NULL AS media_type, NULL AS call_metadata, m.created_at,
                        NULL AS delivered_at, NULL AS read_at, NULL AS expires_at,
                        FALSE AS is_deleted_by_user,
                        FALSE AS unsent_after_window,
@@ -9051,7 +9244,8 @@ async def _get_messages(
         (
             """
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                       m.message_type, m.media_type, m.created_at, m.delivered_at, m.read_at,
+                       m.message_type, m.media_type, m.call_metadata,
+                       m.created_at, m.delivered_at, m.read_at,
                        m.expires_at, m.is_deleted_by_user,
                        m.unsent_after_window, m.deleted_for_sender,
                        m.deleted_for_recipient,
@@ -9068,7 +9262,8 @@ async def _get_messages(
         (
             """
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                       m.message_type, m.media_type, m.created_at, NULL AS delivered_at,
+                       m.message_type, m.media_type, NULL AS call_metadata,
+                       m.created_at, NULL AS delivered_at,
                        NULL AS read_at, m.expires_at, m.is_deleted_by_user,
                        m.unsent_after_window, m.deleted_for_sender,
                        m.deleted_for_recipient,
@@ -9087,7 +9282,7 @@ async def _get_messages(
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
                        CASE WHEN m.media_url IS NULL THEN 'text' ELSE 'media' END
                            AS message_type,
-                       NULL AS media_type, m.created_at,
+                       NULL AS media_type, NULL AS call_metadata, m.created_at,
                        NULL AS delivered_at, NULL AS read_at, NULL AS expires_at,
                        FALSE AS is_deleted_by_user,
                        FALSE AS unsent_after_window,

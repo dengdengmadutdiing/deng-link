@@ -97,6 +97,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _handleEvent(event);
     }
     if (widget.api.isAuthenticated) {
+      unawaited(widget.api.prefetchConversations());
       _isLoadingFeed = true;
       unawaited(_loadInitialContent());
       _isLoadingFriends = true;
@@ -716,6 +717,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _publishPost() async {
+    if (_isPosting) return;
     final content = _postController.text.trim();
     final postType = _selectedPostType;
     if (content.isEmpty && _selectedMedia == null) {
@@ -724,7 +726,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     setState(() => _isPosting = true);
     try {
-      final post = await widget.api.createPost(
+      final createdPost = await widget.api.createPost(
         content: content,
         headline: _headlineController.text.trim(),
         postType: postType,
@@ -738,7 +740,7 @@ class _HomeScreenState extends State<HomeScreen> {
       );
       if (!mounted) return;
       setState(() {
-        _upsertPost(post);
+        _upsertPost(createdPost);
         _postController.clear();
         _headlineController.clear();
         _selectedMedia = null;
@@ -754,8 +756,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _ => 'Shared on Link Stream.',
       };
       _showMessage(label);
-      Navigator.of(context).pop();
-      Navigator.of(context).pop();
+      Navigator.of(context).pop(createdPost);
     } catch (error) {
       if (mounted) {
         _showMessage(error is ApiException ? error.message : '$error');
@@ -1379,7 +1380,7 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       _isPosting = false;
     });
-    await Navigator.of(context).push<void>(
+    final createdPost = await Navigator.of(context).push<Map<String, dynamic>>(
       MaterialPageRoute(
         builder: (sheetContext) => StatefulBuilder(
           builder: (context, setSheetState) => Padding(
@@ -1399,16 +1400,31 @@ class _HomeScreenState extends State<HomeScreen> {
                     onPressed: _isPosting
                         ? null
                         : () {
-                            setSheetState(() => _isPosting = true);
+                            final request = _publishPost();
+                            setSheetState(() {});
                             unawaited(
-                              _publishPost().whenComplete(() {
+                              request.whenComplete(() {
                                 if (sheetContext.mounted) {
                                   setSheetState(() {});
                                 }
                               }),
                             );
                           },
-                    child: Text(_isPosting ? 'Publishing…' : 'Publish'),
+                    child: _isPosting
+                        ? const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox.square(
+                                dimension: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              ),
+                              SizedBox(width: 8),
+                              Text('Posting...'),
+                            ],
+                          )
+                        : const Text('Publish'),
                   ),
                 ],
               ),
@@ -1486,9 +1502,10 @@ class _HomeScreenState extends State<HomeScreen> {
                         setSheetState(() {});
                       },
                       onPost: () {
-                        setSheetState(() => _isPosting = true);
+                        final request = _publishPost();
+                        setSheetState(() {});
                         unawaited(
-                          _publishPost().whenComplete(() {
+                          request.whenComplete(() {
                             if (sheetContext.mounted) setSheetState(() {});
                           }),
                         );
@@ -1502,6 +1519,9 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
     );
+    if (createdPost != null && mounted) {
+      setState(() => _upsertPost(createdPost));
+    }
     if (mounted) {
       setState(() {
         _postController.clear();
@@ -3222,9 +3242,16 @@ class _ComposerCard extends StatelessWidget {
                 FilledButton(
                   onPressed: isPosting ? null : onPost,
                   child: isPosting
-                      ? const SizedBox.square(
-                          dimension: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                      ? const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox.square(
+                              dimension: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            SizedBox(width: 8),
+                            Text('Posting...'),
+                          ],
                         )
                       : const Text('Publish'),
                 ),

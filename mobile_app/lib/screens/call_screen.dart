@@ -64,6 +64,7 @@ class _CallScreenState extends State<CallScreen> {
   bool _speaker = false;
   bool _cameraEnabled = true;
   bool _ended = false;
+  bool _ringbackDisposed = false;
   int _lastSignalId = 0;
   int _toneGeneration = 0;
   String _callStatus = 'ringing';
@@ -109,6 +110,12 @@ class _CallScreenState extends State<CallScreen> {
 
   Future<void> _disposeCallResources() async {
     await _releaseMedia(disposeRenderers: true);
+    await _disposeRingbackPlayer();
+  }
+
+  Future<void> _disposeRingbackPlayer() async {
+    if (_ringbackDisposed) return;
+    _ringbackDisposed = true;
     await _ringbackPlayer.dispose();
   }
 
@@ -138,6 +145,15 @@ class _CallScreenState extends State<CallScreen> {
       }
       _localStream = stream;
       if (widget.isVideo) _localRenderer.srcObject = stream;
+      for (final track in stream.getAudioTracks()) {
+        track.enabled = true;
+      }
+      if (!kIsWeb &&
+          (defaultTargetPlatform == TargetPlatform.android ||
+              defaultTargetPlatform == TargetPlatform.iOS)) {
+        await Helper.setSpeakerphoneOn(true);
+        _speaker = true;
+      }
 
       final connection = await createPeerConnection({
         'iceServers': await widget.api.getRtcIceServers(),
@@ -153,7 +169,7 @@ class _CallScreenState extends State<CallScreen> {
       }
       _peerConnection = connection;
       for (final track in stream.getTracks()) {
-        connection.addTrack(track, stream);
+        await connection.addTrack(track, stream);
       }
       connection.onIceCandidate = _sendIceCandidate;
       connection.onTrack = _handleRemoteTrack;
@@ -210,9 +226,9 @@ class _CallScreenState extends State<CallScreen> {
     final generation = ++_toneGeneration;
     try {
       if (tone == _playingTone && _ringbackPlayer.playing) return;
-      await _ringbackPlayer.stop();
+      if (!_ringbackDisposed) await _ringbackPlayer.stop();
       _playingTone = null;
-      if (tone == null) return;
+      if (tone == null || _ringbackDisposed) return;
       await _ringbackPlayer.setAsset(tone);
       if (!mounted || generation != _toneGeneration || _ended || _connected) {
         return;
@@ -249,7 +265,11 @@ class _CallScreenState extends State<CallScreen> {
           await _finishWithStatus('Call cancelled');
           break;
         case 'no_answer':
-          await _finishWithStatus('Call not answered');
+          await _finishWithStatus(
+            _callStatus == 'calling'
+                ? 'User is not online'
+                : 'Call not answered',
+          );
           break;
       }
     } on Object catch (error) {
@@ -262,11 +282,16 @@ class _CallScreenState extends State<CallScreen> {
     _ended = true;
     _callStatusPollingTimer?.cancel();
     await _releaseMedia();
+    await _disposeRingbackPlayer();
     if (mounted) {
       setState(() {
         _ended = true;
         _error = message;
-        _callStatus = message == 'Call cancelled' ? 'cancelled' : 'no_answer';
+        _callStatus = switch (message) {
+          'Call cancelled' => 'cancelled',
+          'Call not answered' || 'User is not online' => 'no_answer',
+          _ => 'ended',
+        };
       });
     }
   }
@@ -309,7 +334,7 @@ class _CallScreenState extends State<CallScreen> {
         if (signalId > _lastSignalId) _lastSignalId = signalId;
       }
       if (event['action'] == 'unavailable') {
-        await _finishWithStatus('Call cancelled');
+        await _finishWithStatus('User is not online');
         return;
       }
       if (event['action'] == 'reject' || event['action'] == 'busy') {
@@ -476,7 +501,7 @@ class _CallScreenState extends State<CallScreen> {
 
   void _handleConnectionState(RTCPeerConnectionState state) {
     if (state.toString().toLowerCase().contains('connected')) {
-      unawaited(_ringbackPlayer.stop());
+      if (!_ringbackDisposed) unawaited(_ringbackPlayer.stop());
       _callStatusPollingTimer?.cancel();
       _startCallTimer();
     } else if (state.toString().toLowerCase().contains('failed')) {
@@ -503,7 +528,9 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   String get _status {
-    if (_error == 'Call not answered' || _error == 'Call cancelled') {
+    if (_error == 'Call not answered' ||
+        _error == 'Call cancelled' ||
+        _error == 'User is not online') {
       return _error!;
     }
     if (_ended) return 'Call ended';
@@ -546,8 +573,26 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   Future<void> _closeCall() async {
-    if (!_ended) {
-      _sendSignal(widget.isIncoming && !_connected ? 'reject' : 'hangup');
+    final endRequest = _ended
+        ? null
+        : widget.api.endCall(
+            widget.callId,
+            action: widget.isIncoming && !_connected ? 'reject' : 'hangup',
+          );
+    _ended = true;
+    _callStatusPollingTimer?.cancel();
+    await _releaseMedia(disposeRenderers: true);
+    await _disposeRingbackPlayer();
+    if (endRequest != null) {
+      try {
+        await endRequest;
+      } on Object catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not end the call: $error')),
+          );
+        }
+      }
     }
     if (mounted) Navigator.pop(context);
   }
@@ -555,7 +600,7 @@ class _CallScreenState extends State<CallScreen> {
   Future<void> _releaseMedia({bool disposeRenderers = false}) async {
     _callStatusPollingTimer?.cancel();
     _durationTimer?.cancel();
-    await _ringbackPlayer.stop();
+    if (!_ringbackDisposed) await _ringbackPlayer.stop();
     final connection = _peerConnection;
     _peerConnection = null;
     await connection?.close();
@@ -569,6 +614,12 @@ class _CallScreenState extends State<CallScreen> {
     if (_remoteRendererInitialized &&
         _remoteRenderer.srcObject == remoteStream) {
       _remoteRenderer.srcObject = null;
+    }
+    for (final track in localStream?.getTracks() ?? <MediaStreamTrack>[]) {
+      track.stop();
+    }
+    for (final track in remoteStream?.getTracks() ?? <MediaStreamTrack>[]) {
+      track.stop();
     }
     await localStream?.dispose();
     await remoteStream?.dispose();

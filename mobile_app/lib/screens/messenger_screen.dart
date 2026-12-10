@@ -38,6 +38,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   List<Map<String, dynamic>> _conversations = [];
   List<Map<String, dynamic>> _activeUsers = [];
   bool _loading = true;
+  bool _refreshing = false;
   bool _loadingActiveUsers = true;
   bool _hasLoadedConversations = false;
   String? _conversationError;
@@ -46,6 +47,11 @@ class _MessengerScreenState extends State<MessengerScreen> {
   @override
   void initState() {
     super.initState();
+    _conversations = widget.api.cachedConversations
+        .map((conversation) => Map<String, dynamic>.of(conversation))
+        .toList();
+    _loading = _conversations.isEmpty;
+    _refreshing = true;
     _eventSubscription = widget.api.events.listen(_handleEvent);
     unawaited(_loadCachedConversations());
     unawaited(_loadConversations());
@@ -101,12 +107,11 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _loadConversations() async {
+    if (mounted) setState(() => _refreshing = true);
     List<Map<String, dynamic>> conversations = [];
-    Object? loadError;
     try {
       conversations = await widget.api.getConversations();
     } catch (error) {
-      loadError = error;
       debugPrint('Conversation refresh failed; loading friend history: $error');
     }
 
@@ -118,19 +123,18 @@ class _MessengerScreenState extends State<MessengerScreen> {
         debugPrint(
           'Could not load accepted-friend conversation history: $error',
         );
-        loadError ??= error;
       }
     }
 
     if (!mounted) return;
+    if (conversations.isEmpty && _conversations.isNotEmpty) {
+      conversations = _conversations;
+    }
     setState(() {
       _conversations = conversations;
-      _conversationError = conversations.isEmpty && loadError != null
-          ? loadError is ApiException
-                ? loadError.message
-                : '$loadError'
-          : null;
+      _conversationError = null;
       _loading = false;
+      _refreshing = false;
       _hasLoadedConversations = true;
     });
   }
@@ -181,8 +185,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
       final conversations = await widget.api.getCachedConversations();
       if (!mounted || _hasLoadedConversations) return;
       setState(() {
-        _conversations = conversations;
-        _loading = false;
+        if (_conversations.isEmpty) _conversations = conversations;
+        if (conversations.isNotEmpty) _loading = false;
       });
     } on Object catch (error) {
       debugPrint('Could not load cached conversations: $error');
@@ -280,6 +284,11 @@ class _MessengerScreenState extends State<MessengerScreen> {
           ),
           body: Column(
             children: [
+              if (_refreshing)
+                const LinearProgressIndicator(
+                  minHeight: 2,
+                  backgroundColor: Colors.transparent,
+                ),
               Padding(
                 padding: const EdgeInsets.all(14),
                 child: TextField(
@@ -314,7 +323,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Widget _buildConversationList() {
-    if (_loading) return const Center(child: CircularProgressIndicator());
+    if (_loading && !_hasLoadedConversations) {
+      return const Center(child: CircularProgressIndicator());
+    }
     if (_filteredConversations.isEmpty) {
       if (_conversationError != null) {
         return _SimpleError(
@@ -1232,6 +1243,16 @@ class _ChatScreenState extends State<ChatScreen> {
                           message: message,
                           isMine: mine,
                           baseUrl: widget.api.baseUrl,
+                          onCallBack: message['call_metadata'] is Map
+                              ? () => unawaited(
+                                  _startCall(
+                                    video:
+                                        (message['call_metadata']
+                                            as Map)['call_type'] ==
+                                        'video',
+                                  ),
+                                )
+                              : null,
                           onOptions: () =>
                               unawaited(_showMessageOptions(message)),
                         );
@@ -1323,12 +1344,14 @@ class _MessageBubble extends StatelessWidget {
     required this.message,
     required this.isMine,
     required this.baseUrl,
+    required this.onCallBack,
     required this.onOptions,
   });
 
   final Map<String, dynamic> message;
   final bool isMine;
   final String baseUrl;
+  final VoidCallback? onCallBack;
   final VoidCallback onOptions;
 
   @override
@@ -1340,6 +1363,10 @@ class _MessageBubble extends StatelessWidget {
         : dengLinkStickerFromMessage('${message['content'] ?? ''}');
     final isMediaMessage =
         message['message_type'] == 'media' && message['media_url'] is String;
+    final isCallLog = message['message_type'] == 'call_log';
+    final callMetadata = message['call_metadata'];
+    final isVideoCall =
+        callMetadata is Map && callMetadata['call_type'] == 'video';
     final mediaUrl = isMediaMessage
         ? _mediaUrl(baseUrl, '${message['media_url']}')
         : null;
@@ -1383,6 +1410,50 @@ class _MessageBubble extends StatelessWidget {
                         url: mediaUrl,
                         mediaType: '${message['media_type'] ?? ''}',
                         fileName: '${message['content'] ?? 'File'}',
+                      )
+                    else if (isCallLog)
+                      InkWell(
+                        onTap: onCallBack,
+                        borderRadius: BorderRadius.circular(8),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              isVideoCall
+                                  ? Icons.videocam_outlined
+                                  : Icons.call_outlined,
+                              color: isMine
+                                  ? Colors.white
+                                  : colorScheme.primary,
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                '${message['content'] ?? 'Call'}',
+                                style: TextStyle(
+                                  color: isMine ? Colors.white : null,
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Call back',
+                              onPressed: onCallBack,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 36,
+                                minHeight: 36,
+                              ),
+                              icon: Icon(
+                                isVideoCall
+                                    ? Icons.video_call_outlined
+                                    : Icons.phone_callback_outlined,
+                                color: isMine
+                                    ? Colors.white
+                                    : colorScheme.onSurface,
+                              ),
+                            ),
+                          ],
+                        ),
                       )
                     else
                       Row(
@@ -1548,11 +1619,8 @@ class _MessageTimestamp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final createdAt = DateTime.tryParse('${message['created_at']}')?.toLocal();
-    final time = createdAt == null
-        ? ''
-        : '${createdAt.hour.toString().padLeft(2, '0')}:'
-              '${createdAt.minute.toString().padLeft(2, '0')}';
+    final createdAt = _parseUtcTimestamp(message['created_at']);
+    final time = createdAt == null ? '' : _messageTimeAgo(createdAt);
     final read = message['read_at'] != null;
     final delivered = message['delivered_at'] != null;
     final receipt = read
@@ -1588,6 +1656,26 @@ class _MessageTimestamp extends StatelessWidget {
       ],
     );
   }
+}
+
+DateTime? _parseUtcTimestamp(dynamic value) {
+  final timestamp = '$value'.trim();
+  if (timestamp.isEmpty || timestamp == 'null') return null;
+  final hasTimezone = RegExp(
+    r'(Z|[+-]\d{2}:\d{2})$',
+    caseSensitive: false,
+  ).hasMatch(timestamp);
+  return DateTime.tryParse(hasTimezone ? timestamp : '${timestamp}Z')?.toUtc();
+}
+
+String _messageTimeAgo(DateTime createdAt) {
+  final elapsed = DateTime.now().toUtc().difference(createdAt);
+  if (elapsed.inSeconds < 60) return 'Just now';
+  if (elapsed.inMinutes < 60) return '${elapsed.inMinutes}m';
+  if (elapsed.inHours < 24) return '${elapsed.inHours}h';
+  if (elapsed.inDays < 7) return '${elapsed.inDays}d';
+  final local = createdAt.toLocal();
+  return '${local.month}/${local.day}/${local.year}';
 }
 
 class _StickerMessageCard extends StatelessWidget {
