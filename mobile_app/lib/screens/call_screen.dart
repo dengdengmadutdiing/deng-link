@@ -16,6 +16,7 @@ class CallScreen extends StatefulWidget {
     required this.callId,
     required this.isVideo,
     required this.isIncoming,
+    this.initialStatus = 'ringing',
     this.initialError,
     this.initialSignal,
     this.initialCandidates = const [],
@@ -29,6 +30,7 @@ class CallScreen extends StatefulWidget {
   final String callId;
   final bool isVideo;
   final bool isIncoming;
+  final String initialStatus;
   final String? initialError;
   final Map<String, dynamic>? initialSignal;
   final List<Map<String, dynamic>> initialCandidates;
@@ -48,7 +50,7 @@ class _CallScreenState extends State<CallScreen> {
   final Set<String> _candidateKeys = {};
   final Set<int> _handledSignalIds = {};
   Timer? _durationTimer;
-  Timer? _ringTimer;
+  Timer? _callStatusPollingTimer;
   Timer? _signalPollingTimer;
   RTCPeerConnection? _peerConnection;
   MediaStream? _localStream;
@@ -63,12 +65,16 @@ class _CallScreenState extends State<CallScreen> {
   bool _cameraEnabled = true;
   bool _ended = false;
   int _lastSignalId = 0;
+  int _toneGeneration = 0;
+  String _callStatus = 'ringing';
+  String? _playingTone;
   String? _error;
 
   @override
   void initState() {
     super.initState();
     _subscription = widget.api.events.listen(_handleEvent);
+    _callStatus = widget.initialStatus;
     if (widget.initialError != null) {
       _ended = true;
       _error = widget.initialError;
@@ -81,6 +87,13 @@ class _CallScreenState extends State<CallScreen> {
         unawaited(_pollCallSignals());
       }
     });
+    if (!widget.isIncoming) {
+      _callStatusPollingTimer = Timer.periodic(
+        const Duration(seconds: 1),
+        (_) => unawaited(_pollCallStatus()),
+      );
+      unawaited(_updateCallTone());
+    }
     unawaited(_prepareCall());
   }
 
@@ -88,7 +101,7 @@ class _CallScreenState extends State<CallScreen> {
   void dispose() {
     _subscription.cancel();
     _durationTimer?.cancel();
-    _ringTimer?.cancel();
+    _callStatusPollingTimer?.cancel();
     _signalPollingTimer?.cancel();
     unawaited(_disposeCallResources());
     super.dispose();
@@ -184,20 +197,77 @@ class _CallScreenState extends State<CallScreen> {
     final offer = await connection.createOffer();
     await connection.setLocalDescription(offer);
     _sendSignal('offer', sdp: offer.sdp);
-    _ringTimer = Timer(const Duration(seconds: 25), () {
-      unawaited(_finishUnansweredCall());
-    });
-    unawaited(_startRingback());
   }
 
-  Future<void> _startRingback() async {
+  Future<void> _updateCallTone() async {
+    final tone = !widget.isIncoming && !_connected && !_ended
+        ? switch (_callStatus) {
+            'calling' => 'assets/audio/dialtone.wav',
+            'ringing' => 'assets/audio/ringback.wav',
+            _ => null,
+          }
+        : null;
+    final generation = ++_toneGeneration;
     try {
-      await _ringbackPlayer.setAsset('assets/audio/ringback.wav');
+      if (tone == _playingTone && _ringbackPlayer.playing) return;
+      await _ringbackPlayer.stop();
+      _playingTone = null;
+      if (tone == null) return;
+      await _ringbackPlayer.setAsset(tone);
+      if (!mounted || generation != _toneGeneration || _ended || _connected) {
+        return;
+      }
       await _ringbackPlayer.setLoopMode(LoopMode.one);
-      if (!mounted || _connected || _ended) return;
+      _playingTone = tone;
       await _ringbackPlayer.play();
     } on Object catch (error) {
-      debugPrint('Could not play call ringback tone: $error');
+      debugPrint('Could not play call status tone: $error');
+    }
+  }
+
+  Future<void> _pollCallStatus() async {
+    if (_ended || _connected) return;
+    try {
+      final response = await widget.api.getCallStatus(widget.callId);
+      final status = response['status'];
+      if (!mounted || status is! String) return;
+      switch (status) {
+        case 'calling':
+        case 'ringing':
+          if (_callStatus != status) {
+            setState(() => _callStatus = status);
+            unawaited(_updateCallTone());
+          }
+          break;
+        case 'answered':
+          if (_callStatus != status) {
+            setState(() => _callStatus = status);
+            unawaited(_updateCallTone());
+          }
+          break;
+        case 'cancelled':
+          await _finishWithStatus('Call cancelled');
+          break;
+        case 'no_answer':
+          await _finishWithStatus('Call not answered');
+          break;
+      }
+    } on Object catch (error) {
+      debugPrint('Call status refresh failed: $error');
+    }
+  }
+
+  Future<void> _finishWithStatus(String message) async {
+    if (_ended) return;
+    _ended = true;
+    _callStatusPollingTimer?.cancel();
+    await _releaseMedia();
+    if (mounted) {
+      setState(() {
+        _ended = true;
+        _error = message;
+        _callStatus = message == 'Call cancelled' ? 'cancelled' : 'no_answer';
+      });
     }
   }
 
@@ -239,23 +309,16 @@ class _CallScreenState extends State<CallScreen> {
         if (signalId > _lastSignalId) _lastSignalId = signalId;
       }
       if (event['action'] == 'unavailable') {
-        _ringTimer?.cancel();
-        await _releaseMedia();
-        if (mounted) {
-          setState(() {
-            _ended = true;
-            _error =
-                '${widget.otherUserName} is offline or not connected to the internet';
-          });
-        }
+        await _finishWithStatus('Call cancelled');
         return;
       }
-      if (event['action'] == 'reject' ||
-          event['action'] == 'busy' ||
-          event['action'] == 'hangup') {
-        _ringTimer?.cancel();
-        await _releaseMedia();
-        if (mounted) setState(() => _ended = true);
+      if (event['action'] == 'reject' || event['action'] == 'busy') {
+        await _finishWithStatus('Call cancelled');
+        return;
+      }
+      if (event['action'] == 'hangup') {
+        await _pollCallStatus();
+        if (!_ended) await _finishWithStatus('Call ended');
         return;
       }
       if (event['action'] == 'ice_candidate') {
@@ -391,19 +454,6 @@ class _CallScreenState extends State<CallScreen> {
     }
   }
 
-  Future<void> _finishUnansweredCall() async {
-    if (_connected || _ended || !mounted) return;
-    _ended = true;
-    _sendSignal('hangup');
-    await _releaseMedia();
-    if (mounted) {
-      setState(() {
-        _ended = true;
-        _error = 'No answer. Please try calling again.';
-      });
-    }
-  }
-
   Future<void> _applyPendingCandidates() async {
     final connection = _peerConnection;
     if (connection == null) return;
@@ -426,8 +476,8 @@ class _CallScreenState extends State<CallScreen> {
 
   void _handleConnectionState(RTCPeerConnectionState state) {
     if (state.toString().toLowerCase().contains('connected')) {
-      _ringTimer?.cancel();
       unawaited(_ringbackPlayer.stop());
+      _callStatusPollingTimer?.cancel();
       _startCallTimer();
     } else if (state.toString().toLowerCase().contains('failed')) {
       _showError(
@@ -438,7 +488,11 @@ class _CallScreenState extends State<CallScreen> {
 
   void _startCallTimer() {
     if (_connected || !mounted) return;
-    setState(() => _connected = true);
+    setState(() {
+      _connected = true;
+      _callStatus = 'answered';
+    });
+    unawaited(_updateCallTone());
     _durationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() => _duration += const Duration(seconds: 1));
     });
@@ -449,10 +503,8 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   String get _status {
-    if (_error?.startsWith('No answer') == true) return 'No answer';
-    if (_error?.contains('is offline or not connected to the internet') ==
-        true) {
-      return 'Offline';
+    if (_error == 'Call not answered' || _error == 'Call cancelled') {
+      return _error!;
     }
     if (_ended) return 'Call ended';
     if (_connected) {
@@ -460,6 +512,8 @@ class _CallScreenState extends State<CallScreen> {
       final seconds = (_duration.inSeconds % 60).toString().padLeft(2, '0');
       return '$minutes:$seconds';
     }
+    if (_callStatus == 'calling') return 'Calling...';
+    if (_callStatus == 'ringing') return 'Ringing...';
     return widget.isIncoming ? 'Connecting...' : 'Calling...';
   }
 
@@ -499,7 +553,7 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   Future<void> _releaseMedia({bool disposeRenderers = false}) async {
-    _ringTimer?.cancel();
+    _callStatusPollingTimer?.cancel();
     _durationTimer?.cancel();
     await _ringbackPlayer.stop();
     final connection = _peerConnection;

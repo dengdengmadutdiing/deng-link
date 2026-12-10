@@ -370,19 +370,30 @@ class _MessengerScreenState extends State<MessengerScreen> {
     if (_loadingActiveUsers) {
       return const Center(child: CircularProgressIndicator());
     }
-    if (_filteredActiveUsers.isEmpty && _activeUsersError != null) {
-      return _SimpleError(
-        message: _activeUsersError!,
-        onRetry: _loadActiveUsers,
-      );
-    }
     if (_filteredActiveUsers.isEmpty) {
-      return const Center(
+      return Center(
         child: Padding(
-          padding: EdgeInsets.all(28),
-          child: Text(
-            'No connections are active right now.',
-            textAlign: TextAlign.center,
+          padding: const EdgeInsets.all(28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'No connections online right now',
+                textAlign: TextAlign.center,
+              ),
+              if (_activeUsersError != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _activeUsersError!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+                TextButton(
+                  onPressed: _loadActiveUsers,
+                  child: const Text('Retry'),
+                ),
+              ],
+            ],
           ),
         ),
       );
@@ -460,8 +471,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
   List<Map<String, dynamic>> get _filteredActiveUsers {
     final query = _searchController.text.trim().toLowerCase();
     return _activeUsers.where((friend) {
-      return query.isEmpty ||
-          '${friend['full_name'] ?? ''}'.toLowerCase().contains(query);
+      return friend['is_online'] == true &&
+          (query.isEmpty ||
+              '${friend['full_name'] ?? ''}'.toLowerCase().contains(query));
     }).toList();
   }
 }
@@ -1073,9 +1085,8 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() => _startingCall = true);
     try {
       final call = await widget.api.startCall(_friendId, video: video);
-      final isOffline = call['status'] == 'offline';
       final callId = call['call_id']?.toString();
-      if (!isOffline && (callId == null || callId.isEmpty)) {
+      if (callId == null || callId.isEmpty) {
         throw const ApiException('The server did not create a call session.');
       }
       if (!mounted) return;
@@ -1088,12 +1099,10 @@ class _ChatScreenState extends State<ChatScreen> {
             api: widget.api,
             otherUserId: _friendId,
             otherUserName: name,
-            callId: isOffline ? '' : callId!,
+            callId: callId,
             isVideo: video,
             isIncoming: false,
-            initialError: isOffline
-                ? '$name is offline or not connected to the internet'
-                : null,
+            initialStatus: call['status']?.toString() ?? 'calling',
           ),
         ),
       );

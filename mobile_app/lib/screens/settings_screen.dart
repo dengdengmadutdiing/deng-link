@@ -777,30 +777,6 @@ bool _hasDeveloperControls(Map<String, dynamic> profile) =>
 bool _hasAdminControls(Map<String, dynamic> profile) =>
     _hasDeveloperControls(profile) || profile['is_admin'] == true;
 
-bool _isNewerAppVersion(String latest, String current) {
-  List<int> parts(String version) => version
-      .trim()
-      .replaceFirst(RegExp(r'^[vV]'), '')
-      .split(RegExp(r'[^0-9]+'))
-      .where((part) => part.isNotEmpty)
-      .map(int.parse)
-      .toList();
-
-  final latestParts = parts(latest);
-  final currentParts = parts(current);
-  if (latestParts.isEmpty || currentParts.isEmpty) return false;
-  for (
-    var index = 0;
-    index < latestParts.length || index < currentParts.length;
-    index++
-  ) {
-    final latestPart = index < latestParts.length ? latestParts[index] : 0;
-    final currentPart = index < currentParts.length ? currentParts[index] : 0;
-    if (latestPart != currentPart) return latestPart > currentPart;
-  }
-  return false;
-}
-
 class _ChangePasswordScreen extends StatefulWidget {
   const _ChangePasswordScreen({required this.api});
 
@@ -2185,7 +2161,12 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
     try {
       final info = await widget.api.getAppVersion();
       if (!mounted) return;
-      if (!_isNewerAppVersion(info['latest_version']!, currentAppVersion)) {
+      final updateAvailable = await widget.api.isUpdateAvailable(
+        info,
+        currentAppVersion,
+      );
+      if (!mounted) return;
+      if (!updateAvailable) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Deng Link is up to date.')),
         );
@@ -2194,7 +2175,7 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
       await showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: Text('Deng Link ${info['latest_version']} is available'),
+          title: const Text('Update Available'),
           content: Text(
             info['release_notes']!.trim().isEmpty
                 ? 'Install the latest version now.'
@@ -2210,6 +2191,7 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
                 Navigator.pop(dialogContext);
                 try {
                   await widget.api.downloadAndInstallUpdate(info['apk_url']!);
+                  await widget.api.recordInstalledRelease(info);
                   if (mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('Update download started.')),

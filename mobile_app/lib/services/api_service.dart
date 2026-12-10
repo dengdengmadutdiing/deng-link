@@ -22,6 +22,12 @@ class ApiException implements Exception {
 class ApiService {
   static const _authTokenPreferenceKey = 'deng_link_auth_token_v1';
   static const _userProfilePreferenceKey = 'deng_link_user_profile_v1';
+  static const _installedBuildVersionPreferenceKey =
+      'deng_link_installed_build_version_v1';
+  static const _installedReleaseIdPreferenceKey =
+      'deng_link_installed_release_id_v1';
+  static const _installedReleaseTimePreferenceKey =
+      'deng_link_installed_release_time_v1';
   static const _conversationPreferencePrefix = 'deng_link_conversations_v1_';
   static const _feedPreferencePrefix = 'deng_link_feed_v1_';
   static const _updaterChannel = MethodChannel('deng_link/apk_updater');
@@ -120,6 +126,24 @@ class ApiService {
     return profile;
   }
 
+  Future<void> sendHeartbeat() async {
+    _decodeResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/me/heartbeat'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<void> markOffline() async {
+    _decodeResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/me/offline'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
   Future<Map<String, String>> getAppVersion() async {
     final response = _mapFromResponse(
       await _client.get(Uri.parse('$baseUrl/app-version')),
@@ -129,11 +153,15 @@ class ApiService {
     final downloadUrl = response['download_url'];
     final apkUrl = response['apk_url'] ?? downloadUrl;
     final releaseNotes = response['release_notes'] ?? '';
+    final releaseId = response['release_id']?.toString();
+    final publishedAt = response['published_at'];
     if (version is! String ||
         aboutText is! String ||
         downloadUrl is! String ||
         apkUrl is! String ||
-        releaseNotes is! String) {
+        releaseNotes is! String ||
+        releaseId == null ||
+        publishedAt is! String) {
       throw const ApiException('The server returned invalid app version data.');
     }
 
@@ -143,7 +171,102 @@ class ApiService {
       'download_url': downloadUrl,
       'apk_url': apkUrl,
       'release_notes': releaseNotes,
+      'release_id': releaseId,
+      'published_at': publishedAt,
     };
+  }
+
+  Future<bool> isUpdateAvailable(
+    Map<String, String> appInfo,
+    String installedVersion,
+  ) async {
+    final latestVersion = appInfo['latest_version'];
+    final releaseId = appInfo['release_id'];
+    final publishedAt = appInfo['published_at'];
+    if (latestVersion == null || releaseId == null || publishedAt == null) {
+      throw const ApiException('The release metadata is incomplete.');
+    }
+
+    final preferences = await SharedPreferences.getInstance();
+    final recordedVersion = preferences.getString(
+      _installedBuildVersionPreferenceKey,
+    );
+    final installedReleaseId = preferences.getString(
+      _installedReleaseIdPreferenceKey,
+    );
+    final installedReleaseTime = preferences.getString(
+      _installedReleaseTimePreferenceKey,
+    );
+
+    if (latestVersion == installedVersion &&
+        (recordedVersion != installedVersion || installedReleaseId == null)) {
+      await preferences.setString(
+        _installedBuildVersionPreferenceKey,
+        installedVersion,
+      );
+      await preferences.setString(_installedReleaseIdPreferenceKey, releaseId);
+      await preferences.setString(
+        _installedReleaseTimePreferenceKey,
+        publishedAt,
+      );
+      return false;
+    }
+
+    final versionIsNewer = _isVersionNewer(latestVersion, installedVersion);
+    final latestPublished = DateTime.tryParse(publishedAt);
+    final installedPublished = DateTime.tryParse(installedReleaseTime ?? '');
+    final latestReleaseNumber = int.tryParse(releaseId);
+    final installedReleaseNumber = int.tryParse(installedReleaseId ?? '');
+    final releaseIsNewer =
+        installedReleaseId != null &&
+        installedReleaseId != releaseId &&
+        ((latestReleaseNumber != null &&
+                installedReleaseNumber != null &&
+                latestReleaseNumber > installedReleaseNumber) ||
+            latestPublished == null ||
+            installedPublished == null ||
+            latestPublished.isAfter(installedPublished));
+    return versionIsNewer || releaseIsNewer;
+  }
+
+  Future<void> recordInstalledRelease(Map<String, String> appInfo) async {
+    final version = appInfo['latest_version'];
+    final releaseId = appInfo['release_id'];
+    final publishedAt = appInfo['published_at'];
+    if (version == null || releaseId == null || publishedAt == null) {
+      throw const ApiException('The release metadata is incomplete.');
+    }
+
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.setString(_installedBuildVersionPreferenceKey, version);
+    await preferences.setString(_installedReleaseIdPreferenceKey, releaseId);
+    await preferences.setString(
+      _installedReleaseTimePreferenceKey,
+      publishedAt,
+    );
+  }
+
+  bool _isVersionNewer(String latest, String current) {
+    List<int> parts(String version) => version
+        .trim()
+        .replaceFirst(RegExp(r'^[vV]'), '')
+        .split(RegExp(r'[^0-9]+'))
+        .where((part) => part.isNotEmpty)
+        .map(int.parse)
+        .toList();
+
+    final latestParts = parts(latest);
+    final currentParts = parts(current);
+    if (latestParts.isEmpty || currentParts.isEmpty) return false;
+    final length = latestParts.length > currentParts.length
+        ? latestParts.length
+        : currentParts.length;
+    for (var index = 0; index < length; index++) {
+      final latestPart = index < latestParts.length ? latestParts[index] : 0;
+      final currentPart = index < currentParts.length ? currentParts[index] : 0;
+      if (latestPart != currentPart) return latestPart > currentPart;
+    }
+    return false;
   }
 
   Future<Map<String, dynamic>> getProfile(int userId) async {
@@ -1529,6 +1652,32 @@ class ApiService {
     );
   }
 
+  Future<Map<String, dynamic>> getCallStatus(String callId) async {
+    return _mapFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/calls/$callId'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> respondToCall(
+    String callId, {
+    required String action,
+    String? sdp,
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/calls/$callId/respond'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'action': action,
+          ...?(sdp == null ? null : {'sdp': sdp}),
+        }),
+      ),
+    );
+  }
+
   Future<List<Map<String, dynamic>>> getIncomingCalls() async {
     return _listFromResponse(
       await _client.get(
@@ -1580,13 +1729,7 @@ class ApiService {
   }
 
   Future<Map<String, dynamic>> answerCall(String callId, String sdp) async {
-    return _mapFromResponse(
-      await _client.post(
-        Uri.parse('$baseUrl/calls/$callId/answer'),
-        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
-        body: jsonEncode({'sdp': sdp}),
-      ),
-    );
+    return respondToCall(callId, action: 'answer', sdp: sdp);
   }
 
   Future<Map<String, dynamic>> endCall(
@@ -2003,6 +2146,14 @@ class ApiService {
     }
   }
 
+  Future<void> disconnectWebSocket() async {
+    _shouldReconnect = false;
+    _socketUserId = null;
+    _incomingCallPollingTimer?.cancel();
+    _incomingCallPollingTimer = null;
+    await _closeWebSocket();
+  }
+
   Future<void> _openWebSocket() async {
     final token = _token;
     final userId = _socketUserId;
@@ -2146,8 +2297,15 @@ class ApiService {
 
   Future<void> logOut() async {
     final token = _token;
-    await clearStoredSession();
     if (token != null) {
+      try {
+        await _client.post(
+          Uri.parse('$baseUrl/me/offline'),
+          headers: {'Authorization': 'Bearer $token'},
+        );
+      } on Object catch (error) {
+        debugPrint('Server offline update failed during logout: $error');
+      }
       try {
         await _client.post(
           Uri.parse('$baseUrl/me/logout'),
@@ -2157,6 +2315,7 @@ class ApiService {
         debugPrint('Server logout failed: $error');
       }
     }
+    await clearStoredSession();
   }
 
   void sendSocketEvent(Map<String, dynamic> event) {

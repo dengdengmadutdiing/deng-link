@@ -73,11 +73,18 @@ def test_name_change_cooldown_reports_remaining_days():
     ) is None
 
 
-def test_app_version_returns_persisted_github_asset_url():
+def test_app_version_returns_github_release_and_fixed_apk_url(monkeypatch):
     persisted_url = (
         "https://github.com/dengdengmadutdiing/deng-link/releases/"
         "latest/download/DengLink.apk"
     )
+    release = {
+        "latest_version": "1.2.3",
+        "release_id": "12345",
+        "published_at": "2026-04-04T12:00:00Z",
+        "release_notes": "Latest release",
+    }
+    monkeypatch.setattr(main, "_latest_github_release", lambda: release)
 
     class Cursor:
         def __enter__(self):
@@ -103,9 +110,92 @@ def test_app_version_returns_persisted_github_asset_url():
 
     result = main.get_app_version(connection=Connection())
 
+    assert result["latest_version"] == "1.2.3"
+    assert result["release_id"] == "12345"
+    assert result["published_at"] == "2026-04-04T12:00:00Z"
     assert result["download_url"] == persisted_url
     assert result["apk_url"] == persisted_url
     assert main.DEFAULT_APP_DOWNLOAD_URL == persisted_url
+
+
+def test_latest_github_release_metadata_is_cached_for_60_seconds(monkeypatch):
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def read(self):
+            return (
+                b'{"id": 123, "tag_name": "v1.2.3", '
+                b'"published_at": "2026-04-04T12:00:00Z", "body": "Release notes"}'
+            )
+
+    times = iter([100.0, 100.0, 159.0, 161.0, 161.0])
+    requests = []
+    monkeypatch.setattr(main, "_github_release_cache", None)
+    monkeypatch.setattr(main.time, "monotonic", lambda: next(times))
+    monkeypatch.setattr(
+        main,
+        "urlopen",
+        lambda request, timeout: (requests.append((request, timeout)) or Response()),
+    )
+
+    first = main._latest_github_release()
+    cached = main._latest_github_release()
+    refreshed = main._latest_github_release()
+
+    assert first == {
+        "latest_version": "1.2.3",
+        "release_id": "123",
+        "published_at": "2026-04-04T12:00:00Z",
+        "release_notes": "Release notes",
+    }
+    assert cached == first
+    assert refreshed == first
+    assert len(requests) == 2
+    assert requests[0][1] == 5
+
+
+def test_heartbeat_updates_online_presence():
+    class Cursor:
+        def __init__(self):
+            self.statements = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters):
+            self.statements.append((query, parameters))
+
+        def fetchone(self):
+            return None
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+            self.commits = 0
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+        def commit(self):
+            self.commits += 1
+
+    connection = Connection()
+
+    assert main.heartbeat_current_user(user_id=7, connection=connection) == {
+        "is_online": True
+    }
+    assert "UPDATE users SET is_online = %s, last_seen_at = NOW()" in (
+        connection.fake_cursor.statements[1][0]
+    )
+    assert connection.fake_cursor.statements[1][1] == (True, 7)
+    assert connection.commits == 1
 
 
 def test_invite_page_links_directly_to_release_apk():
@@ -116,6 +206,17 @@ def test_invite_page_links_directly_to_release_apk():
 
 
 def test_app_info_put_persists_apk_url_for_subsequent_get(monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "_latest_github_release",
+        lambda: {
+            "latest_version": "2.0.0",
+            "release_id": "98765",
+            "published_at": "2026-04-04T12:00:00Z",
+            "release_notes": "",
+        },
+    )
+
     class Cursor:
         rowcount = 1
 
@@ -171,17 +272,19 @@ def test_app_info_put_persists_apk_url_for_subsequent_get(monkeypatch):
     updated = main.update_app_info(payload, user_id=7, connection=connection)
     fetched = main.get_app_version(connection=connection)
 
-    assert updated["apk_url"] == "https://downloads.example.test/DengLink.apk"
+    assert updated["apk_url"] == main.DEFAULT_APP_DOWNLOAD_URL
     assert fetched == {
-        "latest_version": "1.0.2",
+        "latest_version": "2.0.0",
         "about_text": "Updated about text",
         "download_url": "https://downloads.example.test/DengLink.apk",
         "release_notes": "Updated release notes",
-        "apk_url": "https://downloads.example.test/DengLink.apk",
+        "apk_url": main.DEFAULT_APP_DOWNLOAD_URL,
+        "release_id": "98765",
+        "published_at": "2026-04-04T12:00:00Z",
     }
 
 
-def test_active_users_query_uses_fifteen_minute_window():
+def test_active_users_query_uses_45_second_online_window():
     class Cursor:
         query = ""
 
@@ -209,7 +312,8 @@ def test_active_users_query_uses_fifteen_minute_window():
     assert main.get_active_users(user_id=1, connection=connection) == {
         "users": []
     }
-    assert "INTERVAL 15 MINUTE" in connection.fake_cursor.query
+    assert "u.is_online = TRUE" in connection.fake_cursor.query
+    assert "INTERVAL 45 SECOND" in connection.fake_cursor.query
 
 
 def test_json_profile_includes_friendship_status():
@@ -524,8 +628,11 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
     assert messages_response.json()["conversations"] == conversations
 
 
-def test_start_call_reports_offline_user_without_creating_call(monkeypatch):
+def test_start_call_persists_calling_state_for_offline_user(monkeypatch):
     class Cursor:
+        query = ""
+        parameters = ()
+
         def __enter__(self):
             return self
 
@@ -533,29 +640,33 @@ def test_start_call_reports_offline_user_without_creating_call(monkeypatch):
             return None
 
         def execute(self, query, parameters):
-            assert "SELECT full_name FROM users" in query
-            assert parameters == (2,)
-
-        def fetchone(self):
-            return {"full_name": "Offline Friend"}
+            self.query = query
+            self.parameters = parameters
 
     class Connection:
-        def cursor(self, *_):
-            return Cursor()
+        def __init__(self):
+            self.fake_cursor = Cursor()
+            self.commits = 0
 
-    async def has_no_connections(_user_id):
+        def cursor(self, *_):
+            return self.fake_cursor
+
+        def commit(self):
+            self.commits += 1
+
+        def rollback(self):
+            raise AssertionError("Unexpected call rollback")
+
+    async def offline_user(_connection, _user_id):
         return False
 
     monkeypatch.setattr(main, "_require_message_user", lambda *_: None)
     monkeypatch.setattr(main, "_require_friendship", lambda *_: None)
-    monkeypatch.setattr(
-        main.connection_manager,
-        "has_connections",
-        has_no_connections,
-    )
+    monkeypatch.setattr(main, "_user_is_online", offline_user)
     original_overrides = dict(main.app.dependency_overrides)
     main.app.dependency_overrides[main.current_user_id] = lambda: 1
-    main.app.dependency_overrides[main.get_db] = lambda: Connection()
+    connection = Connection()
+    main.app.dependency_overrides[main.get_db] = lambda: connection
     try:
         response = TestClient(main.app).post(
             "/calls/start",
@@ -566,7 +677,11 @@ def test_start_call_reports_offline_user_without_creating_call(monkeypatch):
         main.app.dependency_overrides.update(original_overrides)
 
     assert response.status_code == 200
-    assert response.json() == {"status": "offline", "user_name": "Offline Friend"}
+    assert response.json()["status"] == "calling"
+    assert response.json()["call_id"]
+    assert "INSERT INTO deng_link_calls" in connection.fake_cursor.query
+    assert connection.fake_cursor.parameters[4] == "calling"
+    assert connection.commits == 1
 
 
 def test_persisted_media_round_trips_through_database(monkeypatch):
@@ -699,7 +814,19 @@ def test_registered_users_can_exchange_and_read_messages(api_client):
     assert any(item["content"] == content for item in messages.json()["messages"])
 
 
-def test_admin_app_info_update_persists_across_app_version_requests(api_client):
+def test_admin_app_info_update_persists_across_app_version_requests(
+    api_client, monkeypatch
+):
+    monkeypatch.setattr(
+        main,
+        "_latest_github_release",
+        lambda: {
+            "latest_version": "9.8.8",
+            "release_id": "31415",
+            "published_at": "2026-04-04T12:00:00Z",
+            "release_notes": "",
+        },
+    )
     registration = api_client.post(
         "/register",
         json={
@@ -723,11 +850,13 @@ def test_admin_app_info_update_persists_across_app_version_requests(api_client):
 
     assert subsequent.status_code == 200, subsequent.text
     app_info = subsequent.json()
-    assert app_info["latest_version"] == expected["latest_version"]
+    assert app_info["latest_version"] == "9.8.8"
     assert app_info["about_text"] == expected["about_text"]
-    assert app_info["apk_url"] == expected["apk_url"]
+    assert app_info["apk_url"] == main.DEFAULT_APP_DOWNLOAD_URL
     assert app_info["download_url"] == expected["apk_url"]
     assert app_info["release_notes"] == expected["release_notes"]
+    assert app_info["release_id"] == "31415"
+    assert app_info["published_at"] == "2026-04-04T12:00:00Z"
 
 
 def test_http_call_signal_is_saved_and_broadcast(monkeypatch):
@@ -752,7 +881,7 @@ def test_http_call_signal_is_saved_and_broadcast(monkeypatch):
                 "caller_id": 1,
                 "recipient_id": 2,
                 "call_type": "audio",
-                "status": "starting",
+                "status": "calling",
             }
 
     class Connection:
@@ -774,8 +903,18 @@ def test_http_call_signal_is_saved_and_broadcast(monkeypatch):
     async def capture_broadcast(signal, recipient_id):
         broadcasts.append((signal, recipient_id))
 
+    async def active_call(_connection, _call_id, _user_id):
+        return {
+            "call_id": "call-123",
+            "caller_id": 1,
+            "recipient_id": 2,
+            "call_type": "audio",
+            "status": "ringing",
+        }
+
     connection = Connection()
     monkeypatch.setattr(main.connection_manager, "broadcast", capture_broadcast)
+    monkeypatch.setattr(main, "_refresh_call_state", active_call)
 
     result = asyncio.run(
         main.send_call_signal(
@@ -788,7 +927,7 @@ def test_http_call_signal_is_saved_and_broadcast(monkeypatch):
 
     assert result == {"signal_id": 17, "status": "sent"}
     assert connection.commits == 1
-    insert_query, insert_parameters = connection.fake_cursor.statements[1]
+    insert_query, insert_parameters = connection.fake_cursor.statements[0]
     assert "INSERT INTO deng_link_call_signals" in insert_query
     assert insert_parameters == (
         "call-123",

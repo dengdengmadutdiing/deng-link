@@ -121,6 +121,11 @@ DEFAULT_APP_DOWNLOAD_URL = (
     "https://github.com/dengdengmadutdiing/deng-link/releases/latest/"
     "download/DengLink.apk"
 )
+GITHUB_LATEST_RELEASE_URL = (
+    "https://api.github.com/repos/dengdengmadutdiing/deng-link/releases/latest"
+)
+_github_release_cache_lock = threading.Lock()
+_github_release_cache: tuple[float, dict[str, str]] | None = None
 
 
 def connect_to_mysql(database: str | None = DATABASE_NAME) -> pymysql.Connection:
@@ -333,6 +338,53 @@ def ensure_notification_columns(cursor: Any) -> None:
                 definition,
             )
             columns.add(column_name)
+
+
+def ensure_call_status_values(cursor: Any) -> None:
+    cursor.execute(
+        """
+        SELECT COLUMN_TYPE FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'deng_link_calls'
+          AND COLUMN_NAME = 'status'
+        """,
+        (DATABASE_NAME,),
+    )
+    column = cursor.fetchone()
+    if column is None:
+        return
+    column_type = column[0].lower()
+    if all(
+        value in column_type
+        for value in (
+            "'calling'",
+            "'ringing'",
+            "'answered'",
+            "'cancelled'",
+            "'no_answer'",
+            "'ended'",
+        )
+    ) and "'starting'" not in column_type:
+        return
+
+    cursor.execute(
+        """
+        ALTER TABLE deng_link_calls
+        MODIFY COLUMN status
+            ENUM('starting', 'calling', 'ringing', 'answered', 'ended',
+                 'cancelled', 'no_answer') NOT NULL DEFAULT 'calling'
+        """
+    )
+    cursor.execute(
+        "UPDATE deng_link_calls SET status = 'calling' WHERE status = 'starting'"
+    )
+    cursor.execute(
+        """
+        ALTER TABLE deng_link_calls
+        MODIFY COLUMN status
+            ENUM('calling', 'ringing', 'answered', 'cancelled', 'no_answer',
+                 'ended') NOT NULL DEFAULT 'calling'
+        """
+    )
 
 
 def cleanup_demo_accounts(cursor: Any) -> None:
@@ -602,8 +654,9 @@ def initialize_database() -> None:
                     caller_id BIGINT UNSIGNED NOT NULL,
                     recipient_id BIGINT UNSIGNED NOT NULL,
                     call_type ENUM('audio', 'video') NOT NULL,
-                    status ENUM('starting', 'ringing', 'answered', 'ended')
-                        NOT NULL DEFAULT 'starting',
+                    status ENUM('calling', 'ringing', 'answered', 'cancelled',
+                                'no_answer', 'ended')
+                        NOT NULL DEFAULT 'calling',
                     incoming_notified_at DATETIME NULL DEFAULT NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -616,6 +669,7 @@ def initialize_database() -> None:
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
+            ensure_call_status_values(cursor)
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS deng_link_call_signals (
@@ -1795,6 +1849,55 @@ def _configured_apk_url(value: Any) -> str:
     return download_url
 
 
+def _latest_github_release() -> dict[str, str]:
+    global _github_release_cache
+    with _github_release_cache_lock:
+        now = time.monotonic()
+        if (
+            _github_release_cache is not None
+            and now - _github_release_cache[0] < 60
+        ):
+            return dict(_github_release_cache[1])
+
+        request = UrlRequest(
+            GITHUB_LATEST_RELEASE_URL,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "Deng-Link-Mobile-App",
+            },
+        )
+        try:
+            with urlopen(request, timeout=5) as response:
+                release = json.loads(response.read().decode("utf-8"))
+        except (OSError, TimeoutError, json.JSONDecodeError) as exc:
+            logger.exception("Unable to load the latest GitHub release")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to check for the latest Deng Link release",
+            ) from exc
+
+        if not isinstance(release, dict):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="GitHub returned invalid release metadata",
+            )
+        tag_name = release.get("tag_name")
+        release_id = release.get("id")
+        if not isinstance(tag_name, str) or not tag_name.strip() or release_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="GitHub release metadata is incomplete",
+            )
+        metadata = {
+            "latest_version": tag_name.strip().lstrip("vV"),
+            "release_id": str(release_id),
+            "published_at": str(release.get("published_at") or ""),
+            "release_notes": str(release.get("body") or ""),
+        }
+        _github_release_cache = (time.monotonic(), metadata)
+        return dict(metadata)
+
+
 @app.get("/app-version")
 def get_app_version(
     connection: pymysql.Connection = Depends(get_db),
@@ -1818,10 +1921,16 @@ def get_app_version(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="App information has not been configured",
         )
-    app_info["release_notes"] = app_info.get("release_notes") or ""
-    download_url = str(app_info.get("download_url") or "").strip()
+    release = _latest_github_release()
+    app_info["latest_version"] = release["latest_version"]
+    app_info["release_id"] = release["release_id"]
+    app_info["published_at"] = release["published_at"]
+    app_info["release_notes"] = (
+        release["release_notes"] or app_info.get("release_notes") or ""
+    )
+    download_url = _configured_apk_url(app_info.get("download_url"))
     app_info["download_url"] = download_url
-    app_info["apk_url"] = download_url
+    app_info["apk_url"] = DEFAULT_APP_DOWNLOAD_URL
     return app_info
 
 
@@ -2009,6 +2118,11 @@ class CallAnswerRequest(BaseModel):
     sdp: str = Field(min_length=1, max_length=200_000)
 
 
+class CallRespondRequest(BaseModel):
+    action: Literal["answer", "decline", "cancel", "no_answer"] = "answer"
+    sdp: str | None = Field(default=None, min_length=1, max_length=200_000)
+
+
 class CallEndRequest(BaseModel):
     action: Literal["reject", "busy", "hangup"] = "hangup"
 
@@ -2021,7 +2135,7 @@ def _call_for_participant(
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT call_id, caller_id, recipient_id, call_type, status
+            SELECT call_id, caller_id, recipient_id, call_type, status, expires_at
             FROM deng_link_calls
             WHERE call_id = %s AND (caller_id = %s OR recipient_id = %s)
             """,
@@ -2034,6 +2148,63 @@ def _call_for_participant(
             detail="Call not found",
         )
     return call
+
+
+async def _user_is_online(
+    connection: pymysql.Connection,
+    user_id: int,
+) -> bool:
+    if await connection_manager.has_connections(user_id):
+        return True
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT COALESCE(is_online, FALSE) AS is_online,
+                   last_seen_at >= NOW() - INTERVAL 45 SECOND AS recently_seen
+            FROM users WHERE id = %s
+            """,
+            (user_id,),
+        )
+        user = cursor.fetchone()
+    return bool(user and user["is_online"] and user["recently_seen"])
+
+
+async def _refresh_call_state(
+    connection: pymysql.Connection,
+    call_id: str,
+    user_id: int,
+) -> dict[str, Any]:
+    call = _call_for_participant(connection, call_id, user_id)
+    if call["status"] not in {"calling", "ringing"}:
+        return call
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE deng_link_calls SET status = 'no_answer'
+            WHERE call_id = %s AND status IN ('calling', 'ringing')
+              AND expires_at <= NOW()
+            """,
+            (call_id,),
+        )
+        expired = cursor.rowcount > 0
+    if expired:
+        connection.commit()
+        return _call_for_participant(connection, call_id, user_id)
+
+    recipient_online = await _user_is_online(connection, int(call["recipient_id"]))
+    expected_status = "ringing" if recipient_online else "calling"
+    if call["status"] != expected_status:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE deng_link_calls SET status = %s
+                WHERE call_id = %s AND status IN ('calling', 'ringing')
+                  AND expires_at > NOW()
+                """,
+                (expected_status, call_id),
+            )
+        connection.commit()
+    return _call_for_participant(connection, call_id, user_id)
 
 
 def _insert_call_signal(
@@ -2086,19 +2257,11 @@ async def start_call(
 ) -> dict[str, Any] | JSONResponse:
     _require_message_user(connection, user_id, request.to_user_id)
     _require_friendship(connection, user_id, request.to_user_id)
-    if not await connection_manager.has_connections(request.to_user_id):
-        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
-            cursor.execute(
-                "SELECT full_name FROM users WHERE id = %s",
-                (request.to_user_id,),
-            )
-            target = cursor.fetchone()
-        return JSONResponse(
-            content={
-                "status": "offline",
-                "user_name": str((target or {}).get("full_name") or "This person"),
-            }
-        )
+    initial_status = (
+        "ringing"
+        if await _user_is_online(connection, request.to_user_id)
+        else "calling"
+    )
     call_id = uuid4().hex
     try:
         with connection.cursor() as cursor:
@@ -2107,10 +2270,16 @@ async def start_call(
                 INSERT INTO deng_link_calls
                     (call_id, caller_id, recipient_id, call_type, status,
                      expires_at)
-                VALUES (%s, %s, %s, %s, 'starting',
-                        TIMESTAMPADD(SECOND, 90, NOW()))
+                VALUES (%s, %s, %s, %s, %s,
+                        TIMESTAMPADD(SECOND, 25, NOW()))
                 """,
-                (call_id, user_id, request.to_user_id, request.call_type),
+                (
+                    call_id,
+                    user_id,
+                    request.to_user_id,
+                    request.call_type,
+                    initial_status,
+                ),
             )
         connection.commit()
     except pymysql.MySQLError as exc:
@@ -2123,12 +2292,12 @@ async def start_call(
     return {
         "call_id": call_id,
         "call_type": request.call_type,
-        "status": "ringing",
+        "status": initial_status,
     }
 
 
 @app.get("/calls/incoming")
-def get_incoming_calls(
+async def get_incoming_calls(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
@@ -2139,7 +2308,8 @@ def get_incoming_calls(
                 SELECT c.call_id, c.caller_id, c.call_type, u.full_name
                 FROM deng_link_calls c
                 LEFT JOIN users u ON u.id = c.caller_id
-                WHERE c.recipient_id = %s AND c.status = 'ringing'
+                WHERE c.recipient_id = %s
+                  AND c.status IN ('calling', 'ringing')
                   AND c.incoming_notified_at IS NULL
                   AND c.expires_at > NOW()
                   AND EXISTS (
@@ -2152,8 +2322,16 @@ def get_incoming_calls(
                 (user_id,),
             )
             incoming = list(cursor.fetchall())
-            calls = []
-            for call in incoming:
+        calls = []
+        for call in incoming:
+            current_call = await _refresh_call_state(
+                connection,
+                str(call["call_id"]),
+                user_id,
+            )
+            if current_call["status"] != "ringing":
+                continue
+            with connection.cursor(pymysql.cursors.DictCursor) as cursor:
                 cursor.execute(
                     """
                     SELECT id, payload FROM deng_link_call_signals
@@ -2163,15 +2341,17 @@ def get_incoming_calls(
                     (call["call_id"], call["caller_id"]),
                 )
                 offer = cursor.fetchone()
-                if offer is None:
-                    continue
-                payload = offer["payload"]
-                if isinstance(payload, str):
-                    payload = json.loads(payload)
-                call["sender_id"] = int(call.pop("caller_id"))
-                call["signal_id"] = int(offer["id"])
-                call["sdp"] = payload.get("sdp")
-                calls.append(call)
+            if offer is None:
+                continue
+            payload = offer["payload"]
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            call["sender_id"] = int(call.pop("caller_id"))
+            call["signal_id"] = int(offer["id"])
+            call["sdp"] = payload.get("sdp")
+            call["status"] = "ringing"
+            calls.append(call)
+            with connection.cursor() as cursor:
                 cursor.execute(
                     """
                     UPDATE deng_link_calls SET incoming_notified_at = NOW()
@@ -2190,6 +2370,23 @@ def get_incoming_calls(
     return {"calls": calls}
 
 
+@app.get("/calls/{call_id}")
+async def get_call_status(
+    call_id: str,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    call = await _refresh_call_state(connection, call_id, user_id)
+    return {
+        "call_id": call["call_id"],
+        "caller_id": int(call["caller_id"]),
+        "recipient_id": int(call["recipient_id"]),
+        "call_type": call["call_type"],
+        "status": call["status"],
+        "expires_at": _serialize_message_timestamp(call.get("expires_at")),
+    }
+
+
 @app.post("/calls/{call_id}/signal", status_code=status.HTTP_201_CREATED)
 async def send_call_signal(
     call_id: str,
@@ -2197,8 +2394,8 @@ async def send_call_signal(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
-    call = _call_for_participant(connection, call_id, user_id)
-    if call["status"] == "ended":
+    call = await _refresh_call_state(connection, call_id, user_id)
+    if call["status"] in {"cancelled", "no_answer", "ended"}:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This call has already ended",
@@ -2232,14 +2429,6 @@ async def send_call_signal(
                 request.action,
                 payload,
             )
-            if request.action == "offer":
-                cursor.execute(
-                    """
-                    UPDATE deng_link_calls SET status = 'ringing'
-                    WHERE call_id = %s AND status = 'starting'
-                    """,
-                    (call_id,),
-                )
         connection.commit()
     except pymysql.MySQLError as exc:
         connection.rollback()
@@ -2254,49 +2443,125 @@ async def send_call_signal(
     return {"signal_id": signal_id, "status": "sent"}
 
 
-@app.post("/calls/{call_id}/answer")
-async def answer_call(
+@app.post("/calls/{call_id}/answer", include_in_schema=False)
+@app.post("/calls/{call_id}/respond")
+async def respond_to_call(
     call_id: str,
-    request: CallAnswerRequest,
+    request: CallRespondRequest,
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
-    call = _call_for_participant(connection, call_id, user_id)
-    if user_id != call["recipient_id"] or call["status"] != "ringing":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This call cannot be answered",
-        )
-    payload = {"sdp": request.sdp}
+    call = await _refresh_call_state(connection, call_id, user_id)
+    if call["status"] in {"cancelled", "no_answer", "ended"}:
+        return {"status": call["status"]}
+
+    action = request.action
+    if action == "answer":
+        if user_id != call["recipient_id"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the recipient can answer this call",
+            )
+        if call["status"] != "ringing":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This call cannot be answered",
+            )
+        if request.sdp is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="The call answer is missing media data",
+            )
+        next_status = "answered"
+        signal_action = "answer"
+        payload = {"sdp": request.sdp}
+        allowed_status = "'ringing'"
+        expiry_condition = "expires_at > NOW()"
+    elif action == "decline":
+        if user_id != call["recipient_id"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the recipient can decline this call",
+            )
+        next_status = "cancelled"
+        signal_action = "reject"
+        payload = {}
+        allowed_status = "'calling', 'ringing'"
+        expiry_condition = "expires_at > NOW()"
+    elif action == "cancel":
+        if user_id != call["caller_id"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the caller can cancel this call",
+            )
+        next_status = "cancelled"
+        signal_action = "hangup"
+        payload = {}
+        allowed_status = "'calling', 'ringing'"
+        expiry_condition = "expires_at > NOW()"
+    else:
+        if user_id != call["caller_id"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the caller can report a missed call",
+            )
+        next_status = "no_answer"
+        signal_action = "hangup"
+        payload = {}
+        allowed_status = "'calling', 'ringing'"
+        expiry_condition = "expires_at <= NOW()"
+
+    recipient_id = (
+        call["recipient_id"]
+        if user_id == call["caller_id"]
+        else call["caller_id"]
+    )
     try:
+        updated = False
         with connection.cursor() as cursor:
-            signal_id = _insert_call_signal(
-                cursor,
+            cursor.execute(
+                f"""
+                UPDATE deng_link_calls SET status = %s
+                WHERE call_id = %s AND status IN ({allowed_status})
+                  AND {expiry_condition}
+                """,
+                (next_status, call_id),
+            )
+            updated = cursor.rowcount > 0
+            if updated:
+                signal_id = _insert_call_signal(
+                    cursor,
+                    call_id,
+                    user_id,
+                    recipient_id,
+                    signal_action,
+                    payload,
+                )
+        if not updated:
+            connection.rollback()
+            current_call = await _refresh_call_state(
+                connection,
                 call_id,
                 user_id,
-                call["caller_id"],
-                "answer",
-                payload,
             )
-            cursor.execute(
-                """
-                UPDATE deng_link_calls SET status = 'answered'
-                WHERE call_id = %s AND status = 'ringing'
-                """,
-                (call_id,),
+            if current_call["status"] == next_status:
+                return {"status": next_status}
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This call can no longer be updated",
             )
         connection.commit()
     except pymysql.MySQLError as exc:
         connection.rollback()
-        logger.exception("Unable to answer call")
+        logger.exception("Unable to respond to call")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Unable to answer this call",
+            detail="Unable to respond to this call",
         ) from exc
     await _broadcast_call_signal(
-        signal_id, call, user_id, call["caller_id"], "answer", payload
+        signal_id, call, user_id, recipient_id, signal_action, payload
     )
-    return {"signal_id": signal_id, "status": "answered"}
+    return {"signal_id": signal_id, "status": next_status}
 
 
 @app.post("/calls/{call_id}/end")
@@ -2306,12 +2571,36 @@ async def end_call(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
-    call = _call_for_participant(connection, call_id, user_id)
+    call = await _refresh_call_state(connection, call_id, user_id)
+    if call["status"] in {"cancelled", "no_answer", "ended"}:
+        return {"status": call["status"]}
+    if request.action in {"reject", "busy"} and user_id != call["recipient_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the recipient can decline this call",
+        )
     recipient_id = (
         call["recipient_id"] if user_id == call["caller_id"] else call["caller_id"]
     )
+    next_status = "ended" if call["status"] == "answered" else "cancelled"
     try:
         with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE deng_link_calls SET status = %s
+                WHERE call_id = %s AND status NOT IN
+                    ('cancelled', 'no_answer', 'ended')
+                """,
+                (next_status, call_id),
+            )
+            if cursor.rowcount == 0:
+                connection.rollback()
+                current_call = _call_for_participant(
+                    connection,
+                    call_id,
+                    user_id,
+                )
+                return {"status": current_call["status"]}
             signal_id = _insert_call_signal(
                 cursor,
                 call_id,
@@ -2319,13 +2608,6 @@ async def end_call(
                 recipient_id,
                 request.action,
                 {},
-            )
-            cursor.execute(
-                """
-                UPDATE deng_link_calls SET status = 'ended'
-                WHERE call_id = %s AND status != 'ended'
-                """,
-                (call_id,),
             )
         connection.commit()
     except pymysql.MySQLError as exc:
@@ -2338,7 +2620,7 @@ async def end_call(
     await _broadcast_call_signal(
         signal_id, call, user_id, recipient_id, request.action, {}
     )
-    return {"signal_id": signal_id, "status": "ended"}
+    return {"signal_id": signal_id, "status": next_status}
 
 
 @app.get("/calls/{call_id}/signals")
@@ -4469,6 +4751,10 @@ def logout_current_session(
     _, session_id = decode_access_token_claims(credentials.credentials)
     with connection.cursor() as cursor:
         cursor.execute(
+            "UPDATE users SET is_online = FALSE, last_seen_at = NOW() WHERE id = %s",
+            (user_id,),
+        )
+        cursor.execute(
             """
             UPDATE deng_link_sessions SET revoked_at = CURRENT_TIMESTAMP
             WHERE session_id = %s AND user_id = %s AND revoked_at IS NULL
@@ -4477,6 +4763,65 @@ def logout_current_session(
         )
     connection.commit()
     return {"status": "logged_out"}
+
+
+@app.post("/me/heartbeat")
+def heartbeat_current_user(
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, bool]:
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT COALESCE(show_online, TRUE)
+                FROM deng_link_user_preferences WHERE user_id = %s
+                """,
+                (user_id,),
+            )
+            preference = cursor.fetchone()
+            is_online = preference is None or bool(preference[0])
+            cursor.execute(
+                """
+                UPDATE users SET is_online = %s, last_seen_at = NOW()
+                WHERE id = %s
+                """,
+                (is_online, user_id),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to update user heartbeat")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to update online status",
+        ) from exc
+    return {"is_online": is_online}
+
+
+@app.post("/me/offline")
+def mark_current_user_offline(
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, bool]:
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE users SET is_online = FALSE, last_seen_at = NOW()
+                WHERE id = %s
+                """,
+                (user_id,),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to mark user offline")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to update online status",
+        ) from exc
+    return {"is_online": False}
 
 
 @app.get("/me/history")
@@ -7904,8 +8249,9 @@ def get_active_users(
             FROM users u
             LEFT JOIN deng_link_user_preferences pref ON pref.user_id = u.id
             WHERE u.id != %s AND u.is_suspended = FALSE
+              AND u.is_online = TRUE
               AND COALESCE(pref.show_online, TRUE) = TRUE
-              AND u.last_seen_at >= NOW() - INTERVAL 15 MINUTE
+              AND u.last_seen_at >= NOW() - INTERVAL 45 SECOND
             ORDER BY u.last_seen_at DESC, u.full_name ASC, u.id ASC
             """,
             (user_id,),

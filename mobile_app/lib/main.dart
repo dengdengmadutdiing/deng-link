@@ -35,6 +35,8 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   String _language = 'English';
   bool _isRestoringSession = true;
   String? _sessionRestoreError;
+  Timer? _heartbeatTimer;
+  Future<void>? _heartbeatRequest;
 
   @override
   void initState() {
@@ -47,7 +49,60 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && _profile != null) {
+      _startForegroundHeartbeat();
       unawaited(_reconnectLiveStatus());
+    } else if ((state == AppLifecycleState.paused ||
+            state == AppLifecycleState.detached) &&
+        _profile != null) {
+      unawaited(_markOffline());
+    }
+  }
+
+  void _startForegroundHeartbeat() {
+    _heartbeatTimer?.cancel();
+    if (!_api.isAuthenticated) return;
+    unawaited(_sendHeartbeat());
+    _heartbeatTimer = Timer.periodic(
+      const Duration(seconds: 20),
+      (_) => unawaited(_sendHeartbeat()),
+    );
+  }
+
+  Future<void> _sendHeartbeat() {
+    if (!_api.isAuthenticated) return Future<void>.value();
+    final pending = _heartbeatRequest;
+    if (pending != null) return pending;
+
+    late final Future<void> request;
+    request = _api
+        .sendHeartbeat()
+        .catchError((Object error) {
+          debugPrint('Online heartbeat failed: $error');
+        })
+        .whenComplete(() {
+          if (identical(_heartbeatRequest, request)) {
+            _heartbeatRequest = null;
+          }
+        });
+    _heartbeatRequest = request;
+    return request;
+  }
+
+  Future<void> _markOffline() async {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+    final pending = _heartbeatRequest;
+    if (pending != null) await pending;
+    if (!_api.isAuthenticated) return;
+    try {
+      await _api.markOffline();
+    } catch (error) {
+      debugPrint('Could not mark the user offline: $error');
+    }
+    try {
+      await _api.disconnectWebSocket();
+    } catch (error) {
+      debugPrint('Could not disconnect live status: $error');
     }
   }
 
@@ -73,7 +128,10 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
       if (_api.isAuthenticated) {
         final cachedProfile = _api.cachedUserProfile;
         if (cachedProfile != null) {
-          if (mounted) setState(() => _profile = cachedProfile);
+          if (mounted) {
+            setState(() => _profile = cachedProfile);
+            _startForegroundHeartbeat();
+          }
           unawaited(_refreshCachedSession());
         } else {
           final profile = await _api.getCurrentUser();
@@ -99,7 +157,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   Future<void> _checkAppVersion() async {
     try {
       final appInfo = await _api.getAppVersion();
-      if (!_isVersionNewer(appInfo['latest_version']!, currentAppVersion)) {
+      if (!await _api.isUpdateAvailable(appInfo, currentAppVersion)) {
         return;
       }
       _availableUpdate = appInfo;
@@ -107,31 +165,8 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
         unawaited(_showUpdatePrompt());
       });
     } catch (error) {
-      debugPrint('Deng Link update check is unavailable.');
+      debugPrint('Deng Link update check is unavailable: $error');
     }
-  }
-
-  bool _isVersionNewer(String latest, String current) {
-    List<int> parts(String version) => version
-        .trim()
-        .replaceFirst(RegExp(r'^[vV]'), '')
-        .split(RegExp(r'[^0-9]+'))
-        .where((part) => part.isNotEmpty)
-        .map(int.parse)
-        .toList();
-
-    final latestParts = parts(latest);
-    final currentParts = parts(current);
-    if (latestParts.isEmpty || currentParts.isEmpty) return false;
-    final length = latestParts.length > currentParts.length
-        ? latestParts.length
-        : currentParts.length;
-    for (var index = 0; index < length; index++) {
-      final latestPart = index < latestParts.length ? latestParts[index] : 0;
-      final currentPart = index < currentParts.length ? currentParts[index] : 0;
-      if (latestPart != currentPart) return latestPart > currentPart;
-    }
-    return false;
   }
 
   Future<void> _showUpdatePrompt() async {
@@ -144,12 +179,11 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text('Deng Link ${appInfo['latest_version']} is available'),
+        title: const Text('Update Available'),
         content: SingleChildScrollView(
           child: Text(
-            appInfo['release_notes']!.trim().isEmpty
-                ? 'Install the latest version to get the newest improvements.'
-                : appInfo['release_notes']!,
+            'Deng Link ${appInfo['latest_version']} is available.\n\n'
+            '${appInfo['release_notes']!.trim().isEmpty ? 'Install the latest version to get the newest improvements.' : appInfo['release_notes']!}',
           ),
         ),
         actions: [
@@ -162,6 +196,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
               Navigator.pop(dialogContext);
               try {
                 await _api.downloadAndInstallUpdate(appInfo['apk_url']!);
+                await _api.recordInstalledRelease(appInfo);
                 _messengerKey.currentState?.showSnackBar(
                   const SnackBar(content: Text('Update download started.')),
                 );
@@ -179,6 +214,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   }
 
   Future<void> _handleAuthenticated(Map<String, dynamic> profile) async {
+    _startForegroundHeartbeat();
     var language = _language;
     try {
       await _api.connectWebSocket(profile);
@@ -232,6 +268,10 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   }
 
   Future<void> _logOut() async {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+    final pendingHeartbeat = _heartbeatRequest;
+    if (pendingHeartbeat != null) await pendingHeartbeat;
     try {
       await _api.logOut();
     } catch (error) {
@@ -320,6 +360,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _heartbeatTimer?.cancel();
     unawaited(_api.dispose());
     super.dispose();
   }
