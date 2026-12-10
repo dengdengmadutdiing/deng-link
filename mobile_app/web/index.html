@@ -22,17 +22,38 @@
 
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="apple-mobile-web-app-title" content="mobile_app">
+  <meta name="apple-mobile-web-app-title" content="Deng Link">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
 
   <!-- Favicon -->
   <link rel="icon" type="image/png" href="favicon.png"/>
 
-  <title>mobile_app</title>
+  <title>Deng Link</title>
   <link rel="manifest" href="manifest.json">
+  <style>
+    .apk-download {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 9999;
+      padding: 12px 16px;
+      border-radius: 24px;
+      background: #0b62f3;
+      color: #fff;
+      font: 600 14px Arial, sans-serif;
+      text-decoration: none;
+      box-shadow: 0 2px 8px #0003;
+    }
+  </style>
 </head>
 <body>
+  <a
+    class="apk-download"
+    href="https://github.com/dengdengmadutdiing/deng-link/releases/latest/download/DengLink.apk"
+    download="DengLink.apk"
+  >Download Deng Link for Android (APK)</a>
   <!--
     You can customize the "flutter_bootstrap.js" script.
     This is useful to provide a custom configuration to the Flutter loader

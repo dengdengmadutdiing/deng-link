@@ -14,7 +14,8 @@ import '../widgets/deng_link_brand.dart';
 import '../widgets/interactive_video_player.dart';
 import '../widgets/responsive_app_frame.dart';
 
-const _defaultApkDownloadUrl = 'https://deng-link.pages.dev/DengLink.apk';
+const _defaultApkDownloadUrl =
+    'https://github.com/dengdengmadutdiing/deng-link/releases/latest/download/DengLink.apk';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({

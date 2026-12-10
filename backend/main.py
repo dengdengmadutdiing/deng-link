@@ -1885,9 +1885,7 @@ def update_app_info(
 
 @app.get("/invite", response_class=HTMLResponse)
 def invite_page() -> HTMLResponse:
-    download_url = _configured_apk_url(
-        os.getenv("DENG_LINK_APP_DOWNLOAD_URL", DEFAULT_APP_DOWNLOAD_URL)
-    )
+    download_url = DEFAULT_APP_DOWNLOAD_URL
     call_to_action = (
         f'<a href="{html.escape(download_url, quote=True)}">'
         "Download Deng Link APK</a>"

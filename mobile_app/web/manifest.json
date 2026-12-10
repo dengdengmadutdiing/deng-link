@@ -1,6 +1,6 @@
 {
-    "name": "mobile_app",
-    "short_name": "mobile_app",
+    "name": "Deng Link",
+    "short_name": "Deng Link",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",

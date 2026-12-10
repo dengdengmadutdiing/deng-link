@@ -108,6 +108,13 @@ def test_app_version_returns_persisted_github_asset_url():
     assert main.DEFAULT_APP_DOWNLOAD_URL == persisted_url
 
 
+def test_invite_page_links_directly_to_release_apk():
+    page = main.invite_page()
+
+    assert main.DEFAULT_APP_DOWNLOAD_URL in page.body.decode()
+    assert "Download Deng Link APK" in page.body.decode()
+
+
 def test_app_info_put_persists_apk_url_for_subsequent_get(monkeypatch):
     class Cursor:
         rowcount = 1
