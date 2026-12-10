@@ -600,11 +600,27 @@ def initialize_database() -> None:
                     is_admin BOOLEAN NOT NULL DEFAULT FALSE,
                     is_founder BOOLEAN NOT NULL DEFAULT FALSE,
                     role VARCHAR(32) NOT NULL DEFAULT 'member',
+                    phone_privacy ENUM('only_me', 'friends', 'public')
+                        NOT NULL DEFAULT 'only_me',
+                    email_privacy ENUM('only_me', 'friends', 'public')
+                        NOT NULL DEFAULT 'only_me',
                     last_name_changed_at DATETIME NULL DEFAULT NULL,
                     last_seen_at DATETIME NULL DEFAULT NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
+            )
+            add_column_if_missing(
+                cursor,
+                "users",
+                "phone_privacy",
+                "ENUM('only_me', 'friends', 'public') NOT NULL DEFAULT 'only_me'",
+            )
+            add_column_if_missing(
+                cursor,
+                "users",
+                "email_privacy",
+                "ENUM('only_me', 'friends', 'public') NOT NULL DEFAULT 'only_me'",
             )
             cursor.execute(
                 """
@@ -861,12 +877,23 @@ def initialize_database() -> None:
                     session_id CHAR(36) NOT NULL PRIMARY KEY,
                     user_id BIGINT UNSIGNED NOT NULL,
                     device_label VARCHAR(255) NOT NULL,
+                    device_platform VARCHAR(40) NOT NULL DEFAULT 'unknown',
+                    ip_or_location VARCHAR(255) NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    last_active_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     revoked_at TIMESTAMP NULL,
                     INDEX idx_deng_link_sessions_user_active (user_id, revoked_at)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
+            for column_name, definition in (
+                ("device_platform", "VARCHAR(40) NOT NULL DEFAULT 'unknown'"),
+                ("ip_or_location", "VARCHAR(255) NULL"),
+                ("last_active_at", "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+            ):
+                add_column_if_missing(
+                    cursor, "deng_link_sessions", column_name, definition
+                )
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS deng_link_password_resets (
@@ -971,6 +998,10 @@ def initialize_database() -> None:
                     about_text TEXT NOT NULL,
                     download_url VARCHAR(2000) NOT NULL,
                     release_notes TEXT NULL,
+                    privacy_policy_text MEDIUMTEXT NULL,
+                    terms_text MEDIUMTEXT NULL,
+                    release_id VARCHAR(100) NOT NULL DEFAULT '',
+                    published_at VARCHAR(64) NOT NULL DEFAULT '',
                     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                         ON UPDATE CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
@@ -982,11 +1013,21 @@ def initialize_database() -> None:
                 "release_notes",
                 "TEXT NULL",
             )
+            for column_name, definition in (
+                ("privacy_policy_text", "MEDIUMTEXT NULL"),
+                ("terms_text", "MEDIUMTEXT NULL"),
+                ("release_id", "VARCHAR(100) NOT NULL DEFAULT ''"),
+                ("published_at", "VARCHAR(64) NOT NULL DEFAULT ''"),
+            ):
+                add_column_if_missing(
+                    cursor, "deng_link_app_info", column_name, definition
+                )
             cursor.execute(
                 """
                 INSERT IGNORE INTO deng_link_app_info
-                    (id, latest_version, about_text, download_url, release_notes)
-                VALUES (1, %s, %s, %s, %s)
+                    (id, latest_version, about_text, download_url, release_notes,
+                     privacy_policy_text, terms_text)
+                VALUES (1, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     os.getenv("DENG_LINK_LATEST_VERSION", "1.0.0"),
@@ -1002,6 +1043,8 @@ def initialize_database() -> None:
                         "DENG_LINK_RELEASE_NOTES",
                         "Official Deng Link release 1.0.0.",
                     ),
+                    os.getenv("DENG_LINK_PRIVACY_POLICY_TEXT", ""),
+                    os.getenv("DENG_LINK_TERMS_TEXT", ""),
                 ),
             )
             cursor.execute(
@@ -1522,6 +1565,8 @@ class AppInfoUpdateRequest(BaseModel):
     download_url: str | None = Field(default=None, min_length=1, max_length=2000)
     apk_url: str | None = Field(default=None, min_length=1, max_length=2000)
     release_notes: str | None = Field(default=None, max_length=10000)
+    privacy_policy_text: str | None = Field(default=None, max_length=20000)
+    terms_text: str | None = Field(default=None, max_length=20000)
 
 
 class LoginRequest(BaseModel):
@@ -1660,6 +1705,7 @@ USER_SETTING_KEYS = {
     "browser_history",
     "creator_dashboard",
     "muted_post_alerts",
+    "hidden_post_ids",
     "archived_post_ids",
     "binned_post_ids",
     "reply_audience",
@@ -1710,6 +1756,7 @@ def get_user_by_id(connection: pymysql.Connection, user_id: int) -> dict[str, An
         cursor.execute(
             """
             SELECT id, full_name, phone_or_email, email, phone,
+                   phone_privacy, email_privacy,
                    dob, address, city, country,
                    residence, education,
                    workplace, profile_photo, cover_photo, is_online,
@@ -1767,22 +1814,43 @@ def create_access_token(
     user_id: int,
     connection: pymysql.Connection,
     device_label: str = "Deng Link mobile app",
+    request: Request | None = None,
 ) -> str:
     now = datetime.now(timezone.utc)
     session_id = str(uuid4())
+    platform = "unknown"
+    ip_address = None
+    if request is not None:
+        user_agent = request.headers.get("user-agent", "")
+        platform = request.headers.get("x-device-platform", "").strip().lower()
+        if not platform:
+            platform = (
+                "ios" if "iphone" in user_agent.lower() or "ipad" in user_agent.lower()
+                else "android" if "android" in user_agent.lower()
+                else "web" if "mozilla" in user_agent.lower()
+                else "unknown"
+            )
+        device_label = (
+            request.headers.get("x-device-name", "").strip()
+            or user_agent[:255].strip()
+            or device_label
+        )
+        ip_address = request.client.host if request.client is not None else None
+    device_label = device_label[:255]
     with connection.cursor() as cursor:
         cursor.execute(
             """
-            INSERT INTO deng_link_sessions (session_id, user_id, device_label)
-            VALUES (%s, %s, %s)
+            INSERT INTO deng_link_sessions
+                (session_id, user_id, device_label, device_platform, ip_or_location)
+            VALUES (%s, %s, %s, %s, %s)
             """,
-            (session_id, user_id, device_label[:255]),
+            (session_id, user_id, device_label, platform[:40], ip_address),
         )
     record_security_alert(
         connection,
         user_id,
         "new_login",
-        f"New sign-in session created: {device_label[:255]}",
+        f"New sign-in session created: {device_label}",
     )
     connection.commit()
     return jwt.encode(
@@ -1878,6 +1946,13 @@ def current_user_id(
                 "violation. Contact Help & Support to appeal.",
             )
         cursor.execute(
+            """
+            UPDATE deng_link_sessions SET last_active_at = NOW()
+            WHERE session_id = %s AND user_id = %s
+            """,
+            (session_id, user_id),
+        )
+        cursor.execute(
             "UPDATE users SET last_seen_at = NOW() WHERE id = %s",
             (user_id,),
         )
@@ -1968,7 +2043,10 @@ def get_app_version(
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             cursor.execute(
                 """
-                SELECT latest_version, about_text, download_url, release_notes
+                SELECT latest_version, about_text, download_url, release_notes,
+                       COALESCE(privacy_policy_text, '') AS privacy_policy_text,
+                       COALESCE(terms_text, '') AS terms_text,
+                       release_id, published_at
                 FROM deng_link_app_info WHERE id = 1
                 """
             )
@@ -1986,7 +2064,7 @@ def get_app_version(
     release: dict[str, str] | None = None
     try:
         release = _latest_github_release()
-    except (HTTPException, OSError, TimeoutError, ValueError, TypeError) as exc:
+    except Exception as exc:
         logger.warning("GitHub release lookup failed; using TiDB app info: %s", exc)
     if release is not None:
         app_info["latest_version"] = release["latest_version"]
@@ -1995,13 +2073,35 @@ def get_app_version(
         app_info["release_notes"] = (
             release.get("release_notes") or app_info.get("release_notes") or ""
         )
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE deng_link_app_info
+                    SET latest_version = %s, release_id = %s, published_at = %s,
+                        release_notes = %s
+                    WHERE id = 1
+                    """,
+                    (
+                        app_info["latest_version"],
+                        app_info["release_id"],
+                        app_info["published_at"],
+                        app_info["release_notes"],
+                    ),
+                )
+            connection.commit()
+        except pymysql.MySQLError as exc:
+            connection.rollback()
+            logger.warning("Could not sync GitHub release metadata to TiDB: %s", exc)
     else:
-        app_info["release_id"] = ""
-        app_info["published_at"] = ""
+        app_info["release_id"] = app_info.get("release_id") or ""
+        app_info["published_at"] = app_info.get("published_at") or ""
         app_info["release_notes"] = app_info.get("release_notes") or ""
     download_url = _configured_apk_url(app_info.get("download_url"))
     app_info["download_url"] = download_url
     app_info["apk_url"] = DEFAULT_APP_DOWNLOAD_URL
+    app_info["privacy_policy_text"] = app_info.get("privacy_policy_text") or ""
+    app_info["terms_text"] = app_info.get("terms_text") or ""
     return app_info
 
 
@@ -2026,7 +2126,11 @@ def update_app_info(
         updates["download_url"] = updates.pop("apk_url")
     if not updates or any(
         not value for field, value in updates.items()
-        if field != "release_notes"
+        if field not in {
+            "release_notes",
+            "privacy_policy_text",
+            "terms_text",
+        }
     ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -2245,13 +2349,13 @@ def _record_call_log(
             int((datetime.now(timezone.utc) - answered_at).total_seconds()),
         )
         content = (
-            f"{call_type.title()} call · "
+            f"{call_type.title()} Call · "
             f"{_format_call_duration(duration_seconds)}"
         )
     elif outcome == "missed":
-        content = f"Missed {call_type} call"
+        content = f"Missed {call_type.title()} Call"
     else:
-        content = f"{call_type.title()} call cancelled"
+        content = f"{call_type.title()} Call cancelled"
     metadata = {
         "call_type": call_type,
         "outcome": outcome,
@@ -2856,7 +2960,11 @@ def get_call_signals(
 
 
 @app.post("/register", status_code=status.HTTP_201_CREATED)
-def register(payload: RegisterRequest, connection: pymysql.Connection = Depends(get_db)):
+def register(
+    payload: RegisterRequest,
+    request: Request,
+    connection: pymysql.Connection = Depends(get_db),
+):
     identifier, email, phone = resolve_registration_contacts(payload)
     try:
         with connection.cursor() as cursor:
@@ -2900,7 +3008,7 @@ def register(payload: RegisterRequest, connection: pymysql.Connection = Depends(
 
     user = get_user_by_id(connection, user_id)
     return {
-        "token": create_access_token(user_id, connection),
+        "token": create_access_token(user_id, connection, request=request),
         "user": profile_response(user),
     }
 
@@ -2915,6 +3023,19 @@ def _insert_notification(
 ) -> None:
     if recipient_id == actor_id:
         return
+    if event_type in {"post_like", "post_comment", "post_share"}:
+        cursor.execute(
+            """
+            SELECT setting_value FROM deng_link_user_settings
+            WHERE user_id = %s AND setting_key = 'muted_post_alerts'
+            """,
+            (recipient_id,),
+        )
+        muted_posts = cursor.fetchone()
+        if muted_posts is not None:
+            muted_ids = json.loads(muted_posts[0])
+            if target_id in muted_ids:
+                return
     cursor.execute(
         """
         INSERT INTO deng_link_notifications
@@ -2926,7 +3047,11 @@ def _insert_notification(
 
 
 @app.post("/login")
-def login(payload: LoginRequest, connection: pymysql.Connection = Depends(get_db)):
+def login(
+    payload: LoginRequest,
+    request: Request,
+    connection: pymysql.Connection = Depends(get_db),
+):
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
@@ -2989,7 +3114,7 @@ def login(payload: LoginRequest, connection: pymysql.Connection = Depends(get_db
     user_id = account["id"]
     user = get_user_by_id(connection, user_id)
     return {
-        "token": create_access_token(user_id, connection),
+        "token": create_access_token(user_id, connection, request=request),
         "user": profile_response(user),
     }
 
@@ -4045,6 +4170,7 @@ def update_user_settings(
             )
         elif key in {
             "muted_post_alerts",
+            "hidden_post_ids",
             "archived_post_ids",
             "binned_post_ids",
         }:
@@ -4877,7 +5003,8 @@ def get_user_sessions(
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT session_id, device_label, created_at
+            SELECT session_id, device_label, device_platform, ip_or_location,
+                   created_at, last_active_at
             FROM deng_link_sessions
             WHERE user_id = %s AND revoked_at IS NULL
             ORDER BY created_at DESC
@@ -4887,7 +5014,10 @@ def get_user_sessions(
         sessions = cursor.fetchall()
     for session in sessions:
         session["is_current"] = session["session_id"] == current_session_id
-        session["created_at"] = session["created_at"].isoformat()
+        session["created_at"] = _utc_timestamp_string(session["created_at"])
+        session["last_active_at"] = _utc_timestamp_string(
+            session["last_active_at"]
+        )
     return {"sessions": sessions}
 
 
@@ -4920,6 +5050,34 @@ def revoke_user_session(
         )
     connection.commit()
     return {"session_id": session_id, "status": "revoked"}
+
+
+@app.post("/me/sessions/logout-others")
+def revoke_other_sessions(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, int]:
+    _, current_session_id = decode_access_token_claims(credentials.credentials)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE deng_link_sessions SET revoked_at = CURRENT_TIMESTAMP
+            WHERE user_id = %s AND session_id != %s AND revoked_at IS NULL
+            """,
+            (user_id, current_session_id),
+        )
+        revoked_count = cursor.rowcount
+        cursor.execute(
+            """
+            INSERT INTO deng_link_activity_history
+                (user_id, activity_type, detail)
+            VALUES (%s, 'settings', 'Logged out other active device sessions')
+            """,
+            (user_id,),
+        )
+    connection.commit()
+    return {"revoked_count": revoked_count}
 
 
 @app.post("/me/logout")
@@ -5321,6 +5479,12 @@ async def update_me(
     current_password: str | None = Form(default=None, max_length=128),
     password: str | None = Form(default=None, min_length=8, max_length=128),
     post_visibility: Literal["public", "friends"] | None = Form(default=None),
+    phone_privacy: Literal["only_me", "friends", "public"] | None = Form(
+        default=None
+    ),
+    email_privacy: Literal["only_me", "friends", "public"] | None = Form(
+        default=None
+    ),
     show_online: bool | None = Form(default=None),
     dark_mode: bool | None = Form(default=None),
     bio: str | None = Form(default=None, max_length=500),
@@ -5330,6 +5494,10 @@ async def update_me(
     connection: pymysql.Connection = Depends(get_db),
 ):
     updates: dict[str, Any] = {}
+    if phone_privacy is not None:
+        updates["phone_privacy"] = phone_privacy
+    if email_privacy is not None:
+        updates["email_privacy"] = email_privacy
     requested_full_name: str | None = None
     requested_dob: date | None = None
     if full_name is not None:
@@ -5818,6 +5986,12 @@ def _feed_records(
         WHERE 1 = 1
           AND (p.post_type <> 'story'
                OR p.created_at >= NOW() - INTERVAL 24 HOUR)
+          AND NOT EXISTS (
+              SELECT 1 FROM deng_link_user_settings hidden
+              WHERE hidden.user_id = %s
+                AND hidden.setting_key = 'hidden_post_ids'
+                AND JSON_CONTAINS(hidden.setting_value, CAST(p.id AS CHAR))
+          )
           AND (
               p.author_id = %s
               OR (
@@ -5898,6 +6072,7 @@ def _feed_records(
           )
     """
     parameters: list[Any] = [
+        user_id,
         user_id,
         user_id,
         user_id,
@@ -7004,7 +7179,9 @@ def get_shareable_profile(
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT u.id, u.full_name, u.dob, u.residence, u.education,
+            SELECT u.id, u.full_name, u.phone, u.email,
+                   u.phone_privacy, u.email_privacy,
+                   u.dob, u.residence, u.education,
                    u.workplace, u.profile_photo,
                    u.cover_photo, u.is_online, u.is_verified,
                    COALESCE((
@@ -7028,6 +7205,8 @@ def get_shareable_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Profile not found",
         )
+    profile.setdefault("phone_privacy", "only_me")
+    profile.setdefault("email_privacy", "only_me")
 
     if "application/json" in request.headers.get("accept", ""):
         friendship_status = "none"
@@ -7052,6 +7231,18 @@ def get_shareable_profile(
                 else:
                     friendship_status = "request_received"
         profile["friendship_status"] = friendship_status
+        is_owner = current_user == profile_id
+        is_friend = friendship_status == "friends"
+        if not is_owner and not (
+            profile.get("phone_privacy") == "public"
+            or (profile.get("phone_privacy") == "friends" and is_friend)
+        ):
+            profile["phone"] = None
+        if not is_owner and not (
+            profile.get("email_privacy") == "public"
+            or (profile.get("email_privacy") == "friends" and is_friend)
+        ):
+            profile["email"] = None
         profile["bio"] = profile.get("bio") or ""
         profile["is_online"] = bool(profile.get("is_online"))
         profile["is_verified"] = bool(profile.get("is_verified"))

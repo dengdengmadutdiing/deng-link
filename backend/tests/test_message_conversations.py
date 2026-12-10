@@ -126,6 +126,12 @@ def test_app_version_returns_github_release_and_fixed_apk_url(monkeypatch):
         def cursor(self, *_):
             return Cursor()
 
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
     result = main.get_app_version(connection=Connection())
 
     assert result["latest_version"] == "1.2.3"
@@ -133,6 +139,8 @@ def test_app_version_returns_github_release_and_fixed_apk_url(monkeypatch):
     assert result["published_at"] == "2026-04-04T12:00:00Z"
     assert result["download_url"] == persisted_url
     assert result["apk_url"] == persisted_url
+    assert result["privacy_policy_text"] == ""
+    assert result["terms_text"] == ""
     assert main.DEFAULT_APP_DOWNLOAD_URL == persisted_url
 
 
@@ -198,6 +206,8 @@ def test_app_version_uses_tidb_values_when_github_release_lookup_fails(monkeypat
                 "about_text": "About from TiDB",
                 "download_url": "https://example.test/old.apk",
                 "release_notes": "TiDB notes",
+                "privacy_policy_text": "",
+                "terms_text": "",
             }
 
     class Connection:
@@ -212,6 +222,110 @@ def test_app_version_uses_tidb_values_when_github_release_lookup_fails(monkeypat
     assert result["apk_url"] == main.DEFAULT_APP_DOWNLOAD_URL
     assert result["release_id"] == ""
     assert result["published_at"] == ""
+
+
+def test_login_session_records_device_metadata(monkeypatch):
+    class Cursor:
+        statement = ""
+        parameters = ()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, statement, parameters):
+            self.statement = statement
+            self.parameters = parameters
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr(main, "record_security_alert", lambda *_: None)
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/login",
+            "headers": [
+                (b"x-device-name", b"Deng Link on Android"),
+                (b"x-device-platform", b"android"),
+            ],
+            "query_string": b"",
+            "server": ("testserver", 80),
+            "client": ("198.51.100.10", 123),
+            "scheme": "http",
+            "http_version": "1.1",
+            "root_path": "",
+        }
+    )
+    connection = Connection()
+
+    token = main.create_access_token(7, connection, request=request)
+
+    assert token
+    assert "device_platform, ip_or_location" in connection.fake_cursor.statement
+    assert connection.fake_cursor.parameters[1:] == (
+        7,
+        "Deng Link on Android",
+        "android",
+        "198.51.100.10",
+    )
+
+
+def test_logout_others_revokes_only_noncurrent_sessions(monkeypatch):
+    class Cursor:
+        rowcount = 3
+
+        def __init__(self):
+            self.statements = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, statement, parameters):
+            self.statements.append((statement, parameters))
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr(
+        main, "decode_access_token_claims", lambda *_: (7, "current-session")
+    )
+    credentials = main.HTTPAuthorizationCredentials(
+        scheme="Bearer",
+        credentials="current-token",
+    )
+    connection = Connection()
+
+    response = main.revoke_other_sessions(
+        credentials=credentials,
+        user_id=7,
+        connection=connection,
+    )
+
+    assert response == {"revoked_count": 3}
+    update_sql, parameters = connection.fake_cursor.statements[0]
+    assert "session_id != %s" in update_sql
+    assert parameters == (7, "current-session")
 
 
 def test_heartbeat_updates_online_presence():
@@ -269,6 +383,8 @@ def test_app_info_put_persists_apk_url_for_subsequent_get(monkeypatch):
             "latest_version": "2.0.0",
             "release_id": "98765",
             "published_at": "2026-04-04T12:00:00Z",
+            "privacy_policy_text": "",
+            "terms_text": "",
             "release_notes": "",
         },
     )
@@ -323,6 +439,8 @@ def test_app_info_put_persists_apk_url_for_subsequent_get(monkeypatch):
         about_text="Updated about text",
         apk_url="https://downloads.example.test/DengLink.apk",
         release_notes="Updated release notes",
+        privacy_policy_text="Updated privacy policy",
+        terms_text="Updated terms",
     )
 
     updated = main.update_app_info(payload, user_id=7, connection=connection)
@@ -337,6 +455,8 @@ def test_app_info_put_persists_apk_url_for_subsequent_get(monkeypatch):
         "apk_url": main.DEFAULT_APP_DOWNLOAD_URL,
         "release_id": "98765",
         "published_at": "2026-04-04T12:00:00Z",
+        "privacy_policy_text": "Updated privacy policy",
+        "terms_text": "Updated terms",
     }
 
 
@@ -391,6 +511,10 @@ def test_json_profile_includes_friendship_status():
                 return {
                     "id": 2,
                     "full_name": "Profile Owner",
+                    "phone": "+21190000000",
+                    "email": "owner@example.test",
+                    "phone_privacy": "friends",
+                    "email_privacy": "public",
                     "dob": None,
                     "profile_photo": None,
                     "cover_photo": None,
@@ -427,6 +551,9 @@ def test_json_profile_includes_friendship_status():
     )
 
     assert json.loads(response.body)["friendship_status"] == "request_received"
+    profile_data = json.loads(response.body)
+    assert profile_data["phone"] is None
+    assert profile_data["email"] == "owner@example.test"
 
 
 def test_global_feed_is_not_scoped_to_the_current_author():
@@ -898,6 +1025,8 @@ def test_admin_app_info_update_persists_across_app_version_requests(
         "about_text": "Persisted TiDB app details",
         "apk_url": "https://downloads.example.test/DengLink.apk",
         "release_notes": "Persisted release notes",
+        "privacy_policy_text": "Current privacy policy",
+        "terms_text": "Current terms",
     }
 
     updated = api_client.put("/admin/app-info", headers=headers, json=expected)
@@ -913,6 +1042,8 @@ def test_admin_app_info_update_persists_across_app_version_requests(
     assert app_info["release_notes"] == expected["release_notes"]
     assert app_info["release_id"] == "31415"
     assert app_info["published_at"] == "2026-04-04T12:00:00Z"
+    assert app_info["privacy_policy_text"] == expected["privacy_policy_text"]
+    assert app_info["terms_text"] == expected["terms_text"]
 
 
 def test_http_call_signal_is_saved_and_broadcast(monkeypatch):

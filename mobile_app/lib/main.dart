@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'app_version.dart';
@@ -8,6 +9,7 @@ import 'screens/auth_screen.dart';
 import 'screens/home_screen.dart';
 import 'l10n/deng_link_strings.dart';
 import 'widgets/responsive_app_frame.dart';
+import 'utils/apk_download_visibility.dart';
 
 void main() {
   runApp(const DengLinkApp());
@@ -37,25 +39,60 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   String? _sessionRestoreError;
   Timer? _heartbeatTimer;
   Future<void>? _heartbeatRequest;
+  Timer? _healthPingTimer;
+  Future<void>? _healthPingRequest;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (kIsWeb) hideIosStandaloneApkDownload();
+    _startHealthPings();
     unawaited(_restoreSession());
     unawaited(_checkAppVersion());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && _profile != null) {
-      _startForegroundHeartbeat();
-      unawaited(_reconnectLiveStatus());
+    if (state == AppLifecycleState.resumed) {
+      _startHealthPings();
+      if (_profile != null) {
+        _startForegroundHeartbeat();
+        unawaited(_reconnectLiveStatus());
+      }
     } else if ((state == AppLifecycleState.paused ||
-            state == AppLifecycleState.detached) &&
-        _profile != null) {
-      unawaited(_markOffline());
+        state == AppLifecycleState.detached)) {
+      _healthPingTimer?.cancel();
+      _healthPingTimer = null;
+      if (_profile != null) unawaited(_markOffline());
     }
+  }
+
+  void _startHealthPings() {
+    _healthPingTimer?.cancel();
+    unawaited(_pingBackend());
+    _healthPingTimer = Timer.periodic(
+      const Duration(minutes: 4),
+      (_) => unawaited(_pingBackend()),
+    );
+  }
+
+  Future<void> _pingBackend() {
+    final pending = _healthPingRequest;
+    if (pending != null) return pending;
+    late final Future<void> request;
+    request = _api
+        .pingHealth()
+        .catchError((Object error) {
+          debugPrint('Background server wake-up failed: $error');
+        })
+        .whenComplete(() {
+          if (identical(_healthPingRequest, request)) {
+            _healthPingRequest = null;
+          }
+        });
+    _healthPingRequest = request;
+    return request;
   }
 
   void _startForegroundHeartbeat() {
@@ -155,6 +192,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   }
 
   Future<void> _checkAppVersion() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     try {
       final appInfo = await _api.getAppVersion();
       if (!await _api.isUpdateAvailable(appInfo, currentAppVersion)) {
@@ -363,6 +401,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _heartbeatTimer?.cancel();
+    _healthPingTimer?.cancel();
     unawaited(_api.dispose());
     super.dispose();
   }

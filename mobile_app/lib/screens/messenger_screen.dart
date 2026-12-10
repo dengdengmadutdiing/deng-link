@@ -532,6 +532,8 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    _messages.addAll(widget.api.cachedMessagesFor(_friendId));
+    _loading = _messages.isEmpty;
     _eventSubscription = widget.api.events.listen(_handleEvent);
     unawaited(_loadMessages());
     unawaited(_loadConversationTimer());
@@ -551,7 +553,7 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _loadMessages() async {
     if (!mounted) return;
     setState(() {
-      _loading = true;
+      _loading = _messages.isEmpty;
       _loadError = null;
       _readError = null;
       _error = null;
@@ -607,6 +609,7 @@ class _ChatScreenState extends State<ChatScreen> {
           };
         }
       });
+      unawaited(widget.api.cacheMessagesFor(_friendId, _messages));
       return;
     }
     if (event['type'] == 'message_deleted') {
@@ -670,6 +673,7 @@ class _ChatScreenState extends State<ChatScreen> {
         _messages.add(message);
       }
     });
+    unawaited(widget.api.cacheMessagesFor(_friendId, _messages));
     _scheduleExpiry();
   }
 
@@ -753,6 +757,7 @@ class _ChatScreenState extends State<ChatScreen> {
         _messages.removeAt(index);
       }
     });
+    unawaited(widget.api.cacheMessagesFor(_friendId, _messages));
     _scheduleExpiry();
   }
 
@@ -1117,6 +1122,7 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
         ),
       );
+      if (mounted) FocusManager.instance.primaryFocus?.unfocus();
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1367,6 +1373,9 @@ class _MessageBubble extends StatelessWidget {
     final callMetadata = message['call_metadata'];
     final isVideoCall =
         callMetadata is Map && callMetadata['call_type'] == 'video';
+    final callLogText = isCallLog
+        ? _callLogText(message, isVideo: isVideoCall)
+        : null;
     final mediaUrl = isMediaMessage
         ? _mediaUrl(baseUrl, '${message['media_url']}')
         : null;
@@ -1429,7 +1438,8 @@ class _MessageBubble extends StatelessWidget {
                             const SizedBox(width: 8),
                             Flexible(
                               child: Text(
-                                '${message['content'] ?? 'Call'}',
+                                callLogText ??
+                                    '${message['content'] ?? 'Call'}',
                                 style: TextStyle(
                                   color: isMine ? Colors.white : null,
                                 ),
@@ -1520,6 +1530,36 @@ class _MessageBubble extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+String _callLogText(Map<String, dynamic> message, {required bool isVideo}) {
+  final kind = isVideo ? 'Video' : 'Audio';
+  final metadata = message['call_metadata'];
+  if (metadata is! Map) return '${message['content'] ?? 'Call'}';
+  switch (metadata['outcome']) {
+    case 'completed':
+      final content = message['content']?.toString() ?? '';
+      final durationFromContent = content.contains('·')
+          ? content.split('·').skip(1).join('·').trim()
+          : '';
+      final durationSeconds = int.tryParse(
+        '${metadata['duration_seconds'] ?? 0}',
+      );
+      final duration = durationFromContent.isNotEmpty
+          ? durationFromContent
+          : durationSeconds == null
+          ? ''
+          : durationSeconds >= 60
+          ? '${durationSeconds ~/ 60}m ${durationSeconds % 60}s'
+          : '${durationSeconds}s';
+      return duration.isEmpty ? '$kind Call' : '$kind Call · $duration';
+    case 'missed':
+      return 'Missed $kind Call';
+    case 'cancelled':
+      return '$kind Call cancelled';
+    default:
+      return '${message['content'] ?? 'Call'}';
   }
 }
 

@@ -65,6 +65,84 @@ void main() {
     await restoredApi.dispose();
   });
 
+  test(
+    'persists friends, notifications, feeds and profile snapshots',
+    () async {
+      final friend = {'id': 7, 'full_name': 'Friend'};
+      final post = {'id': 101, 'content': 'Cached feed post'};
+      final profile = {
+        'id': 8,
+        'full_name': 'Cached profile',
+        'phone': '+21190000000',
+        'email': 'profile@example.test',
+      };
+      final client = MockClient((request) async {
+        if (request.url.path == '/login') {
+          return http.Response(
+            jsonEncode({
+              'token': 'cache-token',
+              'user': {'id': 42, 'full_name': 'Test User'},
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/posts') {
+          return http.Response(
+            jsonEncode({
+              'posts': [post],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/friends') {
+          return http.Response(
+            jsonEncode({
+              'friends': [friend],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/notifications') {
+          return http.Response(
+            jsonEncode({
+              'notifications': [
+                {'id': 5, 'detail': 'Cached alert'},
+              ],
+              'unread_count': 1,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/profiles/8') {
+          return http.Response(jsonEncode(profile), 200);
+        }
+        return http.Response('Not found', 404);
+      });
+      final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+      await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+      await api.getPosts(postType: 'post');
+      await api.getFriends();
+      await api.getNotifications();
+      await api.getProfile(8);
+
+      final restoredApi = ApiService(
+        baseUrl: 'http://127.0.0.1:8000',
+        client: MockClient((_) async => http.Response('Offline', 503)),
+      );
+      await restoredApi.restoreSession();
+      expect(restoredApi.cachedPostsFor(postType: 'post'), [post]);
+      expect(restoredApi.cachedFriends, [friend]);
+      expect(restoredApi.cachedNotifications?['unread_count'], 1);
+      expect(restoredApi.cachedProfileFor(8), {
+        'id': 8,
+        'full_name': 'Cached profile',
+      });
+
+      await api.dispose();
+      await restoredApi.dispose();
+    },
+  );
+
   test('caches conversations per restored user', () async {
     final conversation = {
       'id': 7,
@@ -122,6 +200,57 @@ void main() {
     await restoredApi.dispose();
   });
 
+  test('restores cached message threads for immediate chat display', () async {
+    final messages = [
+      {
+        'id': 101,
+        'sender_id': 42,
+        'recipient_id': 7,
+        'content': 'Cached message',
+        'created_at': '2026-05-02T12:00:00Z',
+      },
+    ];
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'message-cache-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/conversations') {
+        return http.Response(
+          jsonEncode({
+            'conversations': [
+              {'id': 7, 'full_name': 'Friend'},
+            ],
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/messages/7') {
+        return http.Response(jsonEncode({'messages': messages}), 200);
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+    await api.getConversations();
+    await api.getMessages(7);
+
+    final restoredApi = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: client,
+    );
+    await restoredApi.restoreSession();
+
+    expect(restoredApi.cachedMessagesFor(7), messages);
+    await api.dispose();
+    await restoredApi.dispose();
+  });
+
   test('loads active users from the active-users endpoint', () async {
     final user = {
       'id': 51,
@@ -169,6 +298,8 @@ void main() {
           'release_notes': 'Bug fixes and improvements.',
           'release_id': '23',
           'published_at': '2026-05-01T12:00:00Z',
+          'privacy_policy_text': 'Privacy text',
+          'terms_text': 'Terms text',
         }),
         200,
       );
@@ -183,6 +314,8 @@ void main() {
       'release_notes': 'Bug fixes and improvements.',
       'release_id': '23',
       'published_at': '2026-05-01T12:00:00Z',
+      'privacy_policy_text': 'Privacy text',
+      'terms_text': 'Terms text',
     });
     await api.dispose();
   });
@@ -196,6 +329,8 @@ void main() {
       'release_notes': 'Release notes',
       'release_id': '42',
       'published_at': '2026-06-01T00:00:00Z',
+      'privacy_policy_text': 'Privacy text',
+      'terms_text': 'Terms text',
     };
     final onlineApi = ApiService(
       baseUrl: 'http://127.0.0.1:8000',

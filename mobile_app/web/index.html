@@ -33,6 +33,10 @@
   <title>Deng Link</title>
   <link rel="manifest" href="manifest.json">
   <style>
+    .hide-apk-download .apk-download {
+      display: none !important;
+    }
+
     .apk-download {
       position: fixed;
       right: 16px;
@@ -47,6 +51,20 @@
       box-shadow: 0 2px 8px #0003;
     }
   </style>
+  <script>
+    (() => {
+      const userAgent = window.navigator.userAgent || '';
+      const isIos = /iPhone|iPad|iPod/i.test(userAgent) ||
+        (window.navigator.platform === 'MacIntel' &&
+          window.navigator.maxTouchPoints > 1);
+      const isStandalone =
+        window.matchMedia('(display-mode: standalone)').matches ||
+        window.navigator.standalone === true;
+      if (isIos || isStandalone) {
+        document.documentElement.classList.add('hide-apk-download');
+      }
+    })();
+  </script>
 </head>
 <body>
   <a

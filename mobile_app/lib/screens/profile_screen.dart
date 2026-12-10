@@ -64,6 +64,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   void initState() {
     super.initState();
+    final userId = int.tryParse('${widget.profile['id']}');
+    if (userId != null) {
+      _posts = widget.api.cachedPostsFor(authorId: userId);
+      _loading = _posts.isEmpty;
+    }
+    if (widget.isOwnProfile) _friends = widget.api.cachedFriends;
     _friendshipStatus =
         widget.profile['friendship_status']?.toString() ?? 'none';
     _friendRequestSent = _friendshipStatus == 'request_sent';
@@ -101,7 +107,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = error is ApiException ? error.message : '$error';
+        _error = _posts.isEmpty
+            ? error is ApiException
+                  ? error.message
+                  : '$error'
+            : null;
       });
     }
   }
@@ -233,6 +243,50 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _showChronicleActions(Map<String, dynamic> post) async {
+    final postId = int.tryParse('${post['id']}');
+    final saved = post['saved_by_me'] == true;
+    final muted =
+        postId != null &&
+        (_settings['muted_post_alerts'] as List? ?? const []).contains(postId);
+    final options = widget.isOwnProfile
+        ? [
+            ('revise', 'Edit Post', Icons.edit_outlined),
+            (
+              'pin',
+              post['is_pinned'] == true
+                  ? 'Unpin from Profile'
+                  : 'Pin to Profile',
+              Icons.push_pin_outlined,
+            ),
+            (
+              'vault',
+              saved ? 'Unsave Post' : 'Save Post',
+              Icons.bookmark_border,
+            ),
+            ('copy', 'Copy Link', Icons.link_outlined),
+            (
+              'mute',
+              muted ? 'Turn On Notifications' : 'Turn Off Notifications',
+              Icons.notifications_off_outlined,
+            ),
+            ('erase', 'Erase Post', Icons.delete_forever_rounded),
+            ('spread', 'Spread Post', Icons.share_outlined),
+            ('reply', 'Reply Audience', Icons.forum_outlined),
+            ('tag', 'Tag Connections', Icons.person_add_alt_1),
+            ('audience', 'Edit Audience', Icons.visibility_outlined),
+            ('boost', 'Boost / Sponsor Post', Icons.campaign_outlined),
+            ('archive', 'Store in Archive', Icons.archive_outlined),
+          ]
+        : [
+            (
+              'vault',
+              saved ? 'Unsave Post' : 'Save Post',
+              Icons.bookmark_border,
+            ),
+            ('copy', 'Copy Link', Icons.link_outlined),
+            ('hide', 'Hide Post', Icons.visibility_off_outlined),
+            ('report', 'Report Post', Icons.flag_outlined),
+          ];
     final action = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -241,19 +295,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
           shrinkWrap: true,
           children: [
             const ListTile(title: Text('Post actions')),
-            for (final option in const [
-              ('mute', 'Mute Post Alerts', Icons.notifications_off_outlined),
-              ('vault', 'Save to Vault', Icons.bookmark_border),
-              ('spread', 'Spread Post', Icons.share_outlined),
-              ('reply', 'Reply Audience', Icons.forum_outlined),
-              ('tag', 'Tag Connections', Icons.person_add_alt_1),
-              ('audience', 'Edit Audience', Icons.visibility_outlined),
-              ('boost', 'Boost / Sponsor Post', Icons.campaign_outlined),
-              ('archive', 'Store in Archive', Icons.archive_outlined),
-              ('erase', 'Erase Post', Icons.delete_forever_rounded),
-              ('revise', 'Revise Post', Icons.edit_outlined),
-              ('copy', 'Copy Post Link', Icons.link_outlined),
-            ])
+            for (final option in options)
               ListTile(
                 leading: Icon(
                   option.$3,
@@ -271,18 +313,38 @@ class _ProfileScreenState extends State<ProfileScreen> {
         ),
       ),
     );
-    if (!mounted || action == null) return;
-    final postId = int.tryParse('${post['id']}');
-    if (postId == null) return;
+    if (!mounted || action == null || postId == null) return;
     switch (action) {
       case 'mute':
-        if (await _savePostPreference('muted_post_alerts', postId)) {
-          _showMessage('Post alerts muted.');
+        final shouldUnmute = muted;
+        if (await _savePostPreference(
+          'muted_post_alerts',
+          postId,
+          remove: shouldUnmute,
+        )) {
+          _showMessage(
+            shouldUnmute
+                ? 'Post notifications turned on.'
+                : 'Post notifications turned off.',
+          );
         }
       case 'vault':
         try {
-          await widget.api.toggleSavedPost(postId);
-          _showMessage('Post saved to your Vault.');
+          final response = await widget.api.toggleSavedPost(postId);
+          if (mounted) {
+            setState(() {
+              final index = _posts.indexWhere((item) => item['id'] == postId);
+              if (index >= 0) {
+                _posts[index] = {
+                  ..._posts[index],
+                  'saved_by_me': response['saved'] == true,
+                };
+              }
+            });
+            _showMessage(
+              response['saved'] == true ? 'Post saved.' : 'Post unsaved.',
+            );
+          }
         } catch (error) {
           _showMessage(error is ApiException ? error.message : '$error');
         }
@@ -293,6 +355,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
       case 'tag':
       case 'revise':
         await _editChroniclePost(post);
+      case 'pin':
+        await _togglePinned(post);
       case 'audience':
         await _changePostAudience(post);
       case 'boost':
@@ -309,6 +373,59 @@ class _ProfileScreenState extends State<ProfileScreen> {
         }
       case 'copy':
         await _copyPostLink(post);
+      case 'hide':
+        if (await _savePostPreference('hidden_post_ids', postId) && mounted) {
+          setState(
+            () => _posts.removeWhere((item) => item['id'] == post['id']),
+          );
+          _showMessage('Post hidden from your feed.');
+        }
+      case 'report':
+        await _reportChroniclePost(post);
+    }
+  }
+
+  Future<void> _reportChroniclePost(Map<String, dynamic> post) async {
+    const reasons = [
+      'Spam',
+      'Harassment or bullying',
+      'Hate speech',
+      'Violence or dangerous content',
+      'False information',
+      'Other',
+    ];
+    final reason = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const ListTile(title: Text('Report Post')),
+            for (final option in reasons)
+              ListTile(
+                title: Text(option),
+                onTap: () => Navigator.pop(context, option),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (reason == null) return;
+    final postType = post['post_type']?.toString();
+    try {
+      await widget.api.reportContent(
+        contentType: postType == 'story' || postType == 'reel'
+            ? postType!
+            : 'post',
+        contentId: '${post['id']}',
+        reason: reason,
+      );
+      if (mounted) _showMessage('Report submitted for review.');
+    } catch (error) {
+      if (mounted) {
+        _showMessage(error is ApiException ? error.message : '$error');
+      }
     }
   }
 
@@ -1551,12 +1668,11 @@ class _ChroniclePost extends StatelessWidget {
                           : Icons.push_pin_outlined,
                     ),
                   ),
-                if (isOwner)
-                  IconButton(
-                    tooltip: 'Post actions',
-                    onPressed: onActions,
-                    icon: const Icon(Icons.more_horiz_rounded),
-                  ),
+                IconButton(
+                  tooltip: 'Post actions',
+                  onPressed: onActions,
+                  icon: const Icon(Icons.more_horiz_rounded),
+                ),
               ],
             ),
             const SizedBox(height: 4),

@@ -59,6 +59,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final Map<String, List<Map<String, dynamic>>> _incomingCallCandidates = {};
   final Set<String> _cancelledIncomingCalls = {};
   final Set<String> _seenIncomingCalls = {};
+  final Set<int> _mutedPostIds = {};
   List<Map<String, dynamic>> _posts = [];
   List<Map<String, dynamic>> _stories = [];
   List<Map<String, dynamic>> _reels = [];
@@ -92,15 +93,41 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _isConnected = widget.connectionError == null;
+    final cachedPosts =
+        [
+          ...widget.api.cachedPostsFor(postType: 'post'),
+          ...widget.api.cachedPostsFor(postType: 'event'),
+        ]..sort(
+          (first, second) =>
+              '${second['created_at']}'.compareTo('${first['created_at']}'),
+        );
+    _posts = cachedPosts.map(_withAuthorVerification).toList();
+    _stories = widget.api
+        .cachedPostsFor(postType: 'story')
+        .map(_withAuthorVerification)
+        .toList();
+    _reels = widget.api
+        .cachedPostsFor(clipsOnly: true)
+        .map(_withAuthorVerification)
+        .toList();
+    _friends = widget.api.cachedFriends;
+    final cachedNotifications = widget.api.cachedNotifications;
+    final notifications = cachedNotifications?['notifications'];
+    if (notifications is List) {
+      _notifications.addAll(notifications.whereType<Map<String, dynamic>>());
+    }
+    _unreadNotifications =
+        int.tryParse('${cachedNotifications?['unread_count'] ?? 0}') ?? 0;
     _eventSubscription = widget.api.events.listen(_handleEvent);
     for (final event in widget.api.takePendingIncomingCalls()) {
       _handleEvent(event);
     }
     if (widget.api.isAuthenticated) {
       unawaited(widget.api.prefetchConversations());
-      _isLoadingFeed = true;
+      unawaited(_loadMutedPostIds());
+      _isLoadingFeed = _posts.isEmpty && _stories.isEmpty && _reels.isEmpty;
       unawaited(_loadInitialContent());
-      _isLoadingFriends = true;
+      _isLoadingFriends = _friends.isEmpty;
       unawaited(_loadFriends());
       unawaited(_loadActiveLiveBroadcasts());
       unawaited(_refreshUnreadMessages());
@@ -843,6 +870,159 @@ class _HomeScreenState extends State<HomeScreen> {
       _showMessage(
         saved ? 'Post added to Saved Vault.' : 'Removed from Saved Vault.',
       );
+    } catch (error) {
+      if (mounted) {
+        _showMessage(error is ApiException ? error.message : '$error');
+      }
+    }
+  }
+
+  Future<void> _loadMutedPostIds() async {
+    try {
+      final settings = await widget.api.getUserSettings();
+      final values = (settings['muted_post_alerts'] as List? ?? const [])
+          .map((value) => int.tryParse('$value'))
+          .whereType<int>();
+      if (mounted) setState(() => _mutedPostIds.addAll(values));
+    } catch (error) {
+      debugPrint('Could not load muted post alerts: $error');
+    }
+  }
+
+  Future<void> _togglePostPin(Map<String, dynamic> post) async {
+    final postId = int.tryParse('${post['id']}');
+    if (postId == null) return;
+    final pinned = post['is_pinned'] != true;
+    try {
+      final updated = await widget.api.setPostPinned(postId, pinned);
+      if (!mounted) return;
+      setState(() => _upsertPost(updated));
+      _showMessage(pinned ? 'Post pinned to your profile.' : 'Post unpinned.');
+    } catch (error) {
+      if (mounted) {
+        _showMessage(error is ApiException ? error.message : '$error');
+      }
+    }
+  }
+
+  Future<void> _copyPostLink(Map<String, dynamic> post) async {
+    final postId = int.tryParse('${post['id']}');
+    final authorId = int.tryParse('${post['author_id']}');
+    if (postId == null || authorId == null) {
+      _showMessage('Could not create a post link.');
+      return;
+    }
+    final link = Uri.parse(widget.api.baseUrl).replace(
+      path: '/profiles/$authorId',
+      queryParameters: {'post': '$postId'},
+    );
+    await Clipboard.setData(ClipboardData(text: link.toString()));
+    _showMessage('Post link copied.');
+  }
+
+  Future<void> _togglePostNotifications(Map<String, dynamic> post) async {
+    final postId = int.tryParse('${post['id']}');
+    if (postId == null) return;
+    try {
+      final settings = await widget.api.getUserSettings();
+      final muted = (settings['muted_post_alerts'] as List? ?? const [])
+          .map((value) => int.tryParse('$value'))
+          .whereType<int>()
+          .toSet();
+      final mute = !muted.contains(postId);
+      if (mute) {
+        muted.add(postId);
+      } else {
+        muted.remove(postId);
+      }
+      await widget.api.updateUserSettings({
+        'muted_post_alerts': muted.toList()..sort(),
+      });
+      if (!mounted) return;
+      setState(() {
+        if (mute) {
+          _mutedPostIds.add(postId);
+        } else {
+          _mutedPostIds.remove(postId);
+        }
+      });
+      _showMessage(
+        mute
+            ? 'Post notifications turned off.'
+            : 'Post notifications turned on.',
+      );
+    } catch (error) {
+      if (mounted) {
+        _showMessage(error is ApiException ? error.message : '$error');
+      }
+    }
+  }
+
+  Future<void> _hidePost(Map<String, dynamic> post) async {
+    final postId = int.tryParse('${post['id']}');
+    if (postId == null) return;
+    try {
+      final settings = await widget.api.getUserSettings();
+      final hidden =
+          (settings['hidden_post_ids'] as List? ?? const [])
+              .map((value) => int.tryParse('$value'))
+              .whereType<int>()
+              .toSet()
+            ..add(postId);
+      await widget.api.updateUserSettings({
+        'hidden_post_ids': hidden.toList()..sort(),
+      });
+      if (!mounted) return;
+      setState(() {
+        for (final posts in [_posts, _stories, _reels]) {
+          posts.removeWhere((item) => int.tryParse('${item['id']}') == postId);
+        }
+      });
+      _showMessage('Post hidden from your feed.');
+    } catch (error) {
+      if (mounted) {
+        _showMessage(error is ApiException ? error.message : '$error');
+      }
+    }
+  }
+
+  Future<void> _reportPost(Map<String, dynamic> post) async {
+    const reasons = [
+      'Spam',
+      'Harassment or bullying',
+      'Hate speech',
+      'Violence or dangerous content',
+      'False information',
+      'Other',
+    ];
+    final reason = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const ListTile(title: Text('Report Post')),
+            for (final option in reasons)
+              ListTile(
+                title: Text(option),
+                onTap: () => Navigator.pop(context, option),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (reason == null || !mounted) return;
+    final postType = post['post_type']?.toString();
+    try {
+      await widget.api.reportContent(
+        contentType: postType == 'story' || postType == 'reel'
+            ? postType!
+            : 'post',
+        contentId: '${post['id']}',
+        reason: reason,
+      );
+      if (mounted) _showMessage('Report submitted for review.');
     } catch (error) {
       if (mounted) {
         _showMessage(error is ApiException ? error.message : '$error');
@@ -2049,6 +2229,14 @@ class _HomeScreenState extends State<HomeScreen> {
               onReact: () => _chooseReaction(post),
               onEdit: () => _editPost(post),
               onDelete: () => _deletePost(post),
+              onTogglePin: () => _togglePostPin(post),
+              onCopyLink: () => _copyPostLink(post),
+              onToggleNotifications: () => _togglePostNotifications(post),
+              notificationsOff: _mutedPostIds.contains(
+                int.tryParse('${post['id']}'),
+              ),
+              onHide: () => _hidePost(post),
+              onReport: () => _reportPost(post),
               onOpenProfile: () => _openUserProfile({'id': post['author_id']}),
             ),
       ],
@@ -2484,6 +2672,16 @@ class _HomeScreenState extends State<HomeScreen> {
                       onShare: () => _sharePost(post),
                       onEdit: () => _editPost(post),
                       onDelete: () => _deletePost(post),
+                      onSave: () => _toggleSavedPost(post),
+                      onTogglePin: () => _togglePostPin(post),
+                      onCopyLink: () => _copyPostLink(post),
+                      onToggleNotifications: () =>
+                          _togglePostNotifications(post),
+                      notificationsOff: _mutedPostIds.contains(
+                        int.tryParse('${post['id']}'),
+                      ),
+                      onHide: () => _hidePost(post),
+                      onReport: () => _reportPost(post),
                     );
                   },
                 ),
@@ -3687,6 +3885,12 @@ class _PostCard extends StatelessWidget {
     required this.onReact,
     required this.onEdit,
     required this.onDelete,
+    required this.onTogglePin,
+    required this.onCopyLink,
+    required this.onToggleNotifications,
+    required this.notificationsOff,
+    required this.onHide,
+    required this.onReport,
     required this.onOpenProfile,
   });
 
@@ -3701,6 +3905,12 @@ class _PostCard extends StatelessWidget {
   final VoidCallback onReact;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final VoidCallback onTogglePin;
+  final VoidCallback onCopyLink;
+  final VoidCallback onToggleNotifications;
+  final bool notificationsOff;
+  final VoidCallback onHide;
+  final VoidCallback onReport;
   final VoidCallback onOpenProfile;
 
   @override
@@ -3827,36 +4037,78 @@ class _PostCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (int.tryParse('${post['author_id']}') == currentUserId)
-                  PopupMenuButton<String>(
-                    tooltip: 'Post options',
-                    onSelected: (action) {
-                      if (action == 'edit') onEdit();
-                      if (action == 'delete') onDelete();
-                    },
-                    itemBuilder: (context) => [
-                      if (canEdit)
-                        const PopupMenuItem(
-                          value: 'edit',
-                          child: Text('Edit Post'),
-                        ),
+                PopupMenuButton<String>(
+                  tooltip: 'Post options',
+                  onSelected: (action) {
+                    switch (action) {
+                      case 'edit':
+                        onEdit();
+                      case 'pin':
+                        onTogglePin();
+                      case 'save':
+                        onSave();
+                      case 'copy':
+                        onCopyLink();
+                      case 'notifications':
+                        onToggleNotifications();
+                      case 'delete':
+                        onDelete();
+                      case 'hide':
+                        onHide();
+                      case 'report':
+                        onReport();
+                    }
+                  },
+                  itemBuilder: (context) => [
+                    if (isOwnPost && canEdit)
                       const PopupMenuItem(
-                        value: 'delete',
-                        child: ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: Icon(
-                            Icons.delete_forever_rounded,
-                            color: Color(0xFFD32F2F),
-                          ),
-                          title: Text(
-                            'Erase Post',
-                            style: TextStyle(color: Color(0xFFD32F2F)),
-                          ),
+                        value: 'edit',
+                        child: Text('Edit Post'),
+                      ),
+                    if (isOwnPost)
+                      PopupMenuItem(
+                        value: 'pin',
+                        child: Text(
+                          post['is_pinned'] == true
+                              ? 'Unpin from Profile'
+                              : 'Pin to Profile',
                         ),
                       ),
+                    PopupMenuItem(
+                      value: 'save',
+                      child: Text(saved ? 'Unsave Post' : 'Save Post'),
+                    ),
+                    const PopupMenuItem(
+                      value: 'copy',
+                      child: Text('Copy Link'),
+                    ),
+                    if (isOwnPost)
+                      PopupMenuItem(
+                        value: 'notifications',
+                        child: Text(
+                          notificationsOff
+                              ? 'Turn On Notifications'
+                              : 'Turn Off Notifications',
+                        ),
+                      ),
+                    if (isOwnPost)
+                      const PopupMenuItem(
+                        value: 'delete',
+                        child: Text('Erase Post'),
+                      )
+                    else ...[
+                      const PopupMenuItem(
+                        value: 'hide',
+                        child: Text('Hide Post'),
+                      ),
+                      const PopupMenuItem(
+                        value: 'report',
+                        child: Text('Report Post'),
+                      ),
                     ],
-                    icon: const Icon(Icons.more_vert),
-                  ),
+                  ],
+                  icon: const Icon(Icons.more_vert),
+                ),
               ],
             ),
             if (taggedPeople.isNotEmpty) ...[
@@ -4588,6 +4840,13 @@ class _ReelPage extends StatefulWidget {
     required this.onShare,
     required this.onEdit,
     required this.onDelete,
+    required this.onSave,
+    required this.onTogglePin,
+    required this.onCopyLink,
+    required this.onToggleNotifications,
+    required this.notificationsOff,
+    required this.onHide,
+    required this.onReport,
   });
 
   final Map<String, dynamic> post;
@@ -4600,6 +4859,13 @@ class _ReelPage extends StatefulWidget {
   final VoidCallback onShare;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final VoidCallback onSave;
+  final VoidCallback onTogglePin;
+  final VoidCallback onCopyLink;
+  final VoidCallback onToggleNotifications;
+  final bool notificationsOff;
+  final VoidCallback onHide;
+  final VoidCallback onReport;
 
   @override
   State<_ReelPage> createState() => _ReelPageState();
@@ -4762,46 +5028,92 @@ class _ReelPageState extends State<_ReelPage> {
               ),
             ),
           ),
-          if (int.tryParse('${post['author_id']}') == widget.currentUserId)
-            Positioned(
-              top: 8,
-              right: 12,
-              child: SafeArea(
-                child: Material(
-                  color: Colors.black45,
-                  shape: const CircleBorder(),
-                  child: PopupMenuButton<String>(
-                    tooltip: 'Post options',
-                    icon: const Icon(Icons.more_vert, color: Colors.white),
-                    onSelected: (action) {
-                      if (action == 'edit') widget.onEdit();
-                      if (action == 'delete') widget.onDelete();
-                    },
-                    itemBuilder: (context) => [
-                      if (widget.canEdit)
-                        const PopupMenuItem(
-                          value: 'edit',
-                          child: Text('Edit Post'),
-                        ),
+          Positioned(
+            top: 8,
+            right: 12,
+            child: SafeArea(
+              child: Material(
+                color: Colors.black45,
+                shape: const CircleBorder(),
+                child: PopupMenuButton<String>(
+                  tooltip: 'Post options',
+                  icon: const Icon(Icons.more_vert, color: Colors.white),
+                  onSelected: (action) {
+                    switch (action) {
+                      case 'edit':
+                        widget.onEdit();
+                      case 'pin':
+                        widget.onTogglePin();
+                      case 'save':
+                        widget.onSave();
+                      case 'copy':
+                        widget.onCopyLink();
+                      case 'notifications':
+                        widget.onToggleNotifications();
+                      case 'delete':
+                        widget.onDelete();
+                      case 'hide':
+                        widget.onHide();
+                      case 'report':
+                        widget.onReport();
+                    }
+                  },
+                  itemBuilder: (context) => [
+                    if (isOwnPost && widget.canEdit)
                       const PopupMenuItem(
-                        value: 'delete',
-                        child: ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: Icon(
-                            Icons.delete_forever_rounded,
-                            color: Color(0xFFD32F2F),
-                          ),
-                          title: Text(
-                            'Erase Post',
-                            style: TextStyle(color: Color(0xFFD32F2F)),
-                          ),
+                        value: 'edit',
+                        child: Text('Edit Post'),
+                      ),
+                    if (isOwnPost)
+                      PopupMenuItem(
+                        value: 'pin',
+                        child: Text(
+                          post['is_pinned'] == true
+                              ? 'Unpin from Profile'
+                              : 'Pin to Profile',
                         ),
                       ),
+                    PopupMenuItem(
+                      value: 'save',
+                      child: Text(
+                        post['saved_by_me'] == true
+                            ? 'Unsave Post'
+                            : 'Save Post',
+                      ),
+                    ),
+                    const PopupMenuItem(
+                      value: 'copy',
+                      child: Text('Copy Link'),
+                    ),
+                    if (isOwnPost)
+                      PopupMenuItem(
+                        value: 'notifications',
+                        child: Text(
+                          widget.notificationsOff
+                              ? 'Turn On Notifications'
+                              : 'Turn Off Notifications',
+                        ),
+                      ),
+                    if (isOwnPost)
+                      const PopupMenuItem(
+                        value: 'delete',
+                        child: Text('Erase Post'),
+                      )
+                    else ...[
+                      const PopupMenuItem(
+                        value: 'hide',
+                        child: Text('Hide Post'),
+                      ),
+                      const PopupMenuItem(
+                        value: 'report',
+                        child: Text('Report Post'),
+                      ),
                     ],
-                  ),
+                  ],
                 ),
               ),
             ),
+          ),
           Positioned(
             left: 18,
             right: 76,

@@ -52,6 +52,7 @@ class _CallScreenState extends State<CallScreen> {
   Timer? _durationTimer;
   Timer? _callStatusPollingTimer;
   Timer? _signalPollingTimer;
+  Timer? _terminalStatusTimer;
   RTCPeerConnection? _peerConnection;
   MediaStream? _localStream;
   MediaStream? _remoteStream;
@@ -64,12 +65,14 @@ class _CallScreenState extends State<CallScreen> {
   bool _speaker = false;
   bool _cameraEnabled = true;
   bool _ended = false;
+  bool _closing = false;
   bool _ringbackDisposed = false;
   int _lastSignalId = 0;
   int _toneGeneration = 0;
   String _callStatus = 'ringing';
   String? _playingTone;
   String? _error;
+  String? _terminalStatus;
 
   @override
   void initState() {
@@ -104,6 +107,7 @@ class _CallScreenState extends State<CallScreen> {
     _durationTimer?.cancel();
     _callStatusPollingTimer?.cancel();
     _signalPollingTimer?.cancel();
+    _terminalStatusTimer?.cancel();
     unawaited(_disposeCallResources());
     super.dispose();
   }
@@ -286,13 +290,17 @@ class _CallScreenState extends State<CallScreen> {
     if (mounted) {
       setState(() {
         _ended = true;
-        _error = message;
+        _terminalStatus = message;
         _callStatus = switch (message) {
           'Call cancelled' => 'cancelled',
           'Call not answered' || 'User is not online' => 'no_answer',
           _ => 'ended',
         };
       });
+      _terminalStatusTimer = Timer(
+        const Duration(seconds: 2),
+        () => unawaited(_closeCall()),
+      );
     }
   }
 
@@ -528,11 +536,7 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   String get _status {
-    if (_error == 'Call not answered' ||
-        _error == 'Call cancelled' ||
-        _error == 'User is not online') {
-      return _error!;
-    }
+    if (_terminalStatus != null) return _terminalStatus!;
     if (_ended) return 'Call ended';
     if (_connected) {
       final minutes = _duration.inMinutes.toString().padLeft(2, '0');
@@ -573,6 +577,9 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   Future<void> _closeCall() async {
+    if (_closing) return;
+    _closing = true;
+    final messenger = ScaffoldMessenger.maybeOf(context);
     final endRequest = _ended
         ? null
         : widget.api.endCall(
@@ -583,18 +590,21 @@ class _CallScreenState extends State<CallScreen> {
     _callStatusPollingTimer?.cancel();
     await _releaseMedia(disposeRenderers: true);
     await _disposeRingbackPlayer();
-    if (endRequest != null) {
-      try {
-        await endRequest;
-      } on Object catch (error) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not end the call: $error')),
-          );
-        }
-      }
-    }
     if (mounted) Navigator.pop(context);
+    if (endRequest != null) {
+      unawaited(() async {
+        try {
+          await endRequest;
+        } on Object catch (error) {
+          debugPrint('Could not end the call: $error');
+          if (messenger?.mounted == true) {
+            messenger!.showSnackBar(
+              SnackBar(content: Text('Could not end the call: $error')),
+            );
+          }
+        }
+      }());
+    }
   }
 
   Future<void> _releaseMedia({bool disposeRenderers = false}) async {
@@ -648,7 +658,7 @@ class _CallScreenState extends State<CallScreen> {
           appBar: AppBar(
             backgroundColor: Colors.transparent,
             foregroundColor: Colors.white,
-            title: Text(widget.isVideo ? 'Video call' : 'Audio call'),
+            title: Text(widget.isVideo ? 'Video Call' : 'Audio Call'),
           ),
           body: SafeArea(
             child: Stack(
@@ -690,14 +700,19 @@ class _CallScreenState extends State<CallScreen> {
                       Text(
                         _status,
                         style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.76),
+                          color: _terminalStatus != null
+                              ? Colors.redAccent
+                              : Colors.white.withValues(alpha: 0.76),
                         ),
                       ),
-                      if (!_connected && !_ended && _error == null) ...[
+                      if (!_connected &&
+                          !_ended &&
+                          _error == null &&
+                          _terminalStatus == null) ...[
                         const SizedBox(height: 12),
                         const CircularProgressIndicator(color: Colors.white),
                       ],
-                      if (_error != null) ...[
+                      if (_error != null && _terminalStatus == null) ...[
                         const SizedBox(height: 16),
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 28),
@@ -740,6 +755,17 @@ class _CallScreenState extends State<CallScreen> {
                           selected: _muted,
                           onTap: _toggleMute,
                         ),
+                        if (!kIsWeb &&
+                            (defaultTargetPlatform == TargetPlatform.android ||
+                                defaultTargetPlatform == TargetPlatform.iOS))
+                          _CallControl(
+                            icon: _speaker
+                                ? Icons.volume_up
+                                : Icons.hearing_outlined,
+                            label: _speaker ? 'Speaker On' : 'Earpiece',
+                            selected: _speaker,
+                            onTap: _toggleSpeaker,
+                          ),
                         if (widget.isVideo)
                           _CallControl(
                             icon: _cameraEnabled
@@ -748,17 +774,6 @@ class _CallScreenState extends State<CallScreen> {
                             label: _cameraEnabled ? 'Camera' : 'Camera off',
                             selected: !_cameraEnabled,
                             onTap: _toggleCamera,
-                          )
-                        else if (!kIsWeb &&
-                            (defaultTargetPlatform == TargetPlatform.android ||
-                                defaultTargetPlatform == TargetPlatform.iOS))
-                          _CallControl(
-                            icon: _speaker
-                                ? Icons.volume_up
-                                : Icons.volume_down,
-                            label: 'Speaker',
-                            selected: _speaker,
-                            onTap: _toggleSpeaker,
                           ),
                         _CallControl(
                           icon: Icons.call_end,

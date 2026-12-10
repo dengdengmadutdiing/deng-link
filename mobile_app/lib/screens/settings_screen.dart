@@ -45,6 +45,8 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   late String _postVisibility;
+  late String _phonePrivacy;
+  late String _emailPrivacy;
   late bool _showOnline;
   late bool _darkMode;
   late Map<String, dynamic> _currentUser;
@@ -54,6 +56,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     _postVisibility = widget.profile['post_visibility']?.toString() ?? 'public';
+    _phonePrivacy = widget.profile['phone_privacy']?.toString() ?? 'only_me';
+    _emailPrivacy = widget.profile['email_privacy']?.toString() ?? 'only_me';
     _showOnline = widget.profile['show_online'] != false;
     _darkMode = widget.isDarkMode;
     _currentUser = {...widget.profile};
@@ -69,7 +73,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final currentUser = await widget.api.getCurrentUser();
       if (mounted) {
-        setState(() => _currentUser = currentUser);
+        setState(() {
+          _currentUser = currentUser;
+          _phonePrivacy = currentUser['phone_privacy']?.toString() ?? 'only_me';
+          _emailPrivacy = currentUser['email_privacy']?.toString() ?? 'only_me';
+        });
         widget.onProfileUpdated(currentUser);
       }
     } catch (error) {
@@ -233,6 +241,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } catch (error) {
       if (!mounted) return;
       setState(() => _showOnline = previous);
+      _showMessage(error is ApiException ? error.message : '$error');
+    }
+  }
+
+  Future<void> _setContactPrivacy(String field, String value) async {
+    final previous = field == 'phone_privacy' ? _phonePrivacy : _emailPrivacy;
+    setState(() {
+      if (field == 'phone_privacy') {
+        _phonePrivacy = value;
+      } else {
+        _emailPrivacy = value;
+      }
+    });
+    try {
+      final updated = await widget.api.updateMe(
+        phonePrivacy: field == 'phone_privacy' ? value : null,
+        emailPrivacy: field == 'email_privacy' ? value : null,
+      );
+      if (!mounted) return;
+      _currentUser.addAll(updated);
+      widget.onProfileUpdated(updated);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        if (field == 'phone_privacy') {
+          _phonePrivacy = previous;
+        } else {
+          _emailPrivacy = previous;
+        }
+      });
       _showMessage(error is ApiException ? error.message : '$error');
     }
   }
@@ -443,6 +481,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             _setPostVisibility(selection.first),
                       ),
                     ),
+                    for (final contactPrivacy in [
+                      ('Phone Privacy', 'phone_privacy', _phonePrivacy),
+                      ('Email Privacy', 'email_privacy', _emailPrivacy),
+                    ])
+                      ListTile(
+                        title: Text(contactPrivacy.$1),
+                        trailing: DropdownButton<String>(
+                          value: contactPrivacy.$3,
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'only_me',
+                              child: Text('Only Me'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'friends',
+                              child: Text('Friends'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'public',
+                              child: Text('Public'),
+                            ),
+                          ],
+                          onChanged: (value) {
+                            if (value != null) {
+                              unawaited(
+                                _setContactPrivacy(contactPrivacy.$2, value),
+                              );
+                            }
+                          },
+                        ),
+                      ),
                     SwitchListTile(
                       secondary: const Icon(Icons.circle_outlined),
                       title: const Text('Online Status'),
@@ -1028,9 +1097,29 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
     if (_contentTitle == 'Security Alerts') {
       _securityAlertsFuture = widget.api.getSecurityAlerts();
     }
-    if (_contentTitle == 'About Deng Link') {
-      _appInfoFuture = widget.api.getAppVersion();
+    if (_contentTitle == 'About Deng Link' ||
+        _contentTitle == 'Terms of Service' ||
+        _contentTitle == 'Privacy Policy') {
+      _loadAppInfo();
     }
+  }
+
+  void _loadAppInfo() {
+    final cached = widget.api.cachedAppVersion;
+    _appInfoFuture = cached == null
+        ? widget.api.getAppVersion()
+        : Future.value(cached);
+    if (cached == null) return;
+    unawaited(
+      widget.api
+          .getAppVersion()
+          .then<void>((info) {
+            if (mounted) setState(() => _appInfoFuture = Future.value(info));
+          })
+          .catchError((Object error) {
+            debugPrint('Could not refresh app information: $error');
+          }),
+    );
   }
 
   bool _needsSettings() =>
@@ -1576,42 +1665,60 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
         ],
       ),
     };
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        Icon(
-          _contentTitle == 'Community Standards & Violations'
-              ? Icons.gavel
-              : Icons.policy_outlined,
-          size: 40,
-          color: const Color(0xFFF59E0B),
-        ),
-        const SizedBox(height: 12),
-        Text(
-          heading,
-          style: Theme.of(context).textTheme.headlineSmall
-              ?.copyWith(fontWeight: FontWeight.w800),
-        ),
-        const SizedBox(height: 12),
-        for (final paragraph in paragraphs)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 14),
-            child: Text(
-              paragraph,
-              style: Theme.of(context).textTheme.bodyLarge,
+    final remoteField = switch (_contentTitle) {
+      'Privacy Policy' => 'privacy_policy_text',
+      'Terms of Service' => 'terms_text',
+      _ => null,
+    };
+    return FutureBuilder<Map<String, String>>(
+      future: _appInfoFuture,
+      builder: (context, snapshot) {
+        final remoteText = remoteField == null
+            ? null
+            : snapshot.data?[remoteField] ??
+                  widget.api.cachedAppVersion?[remoteField];
+        final displayedParagraphs =
+            remoteText == null || remoteText.trim().isEmpty
+            ? paragraphs
+            : [remoteText];
+        return ListView(
+          padding: const EdgeInsets.all(20),
+          children: [
+            Icon(
+              _contentTitle == 'Community Standards & Violations'
+                  ? Icons.gavel
+                  : Icons.policy_outlined,
+              size: 40,
+              color: const Color(0xFFF59E0B),
             ),
-          ),
-        if (_contentTitle == 'Community Standards & Violations')
-          FilledButton.icon(
-            onPressed: () => Navigator.of(context).push<void>(
-              MaterialPageRoute(
-                builder: (context) => _ReportContentScreen(api: widget.api),
+            const SizedBox(height: 12),
+            Text(
+              heading,
+              style: Theme.of(context).textTheme.headlineSmall
+                  ?.copyWith(fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 12),
+            for (final paragraph in displayedParagraphs)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 14),
+                child: Text(
+                  paragraph,
+                  style: Theme.of(context).textTheme.bodyLarge,
+                ),
               ),
-            ),
-            icon: const Icon(Icons.flag_outlined),
-            label: const Text('Report Content / Violation'),
-          ),
-      ],
+            if (_contentTitle == 'Community Standards & Violations')
+              FilledButton.icon(
+                onPressed: () => Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (context) => _ReportContentScreen(api: widget.api),
+                  ),
+                ),
+                icon: const Icon(Icons.flag_outlined),
+                label: const Text('Report Content / Violation'),
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -1865,13 +1972,30 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
                 'you do not recognize.',
               ),
             ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed:
+                    sessions.any((session) => session['is_current'] != true)
+                    ? _revokeOtherSessions
+                    : null,
+                icon: const Icon(Icons.logout),
+                label: const Text('Log Out Other Devices'),
+              ),
+            ),
             for (final session in sessions)
               Card(
                 child: ListTile(
                   leading: const Icon(Icons.devices_outlined),
-                  title: Text('${session['device_label'] ?? 'Device'}'),
+                  title: Text(
+                    '${session['device_label'] ?? 'Device'}',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                   subtitle: Text(
-                    '${session['created_at'] ?? ''}'
+                    '${session['device_platform'] ?? 'unknown'}'
+                    '${session['ip_or_location'] == null ? '' : ' · ${session['ip_or_location']}'}'
+                    '\nLast active ${session['last_active_at'] ?? session['created_at'] ?? ''}'
                     '${session['is_current'] == true ? ' • This device' : ''}',
                   ),
                   trailing: IconButton(
@@ -1896,6 +2020,21 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
       await widget.api.revokeSession(sessionId);
       if (!mounted) return;
       _message('Device session revoked.');
+      setState(() {});
+    } catch (error) {
+      if (mounted) _message(error is ApiException ? error.message : '$error');
+    }
+  }
+
+  Future<void> _revokeOtherSessions() async {
+    try {
+      final count = await widget.api.revokeOtherSessions();
+      if (!mounted) return;
+      _message(
+        count == 0
+            ? 'No other active devices were found.'
+            : 'Logged out $count other device${count == 1 ? '' : 's'}.',
+      );
       setState(() {});
     } catch (error) {
       if (mounted) _message(error is ApiException ? error.message : '$error');
@@ -3199,6 +3338,8 @@ class _EditAppInfoScreenState extends State<_EditAppInfoScreen> {
   final _about = TextEditingController();
   final _downloadUrl = TextEditingController();
   final _releaseNotes = TextEditingController();
+  final _privacyPolicy = TextEditingController();
+  final _terms = TextEditingController();
   bool _loading = true;
   bool _saving = false;
   String? _error;
@@ -3215,21 +3356,21 @@ class _EditAppInfoScreenState extends State<_EditAppInfoScreen> {
     _about.dispose();
     _downloadUrl.dispose();
     _releaseNotes.dispose();
+    _privacyPolicy.dispose();
+    _terms.dispose();
     super.dispose();
   }
 
   Future<void> _load() async {
     try {
+      final cached = widget.api.cachedAppVersion;
+      if (cached != null) {
+        _applyAppInfo(cached);
+        if (mounted) setState(() => _loading = false);
+      }
       final info = await widget.api.getAppVersion();
       if (!mounted) return;
-      _version.text = info['latest_version'] ?? '';
-      _about.text = info['about_text'] ?? '';
-      final downloadUrl =
-          info['apk_url'] ?? info['download_url'] ?? _defaultApkDownloadUrl;
-      _downloadUrl.text = downloadUrl.isEmpty
-          ? _defaultApkDownloadUrl
-          : downloadUrl;
-      _releaseNotes.text = info['release_notes'] ?? '';
+      _applyAppInfo(info);
     } catch (error) {
       if (mounted) {
         setState(
@@ -3239,6 +3380,19 @@ class _EditAppInfoScreenState extends State<_EditAppInfoScreen> {
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  void _applyAppInfo(Map<String, String> info) {
+    _version.text = info['latest_version'] ?? '';
+    _about.text = info['about_text'] ?? '';
+    final downloadUrl =
+        info['apk_url'] ?? info['download_url'] ?? _defaultApkDownloadUrl;
+    _downloadUrl.text = downloadUrl.isEmpty
+        ? _defaultApkDownloadUrl
+        : downloadUrl;
+    _releaseNotes.text = info['release_notes'] ?? '';
+    _privacyPolicy.text = info['privacy_policy_text'] ?? '';
+    _terms.text = info['terms_text'] ?? '';
   }
 
   Future<void> _save() async {
@@ -3253,6 +3407,8 @@ class _EditAppInfoScreenState extends State<_EditAppInfoScreen> {
         'about_text': _about.text.trim(),
         'download_url': _downloadUrl.text.trim(),
         'release_notes': _releaseNotes.text.trim(),
+        'privacy_policy_text': _privacyPolicy.text.trim(),
+        'terms_text': _terms.text.trim(),
       });
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -3310,6 +3466,28 @@ class _EditAppInfoScreenState extends State<_EditAppInfoScreen> {
                     maxLines: 6,
                     decoration: const InputDecoration(
                       labelText: 'Release notes',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _privacyPolicy,
+                    minLines: 5,
+                    maxLines: 12,
+                    maxLength: 20000,
+                    decoration: const InputDecoration(
+                      labelText: 'Privacy policy text',
+                      alignLabelWithHint: true,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _terms,
+                    minLines: 5,
+                    maxLines: 12,
+                    maxLength: 20000,
+                    decoration: const InputDecoration(
+                      labelText: 'Terms of service text',
+                      alignLabelWithHint: true,
                     ),
                   ),
                   if (_error != null) ...[

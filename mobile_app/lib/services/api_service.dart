@@ -30,7 +30,11 @@ class ApiService {
       'deng_link_installed_release_time_v1';
   static const _conversationPreferenceName = 'cached_conversations_v1';
   static const _appVersionPreferenceName = 'cached_app_version_v1';
+  static const _messagePreferencePrefix = 'deng_link_messages_v1_';
   static const _feedPreferencePrefix = 'deng_link_feed_v1_';
+  static const _friendsPreferencePrefix = 'deng_link_friends_v1_';
+  static const _notificationsPreferencePrefix = 'deng_link_notifications_v1_';
+  static const _profilePreferencePrefix = 'deng_link_profile_v1_';
   static const _updaterChannel = MethodChannel('deng_link/apk_updater');
 
   ApiService.forCurrentPlatform({http.Client? client})
@@ -46,7 +50,12 @@ class ApiService {
       StreamController<Map<String, dynamic>>.broadcast();
   String? _token;
   Map<String, dynamic>? _cachedUserProfile;
+  final Map<String, List<Map<String, dynamic>>> _cachedFeeds = {};
+  final Map<int, Map<String, dynamic>> _cachedProfiles = {};
+  List<Map<String, dynamic>> _cachedFriends = [];
+  Map<String, dynamic>? _cachedNotifications;
   List<Map<String, dynamic>> _cachedConversations = [];
+  final Map<int, List<Map<String, dynamic>>> _cachedMessages = {};
   bool _hasCachedConversations = false;
   Map<String, String>? _cachedAppVersion;
   WebSocketChannel? _channel;
@@ -67,8 +76,51 @@ class ApiService {
   bool get isWebSocketConnected => _channel != null;
   Map<String, dynamic>? get cachedUserProfile =>
       _cachedUserProfile == null ? null : Map.of(_cachedUserProfile!);
+  Map<String, String>? get cachedAppVersion =>
+      _cachedAppVersion == null ? null : Map.of(_cachedAppVersion!);
+  List<Map<String, dynamic>> get cachedFriends =>
+      List<Map<String, dynamic>>.unmodifiable(_cachedFriends);
+  Map<String, dynamic>? get cachedNotifications => _cachedNotifications == null
+      ? null
+      : Map<String, dynamic>.of(_cachedNotifications!);
   List<Map<String, dynamic>> get cachedConversations =>
       List<Map<String, dynamic>>.unmodifiable(_cachedConversations);
+  List<Map<String, dynamic>> cachedMessagesFor(int otherUserId) =>
+      List<Map<String, dynamic>>.unmodifiable(
+        _cachedMessages[otherUserId] ?? const [],
+      );
+
+  List<Map<String, dynamic>> cachedPostsFor({
+    int? authorId,
+    String? postType,
+    bool clipsOnly = false,
+  }) {
+    final key = _feedPreferenceKey(
+      authorId: authorId,
+      postType: postType,
+      clipsOnly: clipsOnly,
+    );
+    return List<Map<String, dynamic>>.unmodifiable(
+      key == null ? const [] : _cachedFeeds[key] ?? const [],
+    );
+  }
+
+  Map<String, dynamic>? cachedProfileFor(int userId) {
+    final profile = _cachedProfiles[userId];
+    return profile == null ? null : _sanitizeCachedProfile(userId, profile);
+  }
+
+  Map<String, dynamic> _sanitizeCachedProfile(
+    int userId,
+    Map<String, dynamic> profile,
+  ) {
+    final cached = Map<String, dynamic>.of(profile);
+    if (userId != int.tryParse('${_cachedUserProfile?['id']}')) {
+      cached.remove('phone');
+      cached.remove('email');
+    }
+    return cached;
+  }
 
   List<Map<String, dynamic>> takePendingIncomingCalls() {
     final pending = List<Map<String, dynamic>>.of(_pendingIncomingCallEvents);
@@ -85,6 +137,7 @@ class ApiService {
   Future<void> restoreSession() async {
     final preferences = await SharedPreferences.getInstance();
     _token = preferences.getString(_authTokenPreferenceKey);
+    await _loadCachedAppVersion(preferences);
     final savedProfile = preferences.getString(_userProfilePreferenceKey);
     if (savedProfile == null) {
       _cachedUserProfile = null;
@@ -97,9 +150,12 @@ class ApiService {
       _cachedUserProfile = null;
     }
     if (_cachedUserProfile != null) {
+      final userId = int.tryParse('${_cachedUserProfile!['id']}');
+      if (userId != null) _cachedProfiles[userId] = Map.of(_cachedUserProfile!);
       await _loadCachedConversations(preferences);
+      _loadCachedMessages(preferences);
+      _loadCachedAccountData(preferences);
     }
-    await _loadCachedAppVersion(preferences);
   }
 
   Future<void> clearStoredSession() async {
@@ -115,7 +171,20 @@ class ApiService {
     await preferences.remove(_authTokenPreferenceKey);
     await preferences.remove(_userProfilePreferenceKey);
     await preferences.remove(_conversationPreferenceName);
+    final userId = _cachedUserProfile?['id'];
+    if (userId != null) {
+      for (final key in preferences.getKeys().where(
+        (key) => key.startsWith('$_messagePreferencePrefix${userId}_'),
+      )) {
+        await preferences.remove(key);
+      }
+    }
     _cachedConversations = [];
+    _cachedMessages.clear();
+    _cachedFeeds.clear();
+    _cachedProfiles.clear();
+    _cachedFriends = [];
+    _cachedNotifications = null;
     _hasCachedConversations = false;
     _token = null;
     _cachedUserProfile = null;
@@ -174,12 +243,16 @@ class ApiService {
       final releaseNotes = response['release_notes'] ?? '';
       final releaseId = response['release_id']?.toString() ?? '';
       final publishedAt = response['published_at'] ?? '';
+      final privacyPolicyText = response['privacy_policy_text'] ?? '';
+      final termsText = response['terms_text'] ?? '';
       if (version is! String ||
           aboutText is! String ||
           downloadUrl is! String ||
           apkUrl is! String ||
           releaseNotes is! String ||
-          publishedAt is! String) {
+          publishedAt is! String ||
+          privacyPolicyText is! String ||
+          termsText is! String) {
         throw const ApiException(
           'The server returned invalid app version data.',
         );
@@ -193,6 +266,8 @@ class ApiService {
         'release_notes': releaseNotes,
         'release_id': releaseId,
         'published_at': publishedAt,
+        'privacy_policy_text': privacyPolicyText,
+        'terms_text': termsText,
       };
       _cachedAppVersion = appInfo;
       try {
@@ -306,11 +381,36 @@ class ApiService {
   }
 
   Future<Map<String, dynamic>> getProfile(int userId) async {
+    final cached = cachedProfileFor(userId);
+    if (cached != null) {
+      unawaited(
+        _refreshProfile(userId).then<void>((_) {}).catchError((Object error) {
+          debugPrint('Background profile refresh failed: $error');
+        }),
+      );
+      return cached;
+    }
+    return _refreshProfile(userId);
+  }
+
+  Future<Map<String, dynamic>> _refreshProfile(int userId) async {
     final response = await _client.get(
       Uri.parse('$baseUrl/profiles/$userId'),
       headers: {..._authorizedHeaders(), 'Accept': 'application/json'},
     );
-    return _mapFromResponse(response);
+    final profile = _mapFromResponse(response);
+    final cachedProfile = _sanitizeCachedProfile(userId, profile);
+    _cachedProfiles[userId] = cachedProfile;
+    try {
+      final saved = await (await SharedPreferences.getInstance()).setString(
+        '$_profilePreferencePrefix$userId',
+        jsonEncode(cachedProfile),
+      );
+      if (!saved) debugPrint('Could not cache profile data for $userId.');
+    } on Object catch (error) {
+      debugPrint('Could not cache profile data for $userId: $error');
+    }
+    return profile;
   }
 
   Future<void> downloadAndInstallUpdate(String apkUrl) async {
@@ -345,12 +445,24 @@ class ApiService {
         body: jsonEncode(appInfo),
       ),
     );
-    return {
+    final updated = {
       'latest_version': '${result['latest_version'] ?? ''}',
       'about_text': '${result['about_text'] ?? ''}',
       'download_url': '${result['download_url'] ?? ''}',
+      'apk_url': '${result['apk_url'] ?? result['download_url'] ?? ''}',
       'release_notes': '${result['release_notes'] ?? ''}',
+      'release_id': '${result['release_id'] ?? ''}',
+      'published_at': '${result['published_at'] ?? ''}',
+      'privacy_policy_text': '${result['privacy_policy_text'] ?? ''}',
+      'terms_text': '${result['terms_text'] ?? ''}',
     };
+    _cachedAppVersion = {...?_cachedAppVersion, ...updated};
+    final saved = await (await SharedPreferences.getInstance()).setString(
+      _appVersionPreferenceName,
+      jsonEncode(_cachedAppVersion),
+    );
+    if (!saved) debugPrint('Could not cache updated app information.');
+    return Map.of(_cachedAppVersion!);
   }
 
   Future<Map<String, dynamic>> requestBirthdayChange({
@@ -416,7 +528,7 @@ class ApiService {
     final response = await _postJson('/login', {
       'phone_or_email': phoneOrEmail,
       'password': password,
-    });
+    }, headers: _deviceHeaders);
     final profile = _asProfile(response['user']);
     await _storeAuthToken(response['token'], profile);
     return profile;
@@ -547,7 +659,7 @@ class ApiService {
       'address': address,
       'city': city,
       'country': country,
-    });
+    }, headers: _deviceHeaders);
     final profile = _asProfile(response['user']);
     await _storeAuthToken(response['token'], profile);
     return profile;
@@ -574,7 +686,17 @@ class ApiService {
     final previousUserId = _cachedUserProfile?['id'];
     if (previousUserId != null && previousUserId != profile['id']) {
       await preferences.remove(_conversationPreferenceName);
+      for (final key in preferences.getKeys().where(
+        (key) => key.startsWith('$_messagePreferencePrefix${previousUserId}_'),
+      )) {
+        await preferences.remove(key);
+      }
       _cachedConversations = [];
+      _cachedMessages.clear();
+      _cachedFeeds.clear();
+      _cachedProfiles.clear();
+      _cachedFriends = [];
+      _cachedNotifications = null;
       _hasCachedConversations = false;
     }
     final saved = await preferences.setString(
@@ -585,8 +707,136 @@ class ApiService {
       throw const ApiException('Could not save your profile on this device.');
     }
     _cachedUserProfile = Map.of(profile);
+    final userId = int.tryParse('${profile['id']}');
+    if (userId != null) {
+      _cachedProfiles[userId] = Map.of(profile);
+      final savedProfileCache = await preferences.setString(
+        '$_profilePreferencePrefix$userId',
+        jsonEncode(profile),
+      );
+      if (!savedProfileCache) {
+        debugPrint('Could not cache profile data for $userId.');
+      }
+    }
     if (!_hasCachedConversations) {
       await _loadCachedConversations(preferences);
+    }
+    _loadCachedMessages(preferences);
+    _loadCachedAccountData(preferences);
+  }
+
+  void _loadCachedAccountData(SharedPreferences preferences) {
+    final userId = int.tryParse('${_cachedUserProfile?['id']}');
+    if (userId == null) return;
+    _cachedFriends = _decodeCachedList(
+      preferences.getString('$_friendsPreferencePrefix$userId'),
+      'friends',
+    );
+    final savedNotifications = preferences.getString(
+      '$_notificationsPreferencePrefix$userId',
+    );
+    if (savedNotifications != null) {
+      try {
+        final decoded = jsonDecode(savedNotifications);
+        _cachedNotifications = decoded is Map<String, dynamic> ? decoded : null;
+      } on FormatException {
+        debugPrint('Ignoring unreadable cached notifications.');
+      }
+    } else {
+      _cachedNotifications = null;
+    }
+    for (final key in preferences.getKeys().where(
+      (key) => key.startsWith('$_feedPreferencePrefix$userId-'),
+    )) {
+      final savedFeed = preferences.getString(key);
+      if (savedFeed != null) {
+        _cachedFeeds[key] = _decodeCachedList(savedFeed, key);
+      }
+    }
+    for (final key in preferences.getKeys().where(
+      (key) => key.startsWith(_profilePreferencePrefix),
+    )) {
+      final savedProfile = preferences.getString(key);
+      if (savedProfile == null) continue;
+      try {
+        final decoded = jsonDecode(savedProfile);
+        final profileId = int.tryParse(
+          key.substring(_profilePreferencePrefix.length),
+        );
+        if (profileId != null && decoded is Map<String, dynamic>) {
+          _cachedProfiles[profileId] = _sanitizeCachedProfile(
+            profileId,
+            decoded,
+          );
+        }
+      } on FormatException {
+        debugPrint('Ignoring unreadable cached profile data.');
+      }
+    }
+  }
+
+  List<Map<String, dynamic>> _decodeCachedList(String? saved, String label) {
+    if (saved == null) return [];
+    try {
+      final decoded = jsonDecode(saved);
+      return decoded is List
+          ? decoded.whereType<Map<String, dynamic>>().toList()
+          : [];
+    } on FormatException {
+      debugPrint('Ignoring unreadable cached $label.');
+      return [];
+    }
+  }
+
+  String? _messagePreferenceKey(int otherUserId) {
+    final userId = _cachedUserProfile?['id'];
+    if (userId == null) return null;
+    return '$_messagePreferencePrefix${userId}_$otherUserId';
+  }
+
+  void _loadCachedMessages(SharedPreferences preferences) {
+    _cachedMessages.clear();
+    final userId = _cachedUserProfile?['id'];
+    if (userId == null) return;
+    for (final conversation in _cachedConversations) {
+      final otherUserId = int.tryParse(
+        '${conversation['peer_id'] ?? conversation['id'] ?? conversation['user_id']}',
+      );
+      if (otherUserId == null) continue;
+      final saved = preferences.getString(
+        '$_messagePreferencePrefix${userId}_$otherUserId',
+      );
+      if (saved == null) continue;
+      try {
+        final decoded = jsonDecode(saved);
+        if (decoded is List) {
+          _cachedMessages[otherUserId] = decoded
+              .whereType<Map<String, dynamic>>()
+              .toList();
+        }
+      } on FormatException {
+        debugPrint('Ignoring unreadable cached messages for $otherUserId.');
+      }
+    }
+  }
+
+  Future<void> cacheMessagesFor(
+    int otherUserId,
+    List<Map<String, dynamic>> messages,
+  ) async {
+    final key = _messagePreferenceKey(otherUserId);
+    if (key == null) return;
+    _cachedMessages[otherUserId] = messages
+        .map((message) => Map<String, dynamic>.of(message))
+        .toList();
+    try {
+      final saved = await (await SharedPreferences.getInstance()).setString(
+        key,
+        jsonEncode(messages),
+      );
+      if (!saved) debugPrint('Could not cache messages for $otherUserId.');
+    } on Object catch (error) {
+      debugPrint('Could not cache messages for $otherUserId: $error');
     }
   }
 
@@ -668,16 +918,12 @@ class ApiService {
       clipsOnly: clipsOnly,
     );
     if (key == null) return [];
+    final cached = _cachedFeeds[key];
+    if (cached != null) return List<Map<String, dynamic>>.of(cached);
     final saved = (await SharedPreferences.getInstance()).getString(key);
-    if (saved == null) return [];
-    try {
-      final decoded = jsonDecode(saved);
-      if (decoded is! List) return [];
-      return decoded.whereType<Map<String, dynamic>>().toList();
-    } on FormatException {
-      debugPrint('Ignoring unreadable cached feed.');
-      return [];
-    }
+    final posts = _decodeCachedList(saved, 'feed');
+    _cachedFeeds[key] = posts;
+    return List<Map<String, dynamic>>.of(posts);
   }
 
   Future<void> _cachePosts(
@@ -692,6 +938,9 @@ class ApiService {
       clipsOnly: clipsOnly,
     );
     if (key == null) return;
+    _cachedFeeds[key] = posts
+        .map((post) => Map<String, dynamic>.of(post))
+        .toList();
     try {
       final saved = await (await SharedPreferences.getInstance()).setString(
         key,
@@ -716,6 +965,7 @@ class ApiService {
       final preferences = await SharedPreferences.getInstance();
       final saved = await preferences.setString(key, jsonEncode(conversations));
       if (!saved) debugPrint('Could not cache recent conversations.');
+      _loadCachedMessages(preferences);
     } on Object catch (error) {
       debugPrint('Could not cache recent conversations: $error');
     }
@@ -738,11 +988,12 @@ class ApiService {
 
   Future<Map<String, dynamic>> _postJson(
     String path,
-    Map<String, String> body,
-  ) async {
+    Map<String, String> body, {
+    Map<String, String> headers = const {},
+  }) async {
     final response = await _client.post(
       Uri.parse('$baseUrl$path'),
-      headers: const {'Content-Type': 'application/json'},
+      headers: {'Content-Type': 'application/json', ...headers},
       body: jsonEncode(body),
     );
     final decoded = _decodeResponse(response);
@@ -750,6 +1001,25 @@ class ApiService {
       throw const ApiException('The server returned an invalid response.');
     }
     return decoded;
+  }
+
+  Map<String, String> get _deviceHeaders {
+    final platform = kIsWeb
+        ? 'web'
+        : switch (defaultTargetPlatform) {
+            TargetPlatform.android => 'android',
+            TargetPlatform.iOS => 'ios',
+            TargetPlatform.macOS => 'macos',
+            TargetPlatform.windows => 'windows',
+            TargetPlatform.linux => 'linux',
+            TargetPlatform.fuchsia => 'fuchsia',
+          };
+    return {
+      'X-Device-Platform': platform,
+      'X-Device-Name':
+          'Deng Link on ${platform[0].toUpperCase()}'
+          '${platform.substring(1)}',
+    };
   }
 
   dynamic _decodeResponse(http.Response response) {
@@ -1309,13 +1579,48 @@ class ApiService {
   }
 
   Future<List<Map<String, dynamic>>> getFriends() async {
-    return _listFromResponse(
+    final friends = _listFromResponse(
       await _client.get(
         Uri.parse('$baseUrl/friends'),
         headers: _authorizedHeaders(),
       ),
       'friends',
     );
+    _cachedFriends = friends.map(Map<String, dynamic>.of).toList();
+    final userId = _cachedUserProfile?['id'];
+    if (userId != null) {
+      try {
+        final saved = await (await SharedPreferences.getInstance()).setString(
+          '$_friendsPreferencePrefix$userId',
+          jsonEncode(friends),
+        );
+        if (!saved) debugPrint('Could not cache connections.');
+      } on Object catch (error) {
+        debugPrint('Could not cache connections: $error');
+      }
+    }
+    return friends;
+  }
+
+  Future<void> pingHealth() async {
+    final response = await _client
+        .get(Uri.parse('$baseUrl/health'))
+        .timeout(const Duration(seconds: 5));
+    _decodeResponse(response);
+  }
+
+  Future<int> revokeOtherSessions() async {
+    final result = _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/me/sessions/logout-others'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+    final count = result['revoked_count'];
+    if (count is! int) {
+      throw const ApiException('The server returned an invalid session count.');
+    }
+    return count;
   }
 
   Future<List<Map<String, dynamic>>> getActiveUsers() async {
@@ -1437,12 +1742,34 @@ class ApiService {
   }
 
   Future<List<Map<String, dynamic>>> getMessages(int otherUserId) async {
-    return _listFromResponse(
+    final messages = _listFromResponse(
       await _client.get(
         Uri.parse('$baseUrl/messages/$otherUserId'),
         headers: _authorizedHeaders(),
       ),
       'messages',
+    );
+    await cacheMessagesFor(otherUserId, messages);
+    return messages;
+  }
+
+  Future<Map<String, dynamic>> reportContent({
+    required String contentType,
+    required String contentId,
+    required String reason,
+    String? details,
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/reports'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'content_type': contentType,
+          'content_id': contentId,
+          'reason': reason,
+          'details': ?details,
+        }),
+      ),
     );
   }
 
@@ -1459,12 +1786,26 @@ class ApiService {
   }
 
   Future<Map<String, dynamic>> getNotifications() async {
-    return _mapFromResponse(
+    final result = _mapFromResponse(
       await _client.get(
         Uri.parse('$baseUrl/notifications'),
         headers: _authorizedHeaders(),
       ),
     );
+    _cachedNotifications = Map<String, dynamic>.of(result);
+    final userId = _cachedUserProfile?['id'];
+    if (userId != null) {
+      try {
+        final saved = await (await SharedPreferences.getInstance()).setString(
+          '$_notificationsPreferencePrefix$userId',
+          jsonEncode(result),
+        );
+        if (!saved) debugPrint('Could not cache notifications.');
+      } on Object catch (error) {
+        debugPrint('Could not cache notifications: $error');
+      }
+    }
+    return result;
   }
 
   Future<void> markNotificationsRead() async {
@@ -1878,6 +2219,8 @@ class ApiService {
     String? postVisibility,
     bool? showOnline,
     bool? darkMode,
+    String? phonePrivacy,
+    String? emailPrivacy,
   }) async {
     final request = http.MultipartRequest('PUT', Uri.parse('$baseUrl/me'))
       ..headers.addAll(_authorizedHeaders());
@@ -1896,6 +2239,8 @@ class ApiService {
       'post_visibility': postVisibility,
       'show_online': showOnline?.toString(),
       'dark_mode': darkMode?.toString(),
+      'phone_privacy': phonePrivacy,
+      'email_privacy': emailPrivacy,
     };
     request.fields.addAll({
       for (final entry in fields.entries)
