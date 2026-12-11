@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../app_version.dart';
 import '../l10n/deng_link_strings.dart';
@@ -287,9 +288,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (bytes == null) {
         throw const ApiException('Could not read the selected photo.');
       }
-      if (file.size > 5 * 1024 * 1024) {
-        throw const ApiException('Choose a photo smaller than 5 MB.');
-      }
       setState(() => _uploading = true);
       final updated = await widget.api.uploadPhotos(
         profilePhoto: cover ? null : bytes,
@@ -492,15 +490,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           items: const [
                             DropdownMenuItem(
                               value: 'only_me',
-                              child: Text('Only Me'),
+                              child: Text('Private'),
                             ),
                             DropdownMenuItem(
                               value: 'friends',
-                              child: Text('Friends'),
+                              child: Text('My Friends'),
                             ),
                             DropdownMenuItem(
                               value: 'public',
-                              child: Text('Public'),
+                              child: Text('Global'),
                             ),
                           ],
                           onChanged: (value) {
@@ -636,7 +634,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     _featureTile(
                       'Connections & Blocking',
                       Icons.block,
-                      contentTitle: 'Blocking List',
+                      contentTitle: 'Blocked Users',
                     ),
                     _featureTile(
                       'Active Status',
@@ -762,6 +760,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             adminResponsibility: true,
                           ),
                         ),
+                      ListTile(
+                        leading: const Icon(Icons.receipt_long_outlined),
+                        title: const Text('Verification payment approvals'),
+                        subtitle: const Text(
+                          'Review subscription references and confirm receipts.',
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.of(context).push<void>(
+                          MaterialPageRoute(
+                            builder: (context) =>
+                                _VerificationPaymentsAdminScreen(
+                                  api: widget.api,
+                                ),
+                          ),
+                        ),
+                      ),
+                      ListTile(
+                        leading: const Icon(
+                          Icons.account_balance_wallet_outlined,
+                        ),
+                        title: const Text('Wallet payout approvals'),
+                        subtitle: const Text(
+                          'Review bank and mobile-money withdrawal requests.',
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.of(context).push<void>(
+                          MaterialPageRoute(
+                            builder: (context) =>
+                                _WalletPayoutAdminScreen(api: widget.api),
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 if (_hasDeveloperControls(_currentUser))
@@ -770,6 +800,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     subtitle: 'Developer access to all Deng Link controls.',
                     icon: Icons.admin_panel_settings_outlined,
                     children: [
+                      ListTile(
+                        leading: const Icon(Icons.payments_outlined),
+                        title: const Text('Blue Tick Subscription Pricing'),
+                        subtitle: const Text(
+                          'Set annual prices and secure checkout links.',
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () =>
+                            _openDetail('Verification Subscription Pricing'),
+                      ),
                       ListTile(
                         leading: const Icon(Icons.manage_accounts_outlined),
                         title: const Text('Admin Management'),
@@ -1084,6 +1124,7 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
   bool _saving = false;
   String? _error;
   Future<List<Map<String, dynamic>>>? _securityAlertsFuture;
+  Future<List<Map<String, dynamic>>>? _blockedUsersFuture;
   Future<Map<String, String>>? _appInfoFuture;
 
   @override
@@ -1096,6 +1137,9 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
     }
     if (_contentTitle == 'Security Alerts') {
       _securityAlertsFuture = widget.api.getSecurityAlerts();
+    }
+    if (_contentTitle == 'Blocked Users') {
+      _blockedUsersFuture = widget.api.getBlockedUsers();
     }
     if (_contentTitle == 'About Deng Link' ||
         _contentTitle == 'Terms of Service' ||
@@ -1242,12 +1286,15 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
     if (_contentTitle == 'Verify User with Blue Tick') {
       return _buildVerification();
     }
+    if (_contentTitle == 'Verification Subscription Pricing') {
+      return _VerificationSubscriptionAdminScreen(api: widget.api);
+    }
     if (_contentTitle == 'Contact Info') return _buildContactInfo();
     if (_contentTitle == 'Languages' || _contentTitle == 'Language & Region') {
       return _buildLanguage();
     }
     if (_contentTitle == 'Time Management') return _buildTimeManagement();
-    if (_contentTitle == 'Blocking List') return _buildBlockingList();
+    if (_contentTitle == 'Blocked Users') return _buildBlockingList();
     if (_contentTitle == 'Change Password') {
       return Center(
         child: FilledButton.icon(
@@ -1684,6 +1731,7 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
         return ListView(
           padding: const EdgeInsets.all(20),
           children: [
+            _VerificationSubscriptionPanel(api: widget.api),
             Icon(
               _contentTitle == 'Community Standards & Violations'
                   ? Icons.gavel
@@ -2144,29 +2192,68 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
   Widget _buildBlockingList() {
     final current = _settings['block_list'];
     final blocked = current is List ? current.cast<String>() : <String>[];
-    return ListView(
-      children: [
-        ListTile(
-          leading: const Icon(Icons.person_add_alt_1),
-          title: const Text('Add a person to your blocking list'),
-          onTap: _addBlockedPerson,
-        ),
-        if (blocked.isEmpty)
-          const ListTile(title: Text('Your blocking list is empty.')),
-        for (final person in blocked)
-          ListTile(
-            leading: const Icon(Icons.block),
-            title: Text(person),
-            trailing: IconButton(
-              tooltip: 'Unblock $person',
-              icon: const Icon(Icons.remove_circle_outline),
-              onPressed: () => _save(
-                'block_list',
-                blocked.where((entry) => entry != person).toList(),
-              ),
+    return FutureBuilder<List<Map<String, dynamic>>>(
+      future: _blockedUsersFuture,
+      builder: (context, snapshot) {
+        final users = snapshot.data ?? const <Map<String, dynamic>>[];
+        final legacyEntries = blocked
+            .where((entry) => int.tryParse(entry) == null)
+            .toList();
+        return ListView(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.person_add_alt_1),
+              title: const Text('Block a person'),
+              onTap: _addBlockedPerson,
             ),
-          ),
-      ],
+            if (snapshot.connectionState == ConnectionState.waiting)
+              const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(20),
+                  child: CircularProgressIndicator(),
+                ),
+              ),
+            if (snapshot.hasError)
+              ListTile(
+                title: const Text('Could not load blocked users.'),
+                trailing: IconButton(
+                  tooltip: 'Retry',
+                  icon: const Icon(Icons.refresh),
+                  onPressed: () => setState(
+                    () => _blockedUsersFuture = widget.api.getBlockedUsers(),
+                  ),
+                ),
+              ),
+            if (snapshot.hasData && users.isEmpty && legacyEntries.isEmpty)
+              const ListTile(title: Text('Your blocking list is empty.')),
+            for (final user in users)
+              ListTile(
+                leading: const Icon(Icons.block),
+                title: Text('${user['full_name'] ?? 'Deng Link member'}'),
+                subtitle: Text('Profile ID: ${user['id']}'),
+                trailing: IconButton(
+                  tooltip: 'Unblock ${user['full_name'] ?? 'user'}',
+                  icon: const Icon(Icons.remove_circle_outline),
+                  onPressed: () => _unblockProfile(user['id'] as int),
+                ),
+              ),
+            for (final person in legacyEntries)
+              ListTile(
+                leading: const Icon(Icons.block_outlined),
+                title: Text(person),
+                subtitle: const Text('Legacy blocking-list entry'),
+                trailing: IconButton(
+                  tooltip: 'Remove $person',
+                  icon: const Icon(Icons.remove_circle_outline),
+                  onPressed: () => _save(
+                    'block_list',
+                    blocked.where((entry) => entry != person).toList(),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -2365,7 +2452,8 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
         title: const Text('Block a person'),
         content: TextField(
           controller: controller,
-          decoration: const InputDecoration(labelText: 'Name or profile ID'),
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(labelText: 'Profile ID'),
         ),
         actions: [
           TextButton(
@@ -2381,10 +2469,40 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
     );
     controller.dispose();
     if (person == null || person.isEmpty) return;
-    final current = _settings['block_list'];
-    final blocked = current is List ? current.cast<String>() : <String>[];
-    if (!blocked.contains(person)) {
-      await _save('block_list', [...blocked, person]);
+    final userId = int.tryParse(person);
+    if (userId == null) {
+      setState(() => _error = 'Enter a valid profile ID.');
+      return;
+    }
+    try {
+      await widget.api.blockUser(userId);
+      if (!mounted) return;
+      setState(() {
+        _blockedUsersFuture = widget.api.getBlockedUsers();
+        _error = null;
+      });
+      await _loadSettings();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    }
+  }
+
+  Future<void> _unblockProfile(int userId) async {
+    try {
+      await widget.api.unblockUser(userId);
+      if (!mounted) return;
+      setState(() => _blockedUsersFuture = widget.api.getBlockedUsers());
+      await _loadSettings();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
     }
   }
 
@@ -2694,6 +2812,47 @@ class _WalletViewState extends State<_WalletView> {
     }
   }
 
+  Future<void> _requestPayout(String currency) async {
+    final controller = TextEditingController();
+    final amountText = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Request $currency withdrawal'),
+        content: TextField(
+          controller: controller,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: InputDecoration(labelText: 'Amount in $currency'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            child: const Text('Submit request'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    final amount = double.tryParse(amountText ?? '');
+    if (amount == null || amount <= 0) return;
+    try {
+      await widget.api.requestWalletPayout(amount: amount, currency: currency);
+      if (mounted) {
+        setState(() => _walletFuture = widget.api.getWallet());
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Withdrawal request sent for approval.'),
+          ),
+        );
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = '$error');
+    }
+  }
+
   String _money(dynamic value, String currency) {
     final amount = value is num ? value : 0;
     return '${amount.toStringAsFixed(2)} $currency';
@@ -2733,6 +2892,10 @@ class _WalletViewState extends State<_WalletView> {
         final transactions = (wallet['transactions'] as List? ?? [])
             .whereType<Map<String, dynamic>>()
             .toList();
+        final payoutRequests = (wallet['payout_requests'] as List? ?? [])
+            .whereType<Map<String, dynamic>>()
+            .toList();
+        final developerEarnings = wallet['developer_earnings'];
         return ListView(
           padding: const EdgeInsets.all(16),
           children: [
@@ -2775,6 +2938,18 @@ class _WalletViewState extends State<_WalletView> {
                 ),
               ),
             ),
+            if (developerEarnings is Map<String, dynamic>)
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.insights_outlined),
+                  title: const Text('Developer Earnings'),
+                  subtitle: Text(
+                    '${_money(developerEarnings['USD'], 'USD')} · '
+                    '${_money(developerEarnings['SSP'], 'SSP')} '
+                    'from verified subscription payments',
+                  ),
+                ),
+              ),
             const SizedBox(height: 14),
             Card(
               child: Padding(
@@ -2859,6 +3034,49 @@ class _WalletViewState extends State<_WalletView> {
               ),
             ),
             const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'Payout withdrawal request',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Requests are sent to your saved payout method and require administrator approval.',
+                    ),
+                    Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 8,
+                      children: [
+                        OutlinedButton(
+                          onPressed: () => _requestPayout('USD'),
+                          child: const Text('Request USD payout'),
+                        ),
+                        OutlinedButton(
+                          onPressed: () => _requestPayout('SSP'),
+                          child: const Text('Request SSP payout'),
+                        ),
+                      ],
+                    ),
+                    for (final request in payoutRequests)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          '${_money(request['amount'], '${request['currency']}')} withdrawal',
+                        ),
+                        subtitle: Text(
+                          '${request['status']} · ${request['created_at']}',
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
             Text(
               'Transaction history',
               style: Theme.of(context).textTheme.titleMedium
@@ -2900,6 +3118,716 @@ class _WalletViewState extends State<_WalletView> {
           ],
         );
       },
+    );
+  }
+}
+
+class _VerificationSubscriptionPanel extends StatefulWidget {
+  const _VerificationSubscriptionPanel({required this.api});
+
+  final ApiService api;
+
+  @override
+  State<_VerificationSubscriptionPanel> createState() =>
+      _VerificationSubscriptionPanelState();
+}
+
+class _VerificationSubscriptionPanelState
+    extends State<_VerificationSubscriptionPanel> {
+  final _referenceController = TextEditingController();
+  Map<String, dynamic>? _config;
+  List<Map<String, dynamic>> _payments = [];
+  Uint8List? _proofBytes;
+  String? _proofName;
+  String _provider = 'm-Gurush';
+  String _currency = 'USD';
+  bool _loading = true;
+  bool _sending = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _referenceController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    try {
+      final config = await widget.api.getVerificationSubscription();
+      final payments = await widget.api.getMyVerificationPayments();
+      if (!mounted) return;
+      final providers = (config['providers'] as List? ?? [])
+          .map((item) => '$item')
+          .toList();
+      setState(() {
+        _config = config;
+        _payments = payments;
+        if (providers.isNotEmpty && !providers.contains(_provider)) {
+          _provider = providers.first;
+        }
+        _loading = false;
+        _error = null;
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = error is ApiException ? error.message : '$error';
+        });
+      }
+    }
+  }
+
+  Future<void> _chooseProof() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.image,
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
+      final file = result.files.single;
+      if (file.size > 5 * 1024 * 1024) {
+        throw const ApiException('Payment proof must be 5 MB or smaller.');
+      }
+      if (file.bytes == null) {
+        throw const ApiException('Could not read the selected proof image.');
+      }
+      if (mounted) {
+        setState(() {
+          _proofBytes = file.bytes;
+          _proofName = file.name;
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    }
+  }
+
+  Future<void> _submit() async {
+    if (_sending || _referenceController.text.trim().length < 3) {
+      setState(
+        () => _error = 'Enter a payment reference of at least 3 characters.',
+      );
+      return;
+    }
+    setState(() {
+      _sending = true;
+      _error = null;
+    });
+    try {
+      await widget.api.submitVerificationPayment(
+        provider: _provider,
+        currency: _currency,
+        reference: _referenceController.text.trim(),
+        proofBytes: _proofBytes,
+        proofName: _proofName,
+      );
+      _referenceController.clear();
+      _proofBytes = null;
+      _proofName = null;
+      await _load();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _openCheckout() async {
+    final links = _config?['checkout_links'];
+    final rawUrl = links is Map ? links[_provider]?.toString() : null;
+    if (rawUrl == null || rawUrl.isEmpty) {
+      setState(() => _error = 'No checkout link is configured for $_provider.');
+      return;
+    }
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null || uri.scheme != 'https') {
+      setState(() => _error = 'The configured checkout link is invalid.');
+      return;
+    }
+    if (!await launchUrl(uri, mode: LaunchMode.externalApplication) &&
+        mounted) {
+      setState(() => _error = 'Could not open the checkout link.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const Padding(
+        padding: EdgeInsets.all(20),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_config == null) {
+      return Padding(
+        padding: const EdgeInsets.all(16),
+        child: Text(_error ?? 'Subscription pricing is unavailable.'),
+      );
+    }
+    final providers = (_config!['providers'] as List? ?? [])
+        .map((item) => '$item')
+        .toList();
+    final price = _currency == 'USD'
+        ? _config!['usd_price']
+        : _config!['ssp_price'];
+    final selectedProvider = providers.contains(_provider)
+        ? _provider
+        : providers.isEmpty
+        ? null
+        : providers.first;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Get Blue Tick Verified (Annual)',
+              style: Theme.of(context).textTheme.titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Annual subscription: ${_config!['usd_price']} USD or '
+              '${_config!['ssp_price']} SSP.',
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<String>(
+              initialValue: _currency,
+              decoration: const InputDecoration(labelText: 'Currency'),
+              items: const [
+                DropdownMenuItem(value: 'USD', child: Text('USD')),
+                DropdownMenuItem(value: 'SSP', child: Text('SSP')),
+              ],
+              onChanged: _sending
+                  ? null
+                  : (value) {
+                      if (value != null) setState(() => _currency = value);
+                    },
+            ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<String>(
+              initialValue: selectedProvider,
+              decoration: const InputDecoration(labelText: 'Payment method'),
+              items: [
+                for (final provider in providers)
+                  DropdownMenuItem(value: provider, child: Text(provider)),
+              ],
+              onChanged: _sending
+                  ? null
+                  : (value) {
+                      if (value != null) setState(() => _provider = value);
+                    },
+            ),
+            const SizedBox(height: 8),
+            if (price != null) Text('Amount due: $price $_currency per year.'),
+            OutlinedButton.icon(
+              onPressed: _openCheckout,
+              icon: const Icon(Icons.open_in_new),
+              label: const Text('Open secure checkout (if configured)'),
+            ),
+            TextField(
+              controller: _referenceController,
+              decoration: const InputDecoration(
+                labelText: 'Payment transaction/reference ID',
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _sending ? null : _chooseProof,
+              icon: const Icon(Icons.image_outlined),
+              label: Text(_proofName ?? 'Attach payment proof (optional)'),
+            ),
+            FilledButton(
+              onPressed: _sending ? null : _submit,
+              child: _sending
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Submit payment for review'),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Blue Tick is activated after payment verification and approval. '
+              'Do not submit card details in this app.',
+            ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  _error!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+            if (_payments.isNotEmpty) ...[
+              const Divider(height: 24),
+              Text(
+                'Payment submissions',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              for (final payment in _payments)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    '${payment['provider']} · ${payment['amount']} '
+                    '${payment['currency']}',
+                  ),
+                  subtitle: Text(
+                    '${payment['reference']} · ${payment['status']}',
+                  ),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _VerificationSubscriptionAdminScreen extends StatefulWidget {
+  const _VerificationSubscriptionAdminScreen({required this.api});
+
+  final ApiService api;
+
+  @override
+  State<_VerificationSubscriptionAdminScreen> createState() =>
+      _VerificationSubscriptionAdminScreenState();
+}
+
+class _VerificationSubscriptionAdminScreenState
+    extends State<_VerificationSubscriptionAdminScreen> {
+  final _usdController = TextEditingController();
+  final _sspController = TextEditingController();
+  final _shareController = TextEditingController(text: '100');
+  final _linksController = TextEditingController(text: '{}');
+  bool _loading = true;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _usdController.dispose();
+    _sspController.dispose();
+    _shareController.dispose();
+    _linksController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    try {
+      final config = await widget.api.getVerificationSubscription();
+      if (!mounted) return;
+      setState(() {
+        _usdController.text = '${config['usd_price']}';
+        _sspController.text = '${config['ssp_price']}';
+        _shareController.text = '${config['founder_share_percent']}';
+        _linksController.text = const JsonEncoder.withIndent('  ')
+            .convert(config['checkout_links'] ?? {});
+        _loading = false;
+        _error = null;
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = error is ApiException ? error.message : '$error';
+        });
+      }
+    }
+  }
+
+  Future<void> _save() async {
+    final usd = double.tryParse(_usdController.text.trim());
+    final ssp = double.tryParse(_sspController.text.trim());
+    final share = int.tryParse(_shareController.text.trim());
+    dynamic decodedLinks;
+    try {
+      decodedLinks = jsonDecode(_linksController.text);
+    } on FormatException {
+      setState(() => _error = 'Enter checkout links as valid JSON.');
+      return;
+    }
+    if (usd == null ||
+        ssp == null ||
+        share == null ||
+        decodedLinks is! Map<String, dynamic> ||
+        share < 0 ||
+        share > 100) {
+      setState(
+        () => _error =
+            'Enter valid prices, a 0–100 share, and a JSON checkout-link map.',
+      );
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.updateVerificationSubscription(
+        usdPrice: usd,
+        sspPrice: ssp,
+        founderSharePercent: share,
+        checkoutLinks: decodedLinks.map(
+          (key, value) => MapEntry(key, '$value'),
+        ),
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Subscription configuration saved.')),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        TextField(
+          controller: _usdController,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(labelText: 'Annual price (USD)'),
+        ),
+        TextField(
+          controller: _sspController,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(labelText: 'Annual price (SSP)'),
+        ),
+        TextField(
+          controller: _shareController,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+            labelText: 'Founder/developer share (%)',
+          ),
+        ),
+        TextField(
+          controller: _linksController,
+          minLines: 5,
+          maxLines: 12,
+          decoration: const InputDecoration(
+            labelText: 'HTTPS checkout links (JSON provider-to-URL map)',
+            helperText:
+                'Example: {"Stripe":"https://…","m-Gurush":"https://…"}',
+          ),
+        ),
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Text(
+              _error!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        FilledButton(
+          onPressed: _saving ? null : _save,
+          child: _saving
+              ? const SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Save pricing and checkout links'),
+        ),
+      ],
+    );
+  }
+}
+
+class _VerificationPaymentsAdminScreen extends StatefulWidget {
+  const _VerificationPaymentsAdminScreen({required this.api});
+
+  final ApiService api;
+
+  @override
+  State<_VerificationPaymentsAdminScreen> createState() =>
+      _VerificationPaymentsAdminScreenState();
+}
+
+class _VerificationPaymentsAdminScreenState
+    extends State<_VerificationPaymentsAdminScreen> {
+  List<Map<String, dynamic>> _payments = [];
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    try {
+      final payments = await widget.api.getAdminVerificationPayments();
+      if (mounted) {
+        setState(() {
+          _payments = payments;
+          _loading = false;
+          _error = null;
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = error is ApiException ? error.message : '$error';
+        });
+      }
+    }
+  }
+
+  Future<void> _decide(int id, String decision) async {
+    try {
+      await widget.api.decideVerificationPayment(id, decision);
+      await _load();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Verification Payment Review')),
+        body: const Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_error != null && _payments.isEmpty) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Verification Payment Review')),
+        body: Center(child: Text(_error!)),
+      );
+    }
+    return Scaffold(
+      appBar: AppBar(title: const Text('Verification Payment Review')),
+      body: RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+            if (_error != null) Text(_error!),
+            if (_payments.isEmpty)
+              const ListTile(title: Text('No pending subscription payments.')),
+            for (final payment in _payments)
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${payment['full_name']} · ${payment['provider']}',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      Text(
+                        '${payment['amount']} ${payment['currency']} · '
+                        '${payment['reference']}',
+                      ),
+                      if (payment['proof_url'] is String)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Image.network(
+                            Uri.parse(widget.api.baseUrl)
+                                .resolve('${payment['proof_url']}')
+                                .toString(),
+                            height: 180,
+                            fit: BoxFit.contain,
+                          ),
+                        ),
+                      Row(
+                        children: [
+                          TextButton(
+                            onPressed: () => unawaited(
+                              _decide(
+                                int.parse('${payment['id']}'),
+                                'declined',
+                              ),
+                            ),
+                            child: const Text('Decline'),
+                          ),
+                          const Spacer(),
+                          FilledButton(
+                            onPressed: () => unawaited(
+                              _decide(
+                                int.parse('${payment['id']}'),
+                                'approved',
+                              ),
+                            ),
+                            child: const Text('Approve & grant Blue Tick'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _WalletPayoutAdminScreen extends StatefulWidget {
+  const _WalletPayoutAdminScreen({required this.api});
+
+  final ApiService api;
+
+  @override
+  State<_WalletPayoutAdminScreen> createState() =>
+      _WalletPayoutAdminScreenState();
+}
+
+class _WalletPayoutAdminScreenState extends State<_WalletPayoutAdminScreen> {
+  List<Map<String, dynamic>> _requests = [];
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    try {
+      final requests = await widget.api.getAdminWalletPayoutRequests();
+      if (mounted) {
+        setState(() {
+          _requests = requests;
+          _loading = false;
+          _error = null;
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = error is ApiException ? error.message : '$error';
+        });
+      }
+    }
+  }
+
+  Future<void> _decide(int id, String decision) async {
+    try {
+      await widget.api.decideWalletPayoutRequest(id, decision);
+      await _load();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Wallet Payout Review')),
+        body: const Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_error != null && _requests.isEmpty) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Wallet Payout Review')),
+        body: Center(child: Text(_error!)),
+      );
+    }
+    return Scaffold(
+      appBar: AppBar(title: const Text('Wallet Payout Review')),
+      body: RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+            if (_error != null) Text(_error!),
+            if (_requests.isEmpty)
+              const ListTile(title: Text('No pending payout requests.')),
+            for (final request in _requests)
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${request['full_name']} · ${request['amount']} '
+                        '${request['currency']}',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      Text(
+                        '${request['payout_method']?['provider'] ?? ''} · '
+                        '${request['payout_method']?['account_name'] ?? ''} · '
+                        '${request['payout_method']?['account_reference'] ?? ''}',
+                      ),
+                      Row(
+                        children: [
+                          TextButton(
+                            onPressed: () => unawaited(
+                              _decide(
+                                int.parse('${request['id']}'),
+                                'declined',
+                              ),
+                            ),
+                            child: const Text('Decline'),
+                          ),
+                          const Spacer(),
+                          FilledButton(
+                            onPressed: () => unawaited(
+                              _decide(
+                                int.parse('${request['id']}'),
+                                'approved',
+                              ),
+                            ),
+                            child: const Text('Approve payout'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }

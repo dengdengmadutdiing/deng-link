@@ -463,32 +463,56 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
-  Future<void> _confirmRemoveFriend() async {
-    final confirmed = await showDialog<bool>(
+  Future<void> _showFriendActions() async {
+    final action = await showModalBottomSheet<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Remove connection?'),
-        content: Text(
-          'Remove ${widget.profile['full_name'] ?? 'this person'} from your friends?',
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.visibility_off_outlined),
+              title: const Text('Unfollow'),
+              subtitle: const Text('Stay friends, but hide their posts.'),
+              onTap: () => Navigator.pop(context, 'unfollow'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.person_remove_outlined),
+              title: const Text('Unfriend'),
+              onTap: () => Navigator.pop(context, 'unfriend'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.block, color: Colors.red),
+              title: const Text('Block', style: TextStyle(color: Colors.red)),
+              onTap: () => Navigator.pop(context, 'block'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Unfriend'),
-          ),
-        ],
       ),
     );
-    if (confirmed != true) return;
+    if (action == null || !mounted) return;
+    final profileId = int.tryParse('${widget.profile['id']}');
+    if (profileId == null) return;
     try {
-      await widget.api.removeFriend(int.parse('${widget.profile['id']}'));
+      if (action == 'unfollow') {
+        await widget.api.unfollowUser(profileId);
+      } else if (action == 'unfriend') {
+        await widget.api.removeFriend(profileId);
+      } else if (action == 'block') {
+        await widget.api.blockUser(profileId);
+      }
       if (!mounted) return;
-      setState(() => _friendshipStatus = 'none');
-      _showMessage('Connection removed.');
+      if (action != 'unfollow') {
+        setState(() => _friendshipStatus = 'none');
+      }
+      _showMessage(
+        action == 'unfollow'
+            ? 'You will no longer see their posts in Link Stream.'
+            : action == 'unfriend'
+            ? 'Connection removed.'
+            : 'User blocked.',
+      );
     } catch (error) {
       if (mounted) {
         _showMessage(error is ApiException ? error.message : '$error');
@@ -626,9 +650,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
       final bytes = file.bytes;
       if (bytes == null) {
         throw const ApiException('Could not read the selected photo.');
-      }
-      if (file.size > 5 * 1024 * 1024) {
-        throw const ApiException('Choose a photo smaller than 5 MB.');
       }
       final confirmed = await _confirmPhotoPreview(bytes, cover: cover);
       if (confirmed != true) return;
@@ -950,7 +971,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                     Expanded(
                                       child: _friendshipStatus == 'friends'
                                           ? OutlinedButton.icon(
-                                              onPressed: _confirmRemoveFriend,
+                                              onPressed: _showFriendActions,
                                               icon: const Icon(
                                                 Icons.people_alt_outlined,
                                               ),

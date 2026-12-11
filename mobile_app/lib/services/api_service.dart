@@ -1257,6 +1257,8 @@ class ApiService {
     String? mood,
     List<int> taggedUserIds = const [],
     Uint8List? mediaBytes,
+    Stream<List<int>>? mediaStream,
+    int? mediaSize,
     String? mediaName,
   }) async {
     final request = http.MultipartRequest('POST', Uri.parse('$baseUrl/posts'))
@@ -1294,6 +1296,19 @@ class ApiService {
           ),
         );
       }
+    } else if (mediaStream != null) {
+      if (mediaName == null || mediaName.isEmpty || mediaSize == null) {
+        throw const ApiException('The selected media could not be uploaded.');
+      }
+      request.files.add(
+        http.MultipartFile(
+          'media',
+          mediaStream,
+          mediaSize,
+          filename: mediaName,
+          contentType: _mediaContentType(mediaName),
+        ),
+      );
     }
     final streamedResponse = await _client.send(request);
     final response = await http.Response.fromStream(streamedResponse);
@@ -1311,6 +1326,8 @@ class ApiService {
     String? mood,
     List<int>? taggedUserIds,
     Uint8List? mediaBytes,
+    Stream<List<int>>? mediaStream,
+    int? mediaSize,
     String? mediaName,
     bool removeMedia = false,
   }) async {
@@ -1333,6 +1350,19 @@ class ApiService {
         http.MultipartFile.fromBytes(
           'media',
           mediaBytes,
+          filename: mediaName,
+          contentType: _mediaContentType(mediaName),
+        ),
+      );
+    } else if (mediaStream != null) {
+      if (mediaName == null || mediaName.isEmpty || mediaSize == null) {
+        throw const ApiException('The selected media could not be uploaded.');
+      }
+      request.files.add(
+        http.MultipartFile(
+          'media',
+          mediaStream,
+          mediaSize,
           filename: mediaName,
           contentType: _mediaContentType(mediaName),
         ),
@@ -1442,16 +1472,68 @@ class ApiService {
         .toList();
   }
 
-  Future<Map<String, dynamic>> addComment(int postId, String content) async {
+  Future<Map<String, dynamic>> addComment(
+    int postId,
+    String content, {
+    int? parentCommentId,
+  }) async {
+    final payload = <String, dynamic>{'content': content};
+    if (parentCommentId != null) {
+      payload['parent_comment_id'] = parentCommentId;
+    }
     final response = await _client.post(
       Uri.parse('$baseUrl/posts/$postId/comments'),
       headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
-      body: jsonEncode({'content': content}),
+      body: jsonEncode(payload),
     );
     final decoded = _decodeResponse(response);
     if (decoded is Map<String, dynamic>) return decoded;
     throw const ApiException(
       'The server returned an invalid comment response.',
+    );
+  }
+
+  Future<Map<String, dynamic>> addCommentWithMedia(
+    int postId,
+    String content, {
+    required Uint8List mediaBytes,
+    required String mediaName,
+    int? parentCommentId,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('$baseUrl/posts/$postId/comments/media'),
+    )..headers.addAll(_authorizedHeaders());
+    request.fields['content'] = content;
+    if (parentCommentId != null) {
+      request.fields['parent_comment_id'] = '$parentCommentId';
+    }
+    request.files.add(
+      http.MultipartFile.fromBytes(
+        'media',
+        mediaBytes,
+        filename: mediaName,
+        contentType: _mediaContentType(mediaName),
+      ),
+    );
+    return _mapFromResponse(
+      await http.Response.fromStream(await _client.send(request)),
+    );
+  }
+
+  Future<Map<String, dynamic>> setCommentReaction(
+    int commentId,
+    String reaction,
+  ) async {
+    if (!const {'cheer', 'love', 'support'}.contains(reaction)) {
+      throw const ApiException('Choose a valid comment reaction.');
+    }
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/comments/$commentId/reaction'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'reaction': reaction}),
+      ),
     );
   }
 
@@ -1738,6 +1820,43 @@ class ApiService {
         Uri.parse('$baseUrl/friends/$friendId'),
         headers: _authorizedHeaders(),
       ),
+    );
+  }
+
+  Future<Map<String, dynamic>> unfollowUser(int userId) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/users/$userId/unfollow'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> blockUser(int userId) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/users/$userId/block'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> unblockUser(int userId) async {
+    return _mapFromResponse(
+      await _client.delete(
+        Uri.parse('$baseUrl/users/$userId/block'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getBlockedUsers() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/users/blocked'),
+        headers: _authorizedHeaders(),
+      ),
+      'users',
     );
   }
 
@@ -2287,6 +2406,105 @@ class ApiService {
     return _mapFromResponse(response);
   }
 
+  Future<Map<String, dynamic>> getVerificationSubscription() async {
+    return _mapFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/verification/subscription'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> submitVerificationPayment({
+    required String provider,
+    required String currency,
+    required String reference,
+    Uint8List? proofBytes,
+    String? proofName,
+  }) async {
+    final request =
+        http.MultipartRequest(
+            'POST',
+            Uri.parse('$baseUrl/me/verification/payments'),
+          )
+          ..headers.addAll(_authorizedHeaders())
+          ..fields['provider'] = provider
+          ..fields['currency'] = currency
+          ..fields['reference'] = reference;
+    if (proofBytes != null) {
+      if (proofName == null || proofName.isEmpty) {
+        throw const ApiException('The payment proof has no filename.');
+      }
+      request.files.add(
+        http.MultipartFile.fromBytes(
+          'proof',
+          proofBytes,
+          filename: proofName,
+          contentType: _mediaContentType(proofName),
+        ),
+      );
+    }
+    return _mapFromResponse(
+      await http.Response.fromStream(await _client.send(request)),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getMyVerificationPayments() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/me/verification/payments'),
+        headers: _authorizedHeaders(),
+      ),
+      'payments',
+    );
+  }
+
+  Future<Map<String, dynamic>> updateVerificationSubscription({
+    required double usdPrice,
+    required double sspPrice,
+    required int founderSharePercent,
+    required Map<String, String> checkoutLinks,
+  }) async {
+    return _mapFromResponse(
+      await _client.put(
+        Uri.parse('$baseUrl/admin/verification-subscription'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'usd_price': usdPrice,
+          'ssp_price': sspPrice,
+          'founder_share_percent': founderSharePercent,
+          'checkout_links': checkoutLinks,
+        }),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getAdminVerificationPayments() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/admin/verification-payments?status=pending'),
+        headers: _authorizedHeaders(),
+      ),
+      'payments',
+    );
+  }
+
+  Future<Map<String, dynamic>> decideVerificationPayment(
+    int paymentId,
+    String decision,
+  ) async {
+    if (!const {'approved', 'declined'}.contains(decision)) {
+      throw const ApiException('Choose an approved or declined decision.');
+    }
+    return _mapFromResponse(
+      await _client.put(
+        Uri.parse('$baseUrl/admin/verification-payments/$paymentId'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'status': decision}),
+      ),
+    );
+  }
+
   Future<List<Map<String, dynamic>>> getSessions() async {
     return _listFromResponse(
       await _client.get(
@@ -2443,6 +2661,45 @@ class ApiService {
     );
   }
 
+  Future<Map<String, dynamic>> requestWalletPayout({
+    required double amount,
+    required String currency,
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/wallet/payout-requests'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'amount': amount, 'currency': currency}),
+      ),
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getAdminWalletPayoutRequests() async {
+    return _listFromResponse(
+      await _client.get(
+        Uri.parse('$baseUrl/admin/wallet/payout-requests?status=pending'),
+        headers: _authorizedHeaders(),
+      ),
+      'requests',
+    );
+  }
+
+  Future<Map<String, dynamic>> decideWalletPayoutRequest(
+    int requestId,
+    String decision,
+  ) async {
+    if (!const {'approved', 'declined'}.contains(decision)) {
+      throw const ApiException('Choose an approved or declined decision.');
+    }
+    return _mapFromResponse(
+      await _client.put(
+        Uri.parse('$baseUrl/admin/wallet/payout-requests/$requestId'),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'status': decision}),
+      ),
+    );
+  }
+
   Future<Map<String, dynamic>> uploadPhotos({
     Uint8List? profilePhoto,
     String? profilePhotoName,
@@ -2529,11 +2786,13 @@ class ApiService {
         throw const ApiException('The selected file is not a valid image.');
       }
       final oriented = image.bakeOrientation(decoded);
-      final compressed = oriented.width > 1600
-          ? image.copyResize(oriented, width: 1600)
+      final compressed = oriented.width > 2048 || oriented.height > 2048
+          ? oriented.width >= oriented.height
+                ? image.copyResize(oriented, width: 2048)
+                : image.copyResize(oriented, height: 2048)
           : oriented;
       return (
-        Uint8List.fromList(image.encodeJpg(compressed, quality: 82)),
+        Uint8List.fromList(image.encodeJpg(compressed, quality: 85)),
         '${filename.substring(0, filename.lastIndexOf('.'))}.jpg',
       );
     } on ApiException {

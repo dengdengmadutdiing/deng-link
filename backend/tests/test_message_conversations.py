@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pymysql
 import pytest
+from starlette.datastructures import Headers
 from starlette.requests import Request
 from fastapi.testclient import TestClient
 
@@ -76,6 +77,59 @@ def test_json_response_normalizes_naive_and_offset_timestamps_to_utc_z():
         "last_seen_at": "2026-01-02T03:04:00Z",
         "label": "unchanged",
     }
+
+
+def test_profile_image_upload_limit_allows_images_over_five_megabytes():
+    content = b"\xff\xd8\xff" + b"x" * (5 * 1024 * 1024)
+    upload = main.UploadFile(
+        filename="profile.jpg",
+        file=BytesIO(content),
+        headers=Headers({"content-type": "image/jpeg"}),
+    )
+
+    suffix, stored = main.validate_upload(
+        upload,
+        max_bytes=main.MAX_PROFILE_IMAGE_UPLOAD_BYTES,
+    )
+
+    assert suffix == ".jpg"
+    assert stored == content
+
+
+def test_feed_query_excludes_blocked_and_unfollowed_users():
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters):
+            self.query = query
+            self.parameters = parameters
+
+        def fetchall(self):
+            return []
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+    connection = Connection()
+
+    assert main._feed_records(
+        connection,
+        7,
+        exclude_unfollowed=True,
+    ) == []
+    assert "deng_link_user_blocks" in connection.fake_cursor.query
+    assert "deng_link_user_unfollows" in connection.fake_cursor.query
+    assert connection.fake_cursor.query.count("%s") == len(
+        connection.fake_cursor.parameters
+    )
 
 
 def test_name_change_cooldown_reports_remaining_days():
@@ -507,6 +561,8 @@ def test_json_profile_includes_friendship_status():
             self.query = query
 
         def fetchone(self):
+            if "FROM deng_link_user_blocks" in self.query:
+                return None
             if "FROM users u" in self.query:
                 return {
                     "id": 2,
@@ -920,6 +976,50 @@ def test_persisted_media_round_trips_through_database(monkeypatch):
     assert response.body == b"persistent document"
     assert response.media_type == "application/pdf"
     assert connection.commits == 1
+
+
+def test_post_video_upload_streams_to_local_media_and_supports_range(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(main, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(main, "_writable_upload_directory", lambda: tmp_path)
+    upload = main.UploadFile(
+        file=BytesIO(b"video-content"),
+        filename="clip.mp4",
+        headers=Headers({"content-type": "video/mp4"}),
+    )
+
+    media_type, media_url = main._store_post_media_upload(upload, user_id=42)
+
+    assert media_type == "video"
+    assert media_url.startswith("/uploads/")
+    filename = media_url.removeprefix("/uploads/")
+    assert (tmp_path / filename).read_bytes() == b"video-content"
+
+    request = Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": media_url,
+            "raw_path": media_url.encode(),
+            "query_string": b"",
+            "headers": [(b"range", b"bytes=6-12")],
+            "server": ("testserver", 80),
+            "client": ("testclient", 50000),
+        }
+    )
+    response = main.get_uploaded_media(filename, request)
+
+    async def read_body():
+        return b"".join([chunk async for chunk in response.body_iterator])
+
+    assert response.status_code == 206
+    assert response.headers["content-range"] == "bytes 6-12/13"
+    assert asyncio.run(read_body()) == b"content"
 
 
 def test_message_media_accepts_allowlisted_documents():

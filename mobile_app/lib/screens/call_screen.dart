@@ -762,7 +762,7 @@ class _CallScreenState extends State<CallScreen> {
                             icon: _speaker
                                 ? Icons.volume_up
                                 : Icons.hearing_outlined,
-                            label: _speaker ? 'Speaker On' : 'Earpiece',
+                            label: _speaker ? 'Speaker' : 'Earpiece',
                             selected: _speaker,
                             onTap: _toggleSpeaker,
                           ),

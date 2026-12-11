@@ -11,8 +11,10 @@ import os
 import re
 import secrets
 import smtplib
+import shutil
 import threading
 import time
+import tempfile
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -48,7 +50,7 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from passlib.context import CryptContext
@@ -61,8 +63,33 @@ if not re.fullmatch(r"[A-Za-z0-9_]+", DATABASE_NAME):
     raise RuntimeError("DB_NAME must contain only letters, numbers, and underscores")
 if not 1 <= DB_PORT <= 65535:
     raise RuntimeError("DB_PORT must be between 1 and 65535")
-UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+_CONFIGURED_UPLOAD_DIR = Path(
+    os.getenv("MEDIA_DIR", str(Path(__file__).resolve().parent / "uploads"))
+).expanduser()
+
+
+def _writable_upload_directory() -> Path:
+    candidates = (
+        _CONFIGURED_UPLOAD_DIR,
+        Path(__file__).resolve().parent / "uploads",
+        Path.home() / ".deng_link" / "uploads",
+        Path(tempfile.gettempdir()) / "deng_link_uploads",
+    )
+    for candidate in dict.fromkeys(path.resolve() for path in candidates):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / f".write_test_{uuid4().hex}"
+            probe.write_bytes(b"")
+            probe.unlink()
+            return candidate
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "Media directory is unavailable: %s", candidate
+            )
+    raise RuntimeError("No writable media directory is available")
+
+
+UPLOAD_DIR = _writable_upload_directory()
 JWT_SECRET = (
     os.getenv("JWT_SECRET")
     or os.getenv("DENG_LINK_JWT_SECRET")
@@ -85,7 +112,8 @@ FOUNDER_IDENTIFIERS = tuple(
 )
 FOUNDER_BOOTSTRAP_SECRET = os.getenv("FOUNDER_BOOTSTRAP_SECRET")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
-MAX_POST_MEDIA_BYTES = 50 * 1024 * 1024
+MAX_PROFILE_IMAGE_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_POST_MEDIA_BYTES = 250 * 1024 * 1024
 MAX_MESSAGE_MEDIA_BYTES = 50 * 1024 * 1024
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm"}
@@ -524,6 +552,10 @@ def cleanup_demo_accounts(cursor: Any) -> None:
             ("deng_link_saved_posts", "user_id"),
             ("deng_link_friendships", "requester_id"),
             ("deng_link_friendships", "addressee_id"),
+            ("deng_link_user_blocks", "blocker_id"),
+            ("deng_link_user_blocks", "blocked_id"),
+            ("deng_link_user_unfollows", "user_id"),
+            ("deng_link_user_unfollows", "target_user_id"),
             ("deng_link_messages", "sender_id"),
             ("deng_link_messages", "recipient_id"),
             ("deng_link_notifications", "recipient_id"),
@@ -596,6 +628,7 @@ def initialize_database() -> None:
                     cover_photo VARCHAR(512) NULL,
                     is_online BOOLEAN NOT NULL DEFAULT FALSE,
                     is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+                    verification_expires_at DATETIME NULL DEFAULT NULL,
                     is_suspended BOOLEAN NOT NULL DEFAULT FALSE,
                     is_admin BOOLEAN NOT NULL DEFAULT FALSE,
                     is_founder BOOLEAN NOT NULL DEFAULT FALSE,
@@ -659,10 +692,25 @@ def initialize_database() -> None:
                     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
                     post_id BIGINT UNSIGNED NOT NULL,
                     author_id BIGINT UNSIGNED NOT NULL,
+                    parent_id BIGINT UNSIGNED NULL,
+                    media_url VARCHAR(512) NULL,
                     content TEXT NOT NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     edited_at TIMESTAMP NULL DEFAULT NULL,
-                    INDEX idx_deng_link_post_comments_post_created (post_id, created_at)
+                    INDEX idx_deng_link_post_comments_post_created (post_id, created_at),
+                    INDEX idx_deng_link_post_comments_parent (parent_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deng_link_comment_reactions (
+                    comment_id BIGINT UNSIGNED NOT NULL,
+                    user_id BIGINT UNSIGNED NOT NULL,
+                    reaction ENUM('cheer', 'love', 'support') NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (comment_id, user_id),
+                    INDEX idx_deng_link_comment_reactions_comment (comment_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
@@ -687,6 +735,28 @@ def initialize_database() -> None:
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     UNIQUE KEY uq_deng_link_friendship_pair (requester_id, addressee_id),
                     INDEX idx_deng_link_friendship_addressee (addressee_id, status)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deng_link_user_blocks (
+                    blocker_id BIGINT UNSIGNED NOT NULL,
+                    blocked_id BIGINT UNSIGNED NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (blocker_id, blocked_id),
+                    INDEX idx_deng_link_user_blocks_blocked (blocked_id, blocker_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deng_link_user_unfollows (
+                    user_id BIGINT UNSIGNED NOT NULL,
+                    target_user_id BIGINT UNSIGNED NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (user_id, target_user_id),
+                    INDEX idx_deng_link_user_unfollows_target (target_user_id, user_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
@@ -838,6 +908,77 @@ def initialize_database() -> None:
                         NOT NULL DEFAULT 'pending',
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     INDEX idx_deng_link_verification_user (user_id, created_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deng_link_verification_subscription_config (
+                    id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+                    usd_price DECIMAL(18, 2) NOT NULL,
+                    ssp_price DECIMAL(18, 2) NOT NULL,
+                    founder_share_percent TINYINT UNSIGNED NOT NULL DEFAULT 100,
+                    checkout_links TEXT NOT NULL,
+                    updated_by BIGINT UNSIGNED NULL,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        ON UPDATE CURRENT_TIMESTAMP
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
+                INSERT IGNORE INTO deng_link_verification_subscription_config
+                    (id, usd_price, ssp_price, founder_share_percent, checkout_links)
+                VALUES (1, %s, %s, 100, '{}')
+                """,
+                (
+                    os.getenv("VERIFICATION_PRICE_USD", "12.00"),
+                    os.getenv("VERIFICATION_PRICE_SSP", "180000.00"),
+                ),
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deng_link_verification_payments (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    user_id BIGINT UNSIGNED NOT NULL,
+                    provider VARCHAR(80) NOT NULL,
+                    amount DECIMAL(18, 2) NOT NULL,
+                    currency ENUM('USD', 'SSP') NOT NULL,
+                    reference VARCHAR(255) NOT NULL,
+                    proof_url VARCHAR(512) NULL,
+                    founder_share_percent TINYINT UNSIGNED NOT NULL,
+                    founder_amount DECIMAL(18, 2) NOT NULL,
+                    status ENUM('pending', 'approved', 'declined')
+                        NOT NULL DEFAULT 'pending',
+                    reviewed_by BIGINT UNSIGNED NULL,
+                    reviewed_at TIMESTAMP NULL DEFAULT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uq_verification_payment_provider_reference
+                        (provider, reference),
+                    INDEX idx_verification_payment_user_created
+                        (user_id, created_at),
+                    INDEX idx_verification_payment_status_created
+                        (status, created_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deng_link_wallet_payout_requests (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    user_id BIGINT UNSIGNED NOT NULL,
+                    amount DECIMAL(18, 2) NOT NULL,
+                    currency ENUM('USD', 'SSP') NOT NULL,
+                    payout_method TEXT NOT NULL,
+                    status ENUM('pending', 'approved', 'declined')
+                        NOT NULL DEFAULT 'pending',
+                    reviewed_by BIGINT UNSIGNED NULL,
+                    reviewed_at TIMESTAMP NULL DEFAULT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_wallet_payout_requests_user_created
+                        (user_id, created_at),
+                    INDEX idx_wallet_payout_requests_status_created
+                        (status, created_at)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
@@ -1235,6 +1376,8 @@ def initialize_database() -> None:
                 ),
                 ("deng_link_post_likes", "reaction", "VARCHAR(20) NOT NULL DEFAULT 'like'"),
                 ("deng_link_post_comments", "edited_at", "TIMESTAMP NULL DEFAULT NULL"),
+                ("deng_link_post_comments", "parent_id", "BIGINT UNSIGNED NULL"),
+                ("deng_link_post_comments", "media_url", "VARCHAR(512) NULL"),
             ):
                 cursor.execute(
                     """
@@ -1250,6 +1393,7 @@ def initialize_database() -> None:
                     )
             for column_name, definition in (
                 ("is_verified", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("verification_expires_at", "DATETIME NULL DEFAULT NULL"),
                 ("is_suspended", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("is_admin", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("is_founder", "BOOLEAN NOT NULL DEFAULT FALSE"),
@@ -1383,11 +1527,67 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+@app.get("/uploads/{filename}")
+def get_uploaded_media(filename: str, request: Request) -> Response:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,255}", filename):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found")
+    media_path = (UPLOAD_DIR / filename).resolve()
+    if media_path.parent != UPLOAD_DIR.resolve() or not media_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found")
+    size = media_path.stat().st_size
+    range_header = request.headers.get("range")
+    start, end = 0, size - 1
+    status_code = status.HTTP_200_OK
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if range_header:
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if match is None or size == 0:
+            return Response(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                            headers={"Content-Range": f"bytes */{size}"})
+        first, last = match.groups()
+        if not first:
+            suffix_length = int(last or 0)
+            if suffix_length <= 0:
+                return Response(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                                headers={"Content-Range": f"bytes */{size}"})
+            start = max(size - suffix_length, 0)
+        else:
+            start = int(first)
+            end = min(int(last), size - 1) if last else size - 1
+        if start >= size or end < start:
+            return Response(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                            headers={"Content-Range": f"bytes */{size}"})
+        status_code = status.HTTP_206_PARTIAL_CONTENT
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    content_length = end - start + 1
+    headers["Content-Length"] = str(content_length)
+    headers["Content-Type"] = (
+        "video/mp4" if media_path.suffix.lower() in {".mp4", ".m4v"}
+        else "video/quicktime" if media_path.suffix.lower() == ".mov"
+        else "video/webm" if media_path.suffix.lower() == ".webm"
+        else "application/octet-stream"
+    )
+
+    def stream_file():
+        with media_path.open("rb") as media_file:
+            media_file.seek(start)
+            remaining = content_length
+            while remaining:
+                chunk = media_file.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return StreamingResponse(stream_file(), status_code=status_code, headers=headers)
 
 
 @app.get("/media/{media_id}")
-def get_persisted_media(media_id: str) -> Response:
+def get_persisted_media(media_id: str, request: Request = None) -> Response:
     if not re.fullmatch(r"[0-9a-f]{32}", media_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1422,14 +1622,40 @@ def get_persisted_media(media_id: str) -> Response:
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Media not found",
         )
-    return Response(
-        content=media[1],
-        media_type=media[0],
-        headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    content = media[1]
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+    }
+    range_header = request.headers.get("range") if request is not None else None
+    if range_header:
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if match is None or not content:
+            return Response(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                            headers={"Content-Range": f"bytes */{len(content)}"})
+        first, last = match.groups()
+        if first:
+            start = int(first)
+            end = min(int(last), len(content) - 1) if last else len(content) - 1
+        else:
+            suffix_length = int(last or 0)
+            start = max(len(content) - suffix_length, 0)
+            end = len(content) - 1
+        if start >= len(content) or end < start:
+            return Response(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                            headers={"Content-Range": f"bytes */{len(content)}"})
+        headers.update({
+            "Content-Range": f"bytes {start}-{end}/{len(content)}",
+            "Content-Length": str(end - start + 1),
+        })
+        return Response(
+            content=content[start:end + 1],
+            status_code=status.HTTP_206_PARTIAL_CONTENT,
+            media_type=media[0],
+            headers=headers,
+        )
+    return Response(content=content, media_type=media[0], headers=headers)
 
 
 def _cors_exception_response(
@@ -1646,6 +1872,55 @@ class VerificationDecisionRequest(BaseModel):
     status: Literal["approved", "declined"]
 
 
+class VerificationSubscriptionConfigRequest(BaseModel):
+    usd_price: Decimal = Field(gt=0, le=9999999999999999)
+    ssp_price: Decimal = Field(gt=0, le=9999999999999999)
+    founder_share_percent: int = Field(default=100, ge=0, le=100)
+    checkout_links: dict[str, str] = Field(default_factory=dict, max_length=20)
+
+
+class VerificationPaymentRequest(BaseModel):
+    provider: Literal[
+        "m-Gurush",
+        "MTN MoMo",
+        "Zain Cash",
+        "Equity Bank South Sudan",
+        "KCB South Sudan",
+        "Cooperative Bank",
+        "Ivory Bank",
+        "Nile Commercial Bank",
+        "Visa / Mastercard",
+        "Stripe",
+        "Flutterwave",
+    ]
+    currency: Literal["USD", "SSP"]
+    reference: str = Field(min_length=3, max_length=255)
+
+
+class WalletPayoutRequest(BaseModel):
+    amount: Decimal = Field(gt=0, le=9999999999999999)
+    currency: Literal["USD", "SSP"]
+
+
+class WalletPayoutDecisionRequest(BaseModel):
+    status: Literal["approved", "declined"]
+
+
+VERIFICATION_PAYMENT_PROVIDERS = (
+    "m-Gurush",
+    "MTN MoMo",
+    "Zain Cash",
+    "Equity Bank South Sudan",
+    "KCB South Sudan",
+    "Cooperative Bank",
+    "Ivory Bank",
+    "Nile Commercial Bank",
+    "Visa / Mastercard",
+    "Stripe",
+    "Flutterwave",
+)
+
+
 class AdminAccountStatusRequest(BaseModel):
     is_verified: bool | None = None
     is_suspended: bool | None = None
@@ -1760,7 +2035,8 @@ def get_user_by_id(connection: pymysql.Connection, user_id: int) -> dict[str, An
                    dob, address, city, country,
                    residence, education,
                    workplace, profile_photo, cover_photo, is_online,
-                   is_verified, is_suspended, is_admin, is_founder, role,
+                   is_verified, verification_expires_at, is_suspended,
+                   is_admin, is_founder, role,
                    last_name_changed_at, created_at,
                    COALESCE((
                        SELECT post_visibility FROM deng_link_user_preferences
@@ -1797,6 +2073,13 @@ def profile_response(user: dict[str, Any]) -> dict[str, Any]:
         profile["last_name_changed_at"] = _serialize_message_timestamp(
             profile["last_name_changed_at"]
         )
+    expiry = profile.get("verification_expires_at")
+    if expiry is not None:
+        if isinstance(expiry, str):
+            expiry = datetime.fromisoformat(expiry)
+        profile["verification_expires_at"] = expiry.isoformat()
+        if expiry <= datetime.now(expiry.tzinfo):
+            profile["is_verified"] = False
     profile["is_online"] = bool(profile["is_online"])
     profile["show_online"] = bool(profile["show_online"])
     profile["dark_mode"] = bool(profile["dark_mode"])
@@ -3763,9 +4046,52 @@ def get_wallet(
             (user_id,),
         )
         transactions = cursor.fetchall()
+        cursor.execute(
+            """
+            SELECT id, amount, currency, status, created_at
+            FROM deng_link_wallet_payout_requests
+            WHERE user_id = %s ORDER BY created_at DESC, id DESC LIMIT 50
+            """,
+            (user_id,),
+        )
+        payout_requests = cursor.fetchall()
+        cursor.execute(
+            """
+            SELECT currency, SUM(amount) AS reserved
+            FROM deng_link_wallet_payout_requests
+            WHERE user_id = %s AND status = 'pending'
+            GROUP BY currency
+            """,
+            (user_id,),
+        )
+        reserved_balances = {
+            row["currency"]: float(row["reserved"] or 0)
+            for row in cursor.fetchall()
+        }
+        for currency, reserved in reserved_balances.items():
+            balances[currency] = max(0.0, balances[currency] - reserved)
+        cursor.execute("SELECT is_founder FROM users WHERE id = %s", (user_id,))
+        is_founder = bool(cursor.fetchone()["is_founder"])
+        developer_earnings = {"USD": 0.0, "SSP": 0.0}
+        if is_founder:
+            cursor.execute(
+                """
+                SELECT currency, SUM(founder_amount) AS amount
+                FROM deng_link_verification_payments
+                WHERE status = 'approved'
+                GROUP BY currency
+                """
+            )
+            developer_earnings.update({
+                row["currency"]: float(row["amount"] or 0)
+                for row in cursor.fetchall()
+            })
     for transaction in transactions:
         transaction["amount"] = float(transaction["amount"])
         transaction["created_at"] = transaction["created_at"].isoformat()
+    for payout in payout_requests:
+        payout["amount"] = float(payout["amount"])
+        payout["created_at"] = payout["created_at"].isoformat()
     try:
         payout_method = (
             json.loads(saved_method["setting_value"]) if saved_method else None
@@ -3783,6 +4109,8 @@ def get_wallet(
         },
         "payout_method": payout_method,
         "transactions": transactions,
+        "payout_requests": payout_requests,
+        "developer_earnings": developer_earnings if is_founder else None,
     }
 
 
@@ -3816,6 +4144,176 @@ def save_wallet_payout_method(
             detail="Unable to save payout details",
         ) from exc
     return {"payout_method": payout_method}
+
+
+@app.post("/wallet/payout-requests", status_code=status.HTTP_201_CREATED)
+def request_wallet_payout(
+    payload: WalletPayoutRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
+            if cursor.fetchone() is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="User not found",
+                )
+            cursor.execute(
+                """
+                SELECT setting_value FROM deng_link_user_settings
+                WHERE user_id = %s AND setting_key = 'wallet_payout_method'
+                """,
+                (user_id,),
+            )
+            saved_method = cursor.fetchone()
+            if saved_method is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Save a payout method before requesting a withdrawal",
+                )
+            cursor.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN transaction_type = 'earning'
+                                      THEN amount ELSE -amount END), 0) AS balance
+                FROM deng_link_wallet_transactions
+                WHERE user_id = %s AND currency = %s
+                  AND status IN ('pending', 'completed')
+                """,
+                (user_id, payload.currency),
+            )
+            balance = Decimal(str(cursor.fetchone()["balance"] or 0))
+            cursor.execute(
+                """
+                SELECT COALESCE(SUM(amount), 0) AS reserved
+                FROM deng_link_wallet_payout_requests
+                WHERE user_id = %s AND currency = %s AND status = 'pending'
+                """,
+                (user_id, payload.currency),
+            )
+            available = balance - Decimal(str(cursor.fetchone()["reserved"] or 0))
+            if payload.amount > available:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="The payout amount exceeds your available balance",
+                )
+            cursor.execute(
+                """
+                INSERT INTO deng_link_wallet_payout_requests
+                    (user_id, amount, currency, payout_method)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (
+                    user_id,
+                    payload.amount,
+                    payload.currency,
+                    saved_method["setting_value"],
+                ),
+            )
+            request_id = cursor.lastrowid
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to submit payout request",
+        ) from exc
+    return {"request_id": request_id, "status": "pending"}
+
+
+@app.get("/admin/wallet/payout-requests")
+def get_admin_wallet_payout_requests(
+    request_status: Literal["pending", "approved", "declined"] = Query(
+        default="pending", alias="status"
+    ),
+    limit: int = Query(default=100, ge=1, le=250),
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    require_admin(connection, user_id)
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT r.id, r.user_id, u.full_name, r.amount, r.currency,
+                   r.payout_method, r.status, r.created_at
+            FROM deng_link_wallet_payout_requests r
+            JOIN users u ON u.id = r.user_id
+            WHERE r.status = %s ORDER BY r.created_at ASC LIMIT %s
+            """,
+            (request_status, limit),
+        )
+        requests = cursor.fetchall()
+    for payout in requests:
+        payout["amount"] = float(payout["amount"])
+        payout["created_at"] = payout["created_at"].isoformat()
+        payout["payout_method"] = json.loads(payout["payout_method"])
+    return {"requests": requests}
+
+
+@app.put("/admin/wallet/payout-requests/{request_id}")
+def decide_wallet_payout(
+    request_id: int,
+    payload: WalletPayoutDecisionRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    require_admin(connection, user_id)
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT user_id, amount, currency, status
+                FROM deng_link_wallet_payout_requests
+                WHERE id = %s FOR UPDATE
+                """,
+                (request_id,),
+            )
+            payout = cursor.fetchone()
+            if payout is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payout request not found",
+                )
+            if payout["status"] != "pending":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This payout request has already been reviewed",
+                )
+            if payload.status == "approved":
+                cursor.execute(
+                    """
+                    INSERT INTO deng_link_wallet_transactions
+                        (user_id, amount, currency, transaction_type,
+                         status, description)
+                    VALUES (%s, %s, %s, 'payout', 'pending',
+                            'Approved wallet withdrawal request')
+                    """,
+                    (payout["user_id"], payout["amount"], payout["currency"]),
+                )
+            cursor.execute(
+                """
+                UPDATE deng_link_wallet_payout_requests
+                SET status = %s, reviewed_by = %s, reviewed_at = NOW()
+                WHERE id = %s
+                """,
+                (payload.status, user_id, request_id),
+            )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to review payout request",
+        ) from exc
+    return {"request_id": request_id, "status": payload.status}
 
 
 def _export_records(
@@ -3999,6 +4497,16 @@ async def delete_account(
         )
         media_urls.extend(row["media_url"] for row in cursor.fetchall())
         cursor.execute(
+            """
+            SELECT media_url FROM deng_link_post_comments
+            WHERE author_id = %s OR post_id IN (
+                SELECT id FROM deng_link_posts WHERE author_id = %s
+            )
+            """,
+            (user_id, user_id),
+        )
+        media_urls.extend(row["media_url"] for row in cursor.fetchall())
+        cursor.execute(
             "SELECT media_url FROM deng_link_messages "
             "WHERE sender_id = %s OR recipient_id = %s",
             (user_id, user_id),
@@ -4026,6 +4534,12 @@ async def delete_account(
         ("DELETE FROM deng_link_market_listings WHERE author_id = %s", (user_id,)),
         ("DELETE FROM deng_link_live_comments WHERE author_id = %s", (user_id,)),
         ("DELETE FROM deng_link_live_broadcasts WHERE host_id = %s", (user_id,)),
+        (
+            "DELETE FROM deng_link_comment_reactions WHERE user_id = %s OR comment_id IN "
+            "(SELECT id FROM deng_link_post_comments WHERE author_id = %s OR post_id IN "
+            "(SELECT id FROM deng_link_posts WHERE author_id = %s))",
+            (user_id, user_id, user_id),
+        ),
         (
             "DELETE FROM deng_link_post_comments WHERE author_id = %s OR post_id IN "
             "(SELECT id FROM deng_link_posts WHERE author_id = %s)",
@@ -4067,6 +4581,16 @@ async def delete_account(
             (user_id, user_id),
         ),
         (
+            "DELETE FROM deng_link_user_blocks "
+            "WHERE blocker_id = %s OR blocked_id = %s",
+            (user_id, user_id),
+        ),
+        (
+            "DELETE FROM deng_link_user_unfollows "
+            "WHERE user_id = %s OR target_user_id = %s",
+            (user_id, user_id),
+        ),
+        (
             "DELETE FROM deng_link_conversation_settings "
             "WHERE user_low_id = %s OR user_high_id = %s",
             (user_id, user_id),
@@ -4074,6 +4598,14 @@ async def delete_account(
         ("DELETE FROM deng_link_user_preferences WHERE user_id = %s", (user_id,)),
         ("DELETE FROM deng_link_user_settings WHERE user_id = %s", (user_id,)),
         ("DELETE FROM deng_link_wallet_transactions WHERE user_id = %s", (user_id,)),
+        (
+            "DELETE FROM deng_link_wallet_payout_requests WHERE user_id = %s",
+            (user_id,),
+        ),
+        (
+            "DELETE FROM deng_link_verification_payments WHERE user_id = %s",
+            (user_id,),
+        ),
         ("DELETE FROM deng_link_verification_requests WHERE user_id = %s", (user_id,)),
         ("DELETE FROM deng_link_sessions WHERE user_id = %s", (user_id,)),
         ("DELETE FROM deng_link_password_resets WHERE user_id = %s", (user_id,)),
@@ -4251,7 +4783,12 @@ def request_verification(
     try:
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             cursor.execute(
-                "SELECT is_verified FROM users WHERE id = %s",
+                """
+                SELECT (is_verified AND (verification_expires_at IS NULL
+                                         OR verification_expires_at > NOW()))
+                           AS is_verified
+                FROM users WHERE id = %s
+                """,
                 (user_id,),
             )
             user = cursor.fetchone()
@@ -4301,6 +4838,332 @@ def request_verification(
             detail="Unable to submit verification request",
         ) from exc
     return {"request_id": request_id, "status": "pending", "is_verified": False}
+
+
+def _verification_subscription_config(
+    connection: pymysql.Connection,
+) -> dict[str, Any]:
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT usd_price, ssp_price, founder_share_percent, checkout_links
+            FROM deng_link_verification_subscription_config WHERE id = 1
+            """
+        )
+        config = cursor.fetchone()
+    if config is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Verification subscription pricing is not configured",
+        )
+    try:
+        checkout_links = json.loads(config["checkout_links"])
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Verification checkout configuration is invalid",
+        ) from exc
+    return {
+        "usd_price": float(config["usd_price"]),
+        "ssp_price": float(config["ssp_price"]),
+        "founder_share_percent": int(config["founder_share_percent"]),
+        "checkout_links": checkout_links,
+        "providers": list(VERIFICATION_PAYMENT_PROVIDERS),
+    }
+
+
+@app.get("/verification/subscription")
+def get_verification_subscription(
+    _: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    return _verification_subscription_config(connection)
+
+
+@app.put("/admin/verification-subscription")
+def update_verification_subscription(
+    payload: VerificationSubscriptionConfigRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    require_admin(connection, user_id)
+    if any(
+        provider not in VERIFICATION_PAYMENT_PROVIDERS
+        or not urlsplit(url).scheme == "https"
+        or not urlsplit(url).netloc
+        for provider, url in payload.checkout_links.items()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Checkout links must use HTTPS and a supported payment provider",
+        )
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE deng_link_verification_subscription_config
+                SET usd_price = %s, ssp_price = %s,
+                    founder_share_percent = %s, checkout_links = %s,
+                    updated_by = %s
+                WHERE id = 1
+                """,
+                (
+                    payload.usd_price,
+                    payload.ssp_price,
+                    payload.founder_share_percent,
+                    json.dumps(payload.checkout_links),
+                    user_id,
+                ),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to update verification subscription pricing",
+        ) from exc
+    return _verification_subscription_config(connection)
+
+
+@app.post("/me/verification/payments", status_code=status.HTTP_201_CREATED)
+async def submit_verification_payment(
+    provider: str = Form(...),
+    currency: Literal["USD", "SSP"] = Form(...),
+    reference: str = Form(..., min_length=3, max_length=255),
+    proof: UploadFile | None = File(default=None),
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    provider = provider.strip()
+    reference = reference.strip()
+    if provider not in VERIFICATION_PAYMENT_PROVIDERS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Choose a supported verification payment provider",
+        )
+    if len(reference) < 3:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Enter a payment reference of at least 3 characters",
+        )
+    config = _verification_subscription_config(connection)
+    amount = Decimal(
+        str(config["usd_price"] if currency == "USD" else config["ssp_price"])
+    )
+    proof_url = None
+    if proof is not None:
+        suffix, content = validate_upload(proof)
+        if not content:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Payment proof cannot be empty",
+            )
+        filename = f"verification_payment_{user_id}_{uuid4().hex}{suffix}"
+        proof_url = _store_uploaded_media(
+            filename,
+            content,
+            proof.content_type or "image/jpeg",
+        )
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO deng_link_verification_payments
+                    (user_id, provider, amount, currency, reference, proof_url,
+                     founder_share_percent, founder_amount)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    user_id,
+                    provider,
+                    amount,
+                    currency,
+                    reference,
+                    proof_url,
+                    config["founder_share_percent"],
+                    (amount * Decimal(config["founder_share_percent"]) / 100).quantize(
+                        Decimal("0.01")
+                    ),
+                ),
+            )
+            payment_id = cursor.lastrowid
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        _delete_uploaded_media(proof_url)
+        if exc.args and exc.args[0] == 1062:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This provider reference has already been submitted",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to record verification payment",
+        ) from exc
+    return {
+        "payment_id": payment_id,
+        "amount": float(amount),
+        "currency": currency,
+        "provider": provider,
+        "reference": reference,
+        "checkout_url": config["checkout_links"].get(provider),
+        "status": "pending",
+        "message": "Payment proof submitted for administrator review.",
+    }
+
+
+@app.get("/me/verification/payments")
+def get_my_verification_payments(
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT id, provider, amount, currency, reference, proof_url,
+                   status, created_at, reviewed_at
+            FROM deng_link_verification_payments
+            WHERE user_id = %s ORDER BY created_at DESC, id DESC LIMIT 50
+            """,
+            (user_id,),
+        )
+        payments = cursor.fetchall()
+    for payment in payments:
+        payment["amount"] = float(payment["amount"])
+        payment["created_at"] = payment["created_at"].isoformat()
+        payment["reviewed_at"] = (
+            payment["reviewed_at"].isoformat()
+            if payment["reviewed_at"] is not None
+            else None
+        )
+    return {"payments": payments}
+
+
+@app.get("/admin/verification-payments")
+def get_admin_verification_payments(
+    request_status: Literal["pending", "approved", "declined"] = Query(
+        default="pending", alias="status"
+    ),
+    limit: int = Query(default=100, ge=1, le=250),
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    require_admin(connection, user_id)
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT p.id, p.user_id, u.full_name, p.provider, p.amount,
+                   p.currency, p.reference, p.proof_url, p.status,
+                   p.founder_share_percent, p.founder_amount, p.created_at
+            FROM deng_link_verification_payments p
+            JOIN users u ON u.id = p.user_id
+            WHERE p.status = %s ORDER BY p.created_at ASC LIMIT %s
+            """,
+            (request_status, limit),
+        )
+        payments = cursor.fetchall()
+    for payment in payments:
+        for key in ("amount", "founder_amount"):
+            payment[key] = float(payment[key])
+        payment["created_at"] = payment["created_at"].isoformat()
+    return {"payments": payments}
+
+
+@app.put("/admin/verification-payments/{payment_id}")
+def decide_verification_payment(
+    payment_id: int,
+    payload: VerificationDecisionRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    require_admin(connection, user_id)
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT user_id, amount, currency, founder_amount, status
+                FROM deng_link_verification_payments
+                WHERE id = %s FOR UPDATE
+                """,
+                (payment_id,),
+            )
+            payment = cursor.fetchone()
+            if payment is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Verification payment not found",
+                )
+            if payment["status"] != "pending":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This payment has already been reviewed",
+                )
+            founder_id = None
+            if payload.status == "approved":
+                cursor.execute(
+                    """
+                    SELECT id FROM users WHERE is_founder = TRUE
+                    ORDER BY id LIMIT 1
+                    """
+                )
+                founder = cursor.fetchone()
+                if founder is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Founder wallet account is not configured",
+                    )
+                founder_id = founder["id"]
+                if payment["founder_amount"] > 0:
+                    cursor.execute(
+                        """
+                        INSERT INTO deng_link_wallet_transactions
+                            (user_id, amount, currency, transaction_type,
+                             status, description)
+                        VALUES (%s, %s, %s, 'earning', 'completed',
+                                'Annual Blue Tick subscription')
+                        """,
+                        (
+                            founder_id,
+                            payment["founder_amount"],
+                            payment["currency"],
+                        ),
+                    )
+                cursor.execute(
+                    """
+                    UPDATE users
+                    SET is_verified = TRUE,
+                        verification_expires_at = DATE_ADD(
+                            GREATEST(COALESCE(verification_expires_at, NOW()), NOW()),
+                            INTERVAL 1 YEAR
+                        )
+                    WHERE id = %s
+                    """,
+                    (payment["user_id"],),
+                )
+            cursor.execute(
+                """
+                UPDATE deng_link_verification_payments
+                SET status = %s, reviewed_by = %s, reviewed_at = NOW()
+                WHERE id = %s
+                """,
+                (payload.status, user_id, payment_id),
+            )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to review verification payment",
+        ) from exc
+    return {
+        "payment_id": payment_id,
+        "status": payload.status,
+        "is_verified": payload.status == "approved",
+        "founder_user_id": founder_id,
+    }
 
 
 @app.get("/admin/verification-requests")
@@ -4369,7 +5232,11 @@ async def decide_verification_request(
                 (payload.status, request_id),
             )
             cursor.execute(
-                "UPDATE users SET is_verified = %s WHERE id = %s",
+                """
+                UPDATE users
+                SET is_verified = %s, verification_expires_at = NULL
+                WHERE id = %s
+                """,
                 (verified, request["user_id"]),
             )
             recipient_id = request["user_id"]
@@ -4416,7 +5283,10 @@ def get_admin_users(
 ) -> dict[str, Any]:
     require_admin(connection, user_id)
     query = """
-        SELECT id, full_name, phone_or_email, is_verified, is_suspended,
+        SELECT id, full_name, phone_or_email,
+               (is_verified AND (verification_expires_at IS NULL
+                                 OR verification_expires_at > NOW())) AS is_verified,
+               verification_expires_at, is_suspended,
                is_admin, is_founder, role, created_at,
                (SELECT COUNT(*) FROM deng_link_sessions s
                 WHERE s.user_id = users.id AND s.revoked_at IS NULL
@@ -4704,7 +5574,11 @@ def update_admin_user_status(
                 )
             if payload.is_verified is not None:
                 cursor.execute(
-                    "UPDATE users SET is_verified = %s WHERE id = %s",
+                    """
+                    UPDATE users
+                    SET is_verified = %s, verification_expires_at = NULL
+                    WHERE id = %s
+                    """,
                     (payload.is_verified, target_user_id),
                 )
                 decision = "approved" if payload.is_verified else "declined"
@@ -5351,13 +6225,20 @@ def get_creator_dashboard(
     }
 
 
-def validate_upload(upload: UploadFile) -> tuple[str, bytes]:
+def validate_upload(
+    upload: UploadFile,
+    *,
+    max_bytes: int = MAX_UPLOAD_BYTES,
+) -> tuple[str, bytes]:
     suffix = Path(upload.filename or "").suffix.lower()
     if suffix not in ALLOWED_IMAGE_EXTENSIONS or not (upload.content_type or "").startswith("image/"):
         raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Unsupported image type")
-    content = upload.file.read(MAX_UPLOAD_BYTES + 1)
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Image exceeds 5 MB")
+    content = upload.file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Image exceeds {max_bytes // (1024 * 1024)} MB",
+        )
     valid_signature = {
         ".jpg": content.startswith(b"\xff\xd8\xff"),
         ".jpeg": content.startswith(b"\xff\xd8\xff"),
@@ -5419,14 +6300,11 @@ def _store_uploaded_media(
             ) from exc
         return f"{cdn_base}/{filename}"
 
-    media_id = uuid4().hex
     try:
         connection = connect_to_mysql()
-    except pymysql.MySQLError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Unable to store media in persistent storage",
-        ) from exc
+    except pymysql.MySQLError:
+        return _store_local_media(filename, content)
+    media_id = uuid4().hex
     try:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -5437,15 +6315,109 @@ def _store_uploaded_media(
                 (media_id, content_type, content),
             )
         connection.commit()
-    except pymysql.MySQLError as exc:
+        return f"/media/{media_id}"
+    except pymysql.MySQLError:
         connection.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Unable to store media in persistent storage",
-        ) from exc
+        return _store_local_media(filename, content)
     finally:
         connection.close()
-    return f"/media/{media_id}"
+
+
+def _store_local_media(filename: str, content: bytes) -> str:
+    global UPLOAD_DIR
+    try:
+        UPLOAD_DIR = _writable_upload_directory()
+        media_path = (UPLOAD_DIR / filename).resolve()
+        if media_path.parent != UPLOAD_DIR.resolve():
+            raise OSError("Invalid media filename")
+        media_path.write_bytes(content)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to store media in a writable local directory",
+        ) from exc
+    return f"/uploads/{filename}"
+
+
+def _store_post_media_upload(upload: UploadFile, user_id: int) -> tuple[str, str]:
+    suffix = Path(upload.filename or "").suffix.lower()
+    content_type = upload.content_type or ""
+    if suffix in ALLOWED_IMAGE_EXTENSIONS:
+        media_type, suffix, content = _validate_post_media(upload)
+        filename = f"post_{user_id}_{uuid4().hex}{suffix}"
+        media_url = _store_uploaded_media(
+            filename,
+            content,
+            content_type or f"image/{suffix.lstrip('.')}",
+        )
+        return media_type, media_url
+    if suffix not in ALLOWED_VIDEO_EXTENSIONS or not content_type.startswith("video/"):
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Use a supported image or video file",
+        )
+    try:
+        upload.file.seek(0, os.SEEK_END)
+        size = upload.file.tell()
+        upload.file.seek(0)
+    except (OSError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unable to read the uploaded video",
+        ) from exc
+    if size > MAX_POST_MEDIA_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Video exceeds 250 MB",
+        )
+    if size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Uploaded media cannot be empty",
+        )
+
+    global UPLOAD_DIR
+    filename = f"post_{user_id}_{uuid4().hex}{suffix}"
+    bucket = os.getenv("S3_BUCKET")
+    cdn_base = os.getenv("CDN_BASE_URL", "").rstrip("/")
+    if bucket and cdn_base:
+        try:
+            from botocore.exceptions import BotoCoreError, ClientError
+        except ImportError as exc:
+            logging.getLogger(__name__).warning(
+                "Object storage client unavailable; saving video locally: %s", exc
+            )
+        else:
+            try:
+                client = _s3_client()
+                client.upload_fileobj(
+                    upload.file,
+                    bucket,
+                    filename,
+                    ExtraArgs={"ContentType": content_type},
+                )
+                return "video", f"{cdn_base}/{filename}"
+            except (HTTPException, BotoCoreError, ClientError) as exc:
+                logging.getLogger(__name__).warning(
+                    "Object storage upload failed; saving video locally: %s", exc
+                )
+                upload.file.seek(0)
+    try:
+        UPLOAD_DIR = _writable_upload_directory()
+        media_path = (UPLOAD_DIR / filename).resolve()
+        if media_path.parent != UPLOAD_DIR.resolve():
+            raise OSError("Invalid media filename")
+        with media_path.open("wb") as destination:
+            shutil.copyfileobj(upload.file, destination, length=1024 * 1024)
+        if media_path.stat().st_size != size:
+            media_path.unlink(missing_ok=True)
+            raise OSError("Uploaded video was not fully saved")
+    except OSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to store media in a writable local directory",
+        ) from exc
+    return "video", f"/uploads/{filename}"
 
 
 def _name_change_days_remaining(
@@ -5632,7 +6604,10 @@ async def update_me(
     try:
         for field, upload in (("profile_photo", profile_photo), ("cover_photo", cover_photo)):
             if upload is not None:
-                suffix, content = validate_upload(upload)
+                suffix, content = validate_upload(
+                    upload,
+                    max_bytes=MAX_PROFILE_IMAGE_UPLOAD_BYTES,
+                )
                 filename = f"{user_id}_{field}_{uuid4().hex}{suffix}"
                 media_url = _store_uploaded_media(
                     filename,
@@ -5744,7 +6719,10 @@ async def upload_profile_photos(
         ("cover_photo", cover_photo),
     ):
         if upload is not None:
-            uploads[field] = validate_upload(upload)
+            uploads[field] = validate_upload(
+                upload,
+                max_bytes=MAX_PROFILE_IMAGE_UPLOAD_BYTES,
+            )
 
     updates: dict[str, str] = {}
     saved_media_urls: list[str] = []
@@ -5891,6 +6869,11 @@ connection_manager = ConnectionManager()
 
 class CommentRequest(BaseModel):
     content: str = Field(min_length=1, max_length=2000)
+    parent_comment_id: int | None = Field(default=None, gt=0)
+
+
+class CommentReactionRequest(BaseModel):
+    reaction: Literal["cheer", "love", "support"]
 
 
 class ReactionRequest(BaseModel):
@@ -5954,6 +6937,7 @@ def _feed_records(
     author_id: int | None = None,
     saved_by_user_id: int | None = None,
     clips_only: bool = False,
+    exclude_unfollowed: bool = False,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     query = """
@@ -5962,7 +6946,9 @@ def _feed_records(
                u.profile_photo AS avatar_url,
                u.profile_photo AS profile_pic,
                u.is_online AS author_is_online,
-               u.is_verified AS author_is_verified,
+               (u.is_verified AND (u.verification_expires_at IS NULL
+                                   OR u.verification_expires_at > NOW()))
+                   AS author_is_verified,
                p.content, p.media_url,
                p.media_type, p.mood, p.post_type, p.audience, p.is_pinned,
                p.created_at,
@@ -5991,6 +6977,11 @@ def _feed_records(
               WHERE hidden.user_id = %s
                 AND hidden.setting_key = 'hidden_post_ids'
                 AND JSON_CONTAINS(hidden.setting_value, CAST(p.id AS CHAR))
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM deng_link_user_blocks blocked
+              WHERE (blocked.blocker_id = %s AND blocked.blocked_id = p.author_id)
+                 OR (blocked.blocker_id = p.author_id AND blocked.blocked_id = %s)
           )
           AND (
               p.author_id = %s
@@ -6079,7 +7070,18 @@ def _feed_records(
         user_id,
         user_id,
         user_id,
+        user_id,
+        user_id,
     ]
+    if exclude_unfollowed:
+        query += """
+            AND NOT EXISTS (
+                SELECT 1 FROM deng_link_user_unfollows unfollowed
+                WHERE unfollowed.user_id = %s
+                  AND unfollowed.target_user_id = p.author_id
+            )
+        """
+        parameters.append(user_id)
     if post_id is not None:
         query += " AND p.id = %s"
         parameters.append(post_id)
@@ -6283,7 +7285,8 @@ def _delete_uploaded_media(media_url: str | None) -> None:
             connection.close()
         return
     cdn_base = os.getenv("CDN_BASE_URL", "").rstrip("/")
-    if media_url.startswith("/uploads/"):
+    is_local_media = media_url.startswith("/uploads/")
+    if is_local_media:
         filename = Path(media_url).name
     elif cdn_base and media_url.startswith(f"{cdn_base}/"):
         filename = Path(unquote(urlsplit(media_url).path)).name
@@ -6291,7 +7294,7 @@ def _delete_uploaded_media(media_url: str | None) -> None:
         return
     if not filename:
         return
-    if os.getenv("S3_BUCKET"):
+    if not is_local_media and os.getenv("S3_BUCKET"):
         try:
             from botocore.exceptions import BotoCoreError, ClientError
         except ImportError as exc:
@@ -6307,10 +7310,11 @@ def _delete_uploaded_media(media_url: str | None) -> None:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Unable to remove media from object storage",
             ) from exc
-    upload_root = UPLOAD_DIR.resolve()
-    media_path = (upload_root / filename).resolve()
-    if media_path.parent == upload_root:
-        media_path.unlink(missing_ok=True)
+    if is_local_media:
+        upload_root = UPLOAD_DIR.resolve()
+        media_path = (upload_root / filename).resolve()
+        if media_path.parent == upload_root:
+            media_path.unlink(missing_ok=True)
 
 
 def _expire_stories(connection: pymysql.Connection) -> None:
@@ -6438,6 +7442,7 @@ def _comment_record(
         cursor.execute(
             """
             SELECT c.id, c.post_id, c.author_id AS user_id,
+                   c.parent_id AS parent_comment_id, c.media_url,
                    u.full_name AS author_name,
                    u.profile_photo AS author_profile_photo,
                    c.content, c.created_at, c.edited_at
@@ -6477,7 +7482,7 @@ def _validate_post_media(upload: UploadFile) -> tuple[str, str, bytes]:
     if len(content) > MAX_POST_MEDIA_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Video exceeds 50 MB",
+            detail="Video exceeds 250 MB",
         )
     if not content:
         raise HTTPException(
@@ -6506,6 +7511,14 @@ def _validate_message_media(upload: UploadFile) -> tuple[str, str, bytes]:
         return "image", image_types[image_suffix], content
 
     if suffix in ALLOWED_VIDEO_EXTENSIONS:
+        upload.file.seek(0, os.SEEK_END)
+        attachment_size = upload.file.tell()
+        upload.file.seek(0)
+        if attachment_size > MAX_MESSAGE_MEDIA_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Attachment exceeds 50 MB",
+            )
         media_kind, _, content = _validate_post_media(upload)
         video_types = {
             ".mp4": "video/mp4",
@@ -6942,13 +7955,7 @@ async def create_post(
     media_type = None
     media_url = None
     if media is not None:
-        media_type, suffix, media_content = _validate_post_media(media)
-        filename = f"post_{user_id}_{uuid4().hex}{suffix}"
-        media_url = _store_uploaded_media(
-            filename,
-            media_content,
-            media.content_type or f"{media_type}/{suffix.lstrip('.')}",
-        )
+        media_type, media_url = _store_post_media_upload(media, user_id)
 
     try:
         with connection.cursor() as cursor:
@@ -7068,6 +8075,7 @@ def get_posts(
         user_id,
         post_type=post_type,
         author_id=author_id,
+        exclude_unfollowed=author_id is None,
         limit=limit,
     )
     _record_post_views(connection, user_id, posts)
@@ -7183,7 +8191,11 @@ def get_shareable_profile(
                    u.phone_privacy, u.email_privacy,
                    u.dob, u.residence, u.education,
                    u.workplace, u.profile_photo,
-                   u.cover_photo, u.is_online, u.is_verified,
+                   u.cover_photo, u.is_online,
+                   (u.is_verified AND (u.verification_expires_at IS NULL
+                                       OR u.verification_expires_at > NOW()))
+                       AS is_verified,
+                   u.verification_expires_at,
                    COALESCE((
                        SELECT bio FROM deng_link_user_preferences
                        WHERE user_id = u.id
@@ -7205,6 +8217,8 @@ def get_shareable_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Profile not found",
         )
+    if current_user is not None:
+        _require_not_blocked(connection, current_user, profile_id)
     profile.setdefault("phone_privacy", "only_me")
     profile.setdefault("email_privacy", "only_me")
 
@@ -7343,13 +8357,7 @@ async def update_post(
     new_media_url = None
     new_media_type = None
     if media is not None:
-        new_media_type, suffix, media_content = _validate_post_media(media)
-        filename = f"post_{user_id}_{uuid4().hex}{suffix}"
-        new_media_url = _store_uploaded_media(
-            filename,
-            media_content,
-            media.content_type or f"{new_media_type}/{suffix.lstrip('.')}",
-        )
+        new_media_type, new_media_url = _store_post_media_upload(media, user_id)
 
     try:
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
@@ -8213,6 +9221,7 @@ def get_post_comments(
         cursor.execute(
             """
             SELECT c.id, c.post_id, c.author_id AS user_id,
+                   c.parent_id AS parent_comment_id, c.media_url,
                    u.full_name AS author_name,
                    u.profile_photo AS author_profile_photo,
                    c.content, c.created_at, c.edited_at
@@ -8230,9 +9239,38 @@ def get_post_comments(
             (post_id,),
         )
         comments_count = cursor.fetchone()["comments_count"]
+        reaction_rows = []
+        if comments:
+            placeholders = ", ".join(["%s"] * len(comments))
+            cursor.execute(
+                f"""
+                SELECT comment_id, reaction, COUNT(*) AS reaction_count,
+                       SUM(user_id = %s) AS reacted_by_me
+                FROM deng_link_comment_reactions
+                WHERE comment_id IN ({placeholders})
+                GROUP BY comment_id, reaction
+                """,
+                (user_id, *(comment["id"] for comment in comments)),
+            )
+            reaction_rows = cursor.fetchall()
+    reaction_summaries: dict[int, dict[str, Any]] = {}
+    for row in reaction_rows:
+        summary = reaction_summaries.setdefault(
+            int(row["comment_id"]),
+            {"reactions": {}, "my_reaction": None},
+        )
+        summary["reactions"][row["reaction"]] = int(row["reaction_count"])
+        if row["reacted_by_me"]:
+            summary["my_reaction"] = row["reaction"]
     for comment in comments:
         comment["created_at"] = comment["created_at"].isoformat()
         comment["edited"] = comment["edited_at"] is not None
+        comment.update(
+            reaction_summaries.get(
+                int(comment["id"]),
+                {"reactions": {}, "my_reaction": None},
+            )
+        )
         if comment["edited_at"] is not None:
             comment["edited_at"] = comment["edited_at"].isoformat()
     return {"comments": comments, "comments_count": comments_count}
@@ -8269,9 +9307,27 @@ async def add_post_comment(
                     detail="Post not found",
                 )
             post_author_id = post[0]
+            parent_id = payload.parent_comment_id
+            if parent_id is not None:
+                cursor.execute(
+                    """
+                    SELECT id FROM deng_link_post_comments
+                    WHERE id = %s AND post_id = %s
+                    """,
+                    (parent_id, post_id),
+                )
+                if cursor.fetchone() is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Parent comment not found on this post",
+                    )
             cursor.execute(
-                "INSERT INTO deng_link_post_comments (post_id, author_id, content) VALUES (%s, %s, %s)",
-                (post_id, user_id, content),
+                """
+                INSERT INTO deng_link_post_comments
+                    (post_id, author_id, parent_id, content)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (post_id, user_id, parent_id, content),
             )
             comment_id = cursor.lastrowid
             _insert_notification(
@@ -8303,6 +9359,187 @@ async def add_post_comment(
     await connection_manager.broadcast(
         {"type": "new_comment", "post_id": post_id, **result},
         recipient_id=_post_audience(connection, post_id),
+    )
+    return result
+
+
+@app.post(
+    "/posts/{post_id}/comments/media",
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_post_comment_media(
+    post_id: int,
+    content: str = Form(min_length=1, max_length=2000),
+    parent_comment_id: int | None = Form(default=None),
+    media: UploadFile = File(...),
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+):
+    content = content.strip()
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Comment cannot be empty",
+        )
+    suffix, image_content = validate_upload(media)
+    if not image_content:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Comment image cannot be empty",
+        )
+    filename = f"comment_{user_id}_{uuid4().hex}{suffix}"
+    media_url = _store_uploaded_media(
+        filename,
+        image_content,
+        media.content_type or f"image/{suffix.lstrip('.')}",
+    )
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT author_id FROM deng_link_posts WHERE id = %s",
+                (post_id,),
+            )
+            post = cursor.fetchone()
+            if post is None or not _feed_records(
+                connection, user_id, post_id=post_id, limit=1
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Post not found",
+                )
+            if parent_comment_id is not None:
+                cursor.execute(
+                    """
+                    SELECT id FROM deng_link_post_comments
+                    WHERE id = %s AND post_id = %s
+                    """,
+                    (parent_comment_id, post_id),
+                )
+                if cursor.fetchone() is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Parent comment not found on this post",
+                    )
+            cursor.execute(
+                """
+                INSERT INTO deng_link_post_comments
+                    (post_id, author_id, parent_id, media_url, content)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (post_id, user_id, parent_comment_id, media_url, content),
+            )
+            comment_id = cursor.lastrowid
+            cursor.execute(
+                "SELECT COUNT(*) FROM deng_link_post_comments WHERE post_id = %s",
+                (post_id,),
+            )
+            comments_count = cursor.fetchone()[0]
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        _delete_uploaded_media(media_url)
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        _delete_uploaded_media(media_url)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to add comment",
+        ) from exc
+    comment = _comment_record(connection, comment_id)
+    result = {"comment": comment, "comments_count": comments_count}
+    await connection_manager.broadcast(
+        {"type": "new_comment", "post_id": post_id, **result},
+        recipient_id=_post_audience(connection, post_id),
+    )
+    return result
+
+
+@app.post("/comments/{comment_id}/reaction")
+async def set_comment_reaction(
+    comment_id: int,
+    payload: CommentReactionRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+):
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT post_id FROM deng_link_post_comments
+                WHERE id = %s FOR UPDATE
+                """,
+                (comment_id,),
+            )
+            comment = cursor.fetchone()
+            if comment is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Comment not found",
+                )
+            cursor.execute(
+                """
+                SELECT reaction FROM deng_link_comment_reactions
+                WHERE comment_id = %s AND user_id = %s FOR UPDATE
+                """,
+                (comment_id, user_id),
+            )
+            current = cursor.fetchone()
+            if current is not None and current["reaction"] == payload.reaction:
+                cursor.execute(
+                    """
+                    DELETE FROM deng_link_comment_reactions
+                    WHERE comment_id = %s AND user_id = %s
+                    """,
+                    (comment_id, user_id),
+                )
+                reaction = None
+            else:
+                cursor.execute(
+                    """
+                    INSERT INTO deng_link_comment_reactions
+                        (comment_id, user_id, reaction)
+                    VALUES (%s, %s, %s)
+                    ON DUPLICATE KEY UPDATE reaction = VALUES(reaction)
+                    """,
+                    (comment_id, user_id, payload.reaction),
+                )
+                reaction = payload.reaction
+            cursor.execute(
+                """
+                SELECT reaction, COUNT(*) AS reaction_count
+                FROM deng_link_comment_reactions
+                WHERE comment_id = %s GROUP BY reaction
+                """,
+                (comment_id,),
+            )
+            reactions = {
+                row["reaction"]: int(row["reaction_count"])
+                for row in cursor.fetchall()
+            }
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to update comment reaction",
+        ) from exc
+    result = {
+        "comment_id": comment_id,
+        "user_id": user_id,
+        "reaction": reaction,
+        "reactions": reactions,
+    }
+    await connection_manager.broadcast(
+        {
+            "type": "comment_reaction",
+            "post_id": comment["post_id"],
+            **result,
+        },
+        recipient_id=_post_audience(connection, comment["post_id"]),
     )
     return result
 
@@ -8372,7 +9609,7 @@ async def delete_post_comment(
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
             cursor.execute(
                 """
-                SELECT c.post_id, c.author_id
+                SELECT c.post_id, c.author_id, c.media_url
                 FROM deng_link_post_comments c
                 JOIN deng_link_posts p ON p.id = c.post_id
                 WHERE c.id = %s FOR UPDATE
@@ -8386,6 +9623,17 @@ async def delete_post_comment(
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only delete your own comments")
             post_id = comment["post_id"]
             audience = _post_audience(connection, post_id)
+            cursor.execute(
+                """
+                UPDATE deng_link_post_comments SET parent_id = NULL
+                WHERE parent_id = %s
+                """,
+                (comment_id,),
+            )
+            cursor.execute(
+                "DELETE FROM deng_link_comment_reactions WHERE comment_id = %s",
+                (comment_id,),
+            )
             cursor.execute("DELETE FROM deng_link_post_comments WHERE id = %s", (comment_id,))
             cursor.execute(
                 "SELECT COUNT(*) AS comments_count FROM deng_link_post_comments WHERE post_id = %s",
@@ -8402,6 +9650,7 @@ async def delete_post_comment(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to delete comment",
         ) from exc
+    _delete_uploaded_media(comment["media_url"])
     await connection_manager.broadcast(
         {
             "type": "comment_deleted",
@@ -8419,11 +9668,42 @@ class MessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=5000)
 
 
+def _users_are_blocked(
+    connection: pymysql.Connection,
+    user_id: int,
+    other_id: int,
+) -> bool:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT 1 FROM deng_link_user_blocks
+            WHERE (blocker_id = %s AND blocked_id = %s)
+               OR (blocker_id = %s AND blocked_id = %s)
+            LIMIT 1
+            """,
+            (user_id, other_id, other_id, user_id),
+        )
+        return cursor.fetchone() is not None
+
+
+def _require_not_blocked(
+    connection: pymysql.Connection,
+    user_id: int,
+    other_id: int,
+) -> None:
+    if user_id != other_id and _users_are_blocked(connection, user_id, other_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+
+
 def _require_friendship(
     connection: pymysql.Connection,
     user_id: int,
     other_id: int,
 ) -> None:
+    _require_not_blocked(connection, user_id, other_id)
     with connection.cursor() as cursor:
         cursor.execute(
             """
@@ -8460,6 +9740,7 @@ def _require_message_user(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
+    _require_not_blocked(connection, current_user, other_user)
 
 
 def _is_missing_column_error(error: pymysql.MySQLError) -> bool:
@@ -8605,8 +9886,20 @@ def get_users(
           ON (f.requester_id = %s AND f.addressee_id = u.id)
           OR (f.requester_id = u.id AND f.addressee_id = %s)
         WHERE u.id != %s
+          AND NOT EXISTS (
+              SELECT 1 FROM deng_link_user_blocks blocked
+              WHERE (blocked.blocker_id = %s AND blocked.blocked_id = u.id)
+                 OR (blocked.blocker_id = u.id AND blocked.blocked_id = %s)
+          )
     """
-    parameters: list[Any] = [user_id, user_id, user_id, user_id]
+    parameters: list[Any] = [
+        user_id,
+        user_id,
+        user_id,
+        user_id,
+        user_id,
+        user_id,
+    ]
     if search and search.strip():
         query += " AND (u.full_name LIKE %s OR u.phone_or_email LIKE %s)"
         pattern = f"%{search.strip()}%"
@@ -8636,9 +9929,14 @@ def get_active_users(
               AND u.is_online = TRUE
               AND COALESCE(pref.show_online, TRUE) = TRUE
               AND u.last_seen_at >= NOW() - INTERVAL 45 SECOND
+              AND NOT EXISTS (
+                  SELECT 1 FROM deng_link_user_blocks blocked
+                  WHERE (blocked.blocker_id = %s AND blocked.blocked_id = u.id)
+                     OR (blocked.blocker_id = u.id AND blocked.blocked_id = %s)
+              )
             ORDER BY u.last_seen_at DESC, u.full_name ASC, u.id ASC
             """,
-            (user_id,),
+            (user_id, user_id, user_id),
         )
         users = cursor.fetchall() or []
     for user in users:
@@ -8663,14 +9961,218 @@ def get_friends(
             END
             WHERE f.status = 'accepted'
               AND (f.requester_id = %s OR f.addressee_id = %s)
+              AND NOT EXISTS (
+                  SELECT 1 FROM deng_link_user_blocks blocked
+                  WHERE (blocked.blocker_id = %s AND blocked.blocked_id = u.id)
+                     OR (blocked.blocker_id = u.id AND blocked.blocked_id = %s)
+              )
             ORDER BY u.is_online DESC, u.full_name ASC
             """,
-            (user_id, user_id, user_id),
+            (user_id, user_id, user_id, user_id, user_id),
         )
         friends = cursor.fetchall()
     for friend in friends:
         friend["is_online"] = bool(friend["is_online"])
     return {"friends": friends}
+
+
+def _update_block_list_setting(
+    cursor: Any,
+    user_id: int,
+    target_user_id: int,
+    *,
+    blocked: bool,
+) -> None:
+    cursor.execute(
+        """
+        SELECT setting_value FROM deng_link_user_settings
+        WHERE user_id = %s AND setting_key = 'block_list'
+        FOR UPDATE
+        """,
+        (user_id,),
+    )
+    row = cursor.fetchone()
+    value = row[0] if row is not None else []
+    values = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(values, list):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Blocked user settings are invalid",
+        )
+    target = str(target_user_id)
+    if blocked and target not in values:
+        values.append(target)
+    elif not blocked:
+        values = [entry for entry in values if entry != target]
+    cursor.execute(
+        """
+        INSERT INTO deng_link_user_settings (user_id, setting_key, setting_value)
+        VALUES (%s, 'block_list', %s)
+        ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)
+        """,
+        (user_id, json.dumps(values)),
+    )
+
+
+@app.get("/users/blocked")
+def get_blocked_users(
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, list[dict[str, Any]]]:
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT u.id, u.full_name, u.profile_photo, b.created_at
+            FROM deng_link_user_blocks b
+            JOIN users u ON u.id = b.blocked_id
+            WHERE b.blocker_id = %s
+            ORDER BY b.created_at DESC, u.full_name ASC
+            """,
+            (user_id,),
+        )
+        users = cursor.fetchall()
+    for user in users:
+        user["created_at"] = user["created_at"].isoformat()
+    return {"users": users}
+
+
+@app.post("/users/{target_user_id}/unfollow")
+def unfollow_user(
+    target_user_id: int,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    if target_user_id == user_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You cannot unfollow yourself",
+        )
+    _require_friendship(connection, user_id, target_user_id)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO deng_link_user_unfollows (user_id, target_user_id)
+                VALUES (%s, %s)
+                ON DUPLICATE KEY UPDATE user_id = VALUES(user_id)
+                """,
+                (user_id, target_user_id),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to unfollow user",
+        ) from exc
+    return {"unfollowed": True, "user_id": target_user_id}
+
+
+@app.post("/users/{target_user_id}/block")
+async def block_user(
+    target_user_id: int,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    if target_user_id == user_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You cannot block yourself",
+        )
+    if get_user_by_id(connection, target_user_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT IGNORE INTO deng_link_user_blocks (blocker_id, blocked_id)
+                VALUES (%s, %s)
+                """,
+                (user_id, target_user_id),
+            )
+            cursor.execute(
+                """
+                DELETE FROM deng_link_friendships
+                WHERE (requester_id = %s AND addressee_id = %s)
+                   OR (requester_id = %s AND addressee_id = %s)
+                """,
+                (user_id, target_user_id, target_user_id, user_id),
+            )
+            cursor.execute(
+                """
+                DELETE FROM deng_link_user_unfollows
+                WHERE (user_id = %s AND target_user_id = %s)
+                   OR (user_id = %s AND target_user_id = %s)
+                """,
+                (user_id, target_user_id, target_user_id, user_id),
+            )
+            _update_block_list_setting(
+                cursor,
+                user_id,
+                target_user_id,
+                blocked=True,
+            )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to block user",
+        ) from exc
+    await connection_manager.broadcast(
+        {
+            "type": "user_blocked",
+            "user_id": user_id,
+            "blocked_user_id": target_user_id,
+        },
+        recipient_id={user_id, target_user_id},
+    )
+    return {"blocked": True, "user_id": target_user_id}
+
+
+@app.delete("/users/{target_user_id}/block")
+def unblock_user(
+    target_user_id: int,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    if target_user_id == user_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You cannot unblock yourself",
+        )
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                DELETE FROM deng_link_user_blocks
+                WHERE blocker_id = %s AND blocked_id = %s
+                """,
+                (user_id, target_user_id),
+            )
+            _update_block_list_setting(
+                cursor,
+                user_id,
+                target_user_id,
+                blocked=False,
+            )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to unblock user",
+        ) from exc
+    return {"unblocked": True, "user_id": target_user_id}
 
 
 async def _mark_messages_delivered(
@@ -8683,6 +10185,13 @@ async def _mark_messages_delivered(
         WHERE recipient_id = %s AND delivered_at IS NULL
           AND COALESCE(deleted_for_recipient, FALSE) = FALSE
           AND COALESCE(unsent_after_window, FALSE) = FALSE
+          AND NOT EXISTS (
+              SELECT 1 FROM deng_link_user_blocks blocked
+              WHERE (blocked.blocker_id = deng_link_messages.recipient_id
+                     AND blocked.blocked_id = deng_link_messages.sender_id)
+                 OR (blocked.blocker_id = deng_link_messages.sender_id
+                     AND blocked.blocked_id = deng_link_messages.recipient_id)
+          )
     """
     parameters: list[int] = [recipient_id]
     if sender_id is not None:
@@ -8816,6 +10325,11 @@ async def get_conversations(
             ORDER BY latest.created_at DESC, latest.id DESC
             LIMIT 1
         )
+        WHERE NOT EXISTS (
+            SELECT 1 FROM deng_link_user_blocks blocked
+            WHERE (blocked.blocker_id = %s AND blocked.blocked_id = peers.peer_id)
+               OR (blocked.blocker_id = peers.peer_id AND blocked.blocked_id = %s)
+        )
         ORDER BY m.created_at DESC, m.id DESC
         """,
         """
@@ -8849,10 +10363,15 @@ async def get_conversations(
             ORDER BY latest.created_at DESC, latest.id DESC
             LIMIT 1
         )
+        WHERE NOT EXISTS (
+            SELECT 1 FROM deng_link_user_blocks blocked
+            WHERE (blocked.blocker_id = %s AND blocked.blocked_id = peers.peer_id)
+               OR (blocked.blocker_id = peers.peer_id AND blocked.blocked_id = %s)
+        )
         ORDER BY m.created_at DESC, m.id DESC
         """,
     )
-    parameters = ((user_id,) * 7, (user_id,) * 5)
+    parameters = ((user_id,) * 9, (user_id,) * 7)
     conversations: list[dict[str, Any]] = []
     for query_index, query in enumerate(conversation_queries):
         try:
@@ -8939,6 +10458,13 @@ def get_unread_message_count(
               AND deleted_for_recipient = FALSE
               AND unsent_after_window = FALSE
               AND (expires_at IS NULL OR expires_at > NOW())
+              AND NOT EXISTS (
+                  SELECT 1 FROM deng_link_user_blocks blocked
+                  WHERE (blocked.blocker_id = deng_link_messages.recipient_id
+                         AND blocked.blocked_id = deng_link_messages.sender_id)
+                     OR (blocked.blocker_id = deng_link_messages.sender_id
+                         AND blocked.blocked_id = deng_link_messages.recipient_id)
+              )
             """,
             (user_id,),
         )
@@ -9203,6 +10729,7 @@ async def send_friend_request(
         )
     if get_user_by_id(connection, user_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    _require_not_blocked(connection, current_id, user_id)
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """

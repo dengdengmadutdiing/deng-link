@@ -41,6 +41,16 @@ only to authenticated app clients. Optional S3-compatible media storage uses
 `S3_BUCKET` and `S3_ENDPOINT`, with `CDN_BASE_URL` for public media URLs.
 AWS-compatible credentials should be supplied through the deployment's normal
 credential provider rather than committed to the project.
+Post and Link Clips videos can be up to 250 MB; set `MEDIA_DIR` to a writable,
+persistent volume when deploying the backend. The backend falls back to local
+media directories and streams saved videos with HTTP byte-range support.
+
+Annual Blue Tick pricing, the founder revenue share, and HTTPS checkout links
+are managed in Settings > Developer Controls > Blue Tick Subscription Pricing.
+Payment references and optional receipt images are reviewed by an administrator;
+the Blue Tick is granted for one year when a payment is approved. Configure
+merchant credentials in deployment settings and never store card details in
+Deng Link.
 
 Profile and account information is saved through `PUT /me`; profile and cover
 photos use the authenticated multipart endpoint `POST /me/photos`.

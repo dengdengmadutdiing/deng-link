@@ -77,6 +77,8 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _unreadMessagesError;
   String? _notificationsError;
   Uint8List? _selectedMedia;
+  Stream<List<int>>? _selectedMediaStream;
+  int? _selectedMediaSize;
   String? _selectedMediaName;
   String _selectedPostType = 'post';
   String? _selectedMood;
@@ -720,20 +722,34 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       final result = await FilePicker.platform.pickFiles(
         type: fileType,
-        withData: true,
+        withReadStream: true,
       );
       if (result == null || result.files.isEmpty) return;
       final file = result.files.single;
-      final maximumSize = fileType == FileType.video ? 50 : 5;
+      final isVideo =
+          fileType == FileType.video ||
+          {'mp4', 'm4v', 'mov', 'webm'}.contains(file.extension?.toLowerCase());
+      final maximumSize = isVideo ? 250 : 5;
       if (file.size > maximumSize * 1024 * 1024) {
         throw ApiException('Choose a file smaller than $maximumSize MB.');
       }
-      if (file.bytes == null) {
+      final readStream = file.readStream;
+      if (readStream == null) {
         throw const ApiException('Could not read the selected file.');
       }
+      final bytes = isVideo
+          ? null
+          : Uint8List.fromList(
+              await readStream.fold<List<int>>(
+                <int>[],
+                (collected, chunk) => collected..addAll(chunk),
+              ),
+            );
       if (!mounted) return;
       setState(() {
-        _selectedMedia = file.bytes;
+        _selectedMedia = bytes;
+        _selectedMediaStream = isVideo ? readStream : null;
+        _selectedMediaSize = isVideo ? file.size : null;
         _selectedMediaName = file.name;
       });
     } catch (error) {
@@ -747,7 +763,9 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_isPosting) return;
     final content = _postController.text.trim();
     final postType = _selectedPostType;
-    if (content.isEmpty && _selectedMedia == null) {
+    if (content.isEmpty &&
+        _selectedMedia == null &&
+        _selectedMediaStream == null) {
       _showMessage('Write something or add a photo/video first.');
       return;
     }
@@ -763,6 +781,8 @@ class _HomeScreenState extends State<HomeScreen> {
             .whereType<int>()
             .toList(),
         mediaBytes: _selectedMedia,
+        mediaStream: _selectedMediaStream,
+        mediaSize: _selectedMediaSize,
         mediaName: _selectedMediaName,
       );
       if (!mounted) return;
@@ -771,6 +791,8 @@ class _HomeScreenState extends State<HomeScreen> {
         _postController.clear();
         _headlineController.clear();
         _selectedMedia = null;
+        _selectedMediaStream = null;
+        _selectedMediaSize = null;
         _selectedMediaName = null;
         _selectedPostType = 'post';
         _selectedMood = null;
@@ -1129,6 +1151,8 @@ class _HomeScreenState extends State<HomeScreen> {
       text: post['mood']?.toString() ?? '',
     );
     Uint8List? replacementBytes;
+    Stream<List<int>>? replacementStream;
+    int? replacementSize;
     String? replacementName;
     var removeMedia = false;
     var saving = false;
@@ -1192,7 +1216,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Remove current photo/video'),
                     value: removeMedia,
-                    onChanged: replacementBytes != null
+                    onChanged:
+                        replacementBytes != null || replacementStream != null
                         ? null
                         : (value) => setDialogState(
                             () => removeMedia = value ?? false,
@@ -1209,7 +1234,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               final result = await FilePicker.platform
                                   .pickFiles(
                                     type: FileType.media,
-                                    withData: true,
+                                    withReadStream: true,
                                   );
                               if (result == null || result.files.isEmpty) {
                                 return;
@@ -1221,20 +1246,32 @@ class _HomeScreenState extends State<HomeScreen> {
                                 'mov',
                                 'webm',
                               }.contains(file.extension?.toLowerCase());
-                              final maxSize = isVideo ? 50 : 5;
+                              final maxSize = isVideo ? 250 : 5;
                               if (file.size > maxSize * 1024 * 1024) {
                                 throw ApiException(
                                   'Choose a file smaller than $maxSize MB.',
                                 );
                               }
-                              if (file.bytes == null) {
+                              final readStream = file.readStream;
+                              if (readStream == null) {
                                 throw const ApiException(
                                   'Could not read the selected file.',
                                 );
                               }
+                              final bytes = isVideo
+                                  ? null
+                                  : Uint8List.fromList(
+                                      await readStream.fold<List<int>>(
+                                        <int>[],
+                                        (collected, chunk) =>
+                                            collected..addAll(chunk),
+                                      ),
+                                    );
                               if (!dialogContext.mounted) return;
                               setDialogState(() {
-                                replacementBytes = file.bytes;
+                                replacementBytes = bytes;
+                                replacementStream = isVideo ? readStream : null;
+                                replacementSize = isVideo ? file.size : null;
                                 replacementName = file.name;
                                 removeMedia = false;
                               });
@@ -1275,6 +1312,8 @@ class _HomeScreenState extends State<HomeScreen> {
                               .whereType<int>()
                               .toList(),
                           mediaBytes: replacementBytes,
+                          mediaStream: replacementStream,
+                          mediaSize: replacementSize,
                           mediaName: replacementName,
                           removeMedia: removeMedia,
                         );
@@ -1525,7 +1564,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _createPostWithMedia() async {
     await _selectMedia(FileType.media);
-    if (!mounted || _selectedMedia == null) return;
+    if (!mounted || (_selectedMedia == null && _selectedMediaStream == null)) {
+      return;
+    }
     await _openCreatePostSheet(preserveMedia: true);
   }
 
@@ -1556,6 +1597,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _selectedTaggedPeople = [];
       if (!preserveMedia) {
         _selectedMedia = null;
+        _selectedMediaStream = null;
+        _selectedMediaSize = null;
         _selectedMediaName = null;
       }
       _isPosting = false;
@@ -1677,6 +1720,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       onClearMedia: () {
                         setState(() {
                           _selectedMedia = null;
+                          _selectedMediaStream = null;
+                          _selectedMediaSize = null;
                           _selectedMediaName = null;
                         });
                         setSheetState(() {});
@@ -1707,6 +1752,8 @@ class _HomeScreenState extends State<HomeScreen> {
         _postController.clear();
         _headlineController.clear();
         _selectedMedia = null;
+        _selectedMediaStream = null;
+        _selectedMediaSize = null;
         _selectedMediaName = null;
         _selectedPostType = 'post';
         _selectedMood = null;
@@ -2531,16 +2578,10 @@ class _HomeScreenState extends State<HomeScreen> {
         mainAxisSize: MainAxisSize.min,
         children: [
           messageButton,
-          PopupMenuButton<String>(
-            tooltip: 'Friend options',
-            onSelected: (action) {
-              if (action == 'remove') {
-                unawaited(_removeFriend(person));
-              }
-            },
-            itemBuilder: (context) => const [
-              PopupMenuItem(value: 'remove', child: Text('Unfriend')),
-            ],
+          IconButton(
+            tooltip: 'Friend actions',
+            icon: const Icon(Icons.more_vert),
+            onPressed: () => unawaited(_showFriendActions(person)),
           ),
         ],
       );
@@ -2565,30 +2606,56 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _removeFriend(Map<String, dynamic> friend) async {
-    final confirmed = await showDialog<bool>(
+  Future<void> _showFriendActions(Map<String, dynamic> friend) async {
+    final action = await showModalBottomSheet<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Unfriend this person?'),
-        content: Text(
-          'Remove ${friend['full_name'] ?? 'this person'} from your friends?',
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.visibility_off_outlined),
+              title: const Text('Unfollow'),
+              subtitle: const Text('Stay friends, but hide their posts.'),
+              onTap: () => Navigator.pop(context, 'unfollow'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.person_remove_outlined),
+              title: const Text('Unfriend'),
+              onTap: () => Navigator.pop(context, 'unfriend'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.block, color: Colors.red),
+              title: const Text('Block', style: TextStyle(color: Colors.red)),
+              onTap: () => Navigator.pop(context, 'block'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Unfriend'),
-          ),
-        ],
       ),
     );
-    if (confirmed != true) return;
+    if (action == null || !mounted) return;
+    final friendId = int.tryParse('${friend['id']}');
+    if (friendId == null) return;
     try {
-      await widget.api.removeFriend(int.parse('${friend['id']}'));
-      if (mounted) await _loadFriends();
+      if (action == 'unfollow') {
+        await widget.api.unfollowUser(friendId);
+      } else if (action == 'unfriend') {
+        await widget.api.removeFriend(friendId);
+      } else if (action == 'block') {
+        await widget.api.blockUser(friendId);
+      }
+      if (!mounted) return;
+      if (action != 'unfollow') await _loadFriends();
+      await _loadInitialContent();
+      if (!mounted) return;
+      _showMessage(
+        action == 'unfollow'
+            ? 'You will no longer see their posts in Link Stream.'
+            : action == 'unfriend'
+            ? 'Connection removed.'
+            : 'User blocked.',
+      );
     } catch (error) {
       if (mounted) {
         _showMessage(error is ApiException ? error.message : '$error');
@@ -2960,7 +3027,7 @@ class _HomeScreenState extends State<HomeScreen> {
           child: SafeArea(
             top: false,
             child: SizedBox(
-              height: 58,
+              height: 62,
               child: Row(
                 children: [
                   Expanded(
@@ -3053,14 +3120,14 @@ class _HomeScreenState extends State<HomeScreen> {
           if (index == 3) unawaited(_markNotificationsRead());
         },
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 3),
+          padding: const EdgeInsets.symmetric(horizontal: 0, vertical: 3),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               AnimatedContainer(
                 duration: const Duration(milliseconds: 150),
                 height: 28,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
                 decoration: BoxDecoration(
                   color: selected
                       ? scheme.secondary.withValues(alpha: 0.24)
@@ -3077,7 +3144,8 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               const SizedBox(height: 2),
               SizedBox(
-                height: 13,
+                width: double.infinity,
+                height: 14,
                 child: FittedBox(
                   fit: BoxFit.scaleDown,
                   child: Text(
@@ -3088,7 +3156,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       color: selected
                           ? scheme.primary
                           : scheme.onSurfaceVariant,
-                      fontSize: 9,
+                      fontSize: 8,
                       fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
                     ),
                   ),
@@ -4494,6 +4562,9 @@ class _CommentsSheetState extends State<_CommentsSheet> {
   late final StreamSubscription<Map<String, dynamic>> _subscription;
   bool _loading = true;
   bool _sending = false;
+  Map<String, dynamic>? _replyingTo;
+  Uint8List? _attachmentBytes;
+  String? _attachmentName;
   String? _error;
 
   @override
@@ -4545,18 +4616,47 @@ class _CommentsSheetState extends State<_CommentsSheet> {
       _replaceComment(event['comment'] as Map<String, dynamic>);
     } else if (event['type'] == 'comment_deleted') {
       _removeComment(event['comment_id'], event['comments_count']);
+    } else if (event['type'] == 'comment_reaction') {
+      final index = _comments.indexWhere(
+        (item) => item['id'] == event['comment_id'],
+      );
+      if (index >= 0 && mounted) {
+        setState(() {
+          _comments[index] = {
+            ..._comments[index],
+            'reactions': event['reactions'],
+            if (event['user_id'] == widget.currentUserId)
+              'my_reaction': event['reaction'],
+          };
+        });
+      }
     }
   }
 
   void _replaceComment(Map<String, dynamic> comment) {
     final index = _comments.indexWhere((item) => item['id'] == comment['id']);
     if (index < 0 || !mounted) return;
-    setState(() => _comments[index] = comment);
+    setState(
+      () => _comments[index] = {
+        ..._comments[index],
+        ...comment,
+        'reactions': comment['reactions'] ?? _comments[index]['reactions'],
+        'my_reaction':
+            comment['my_reaction'] ?? _comments[index]['my_reaction'],
+      },
+    );
   }
 
   void _removeComment(dynamic commentId, dynamic count) {
     if (!mounted) return;
-    setState(() => _comments.removeWhere((item) => item['id'] == commentId));
+    setState(() {
+      for (final comment in _comments) {
+        if (comment['parent_comment_id'] == commentId) {
+          comment['parent_comment_id'] = null;
+        }
+      }
+      _comments.removeWhere((item) => item['id'] == commentId);
+    });
     widget.onCommentsCountChanged(int.tryParse('$count') ?? _comments.length);
   }
 
@@ -4653,19 +4753,34 @@ class _CommentsSheetState extends State<_CommentsSheet> {
   Future<void> _sendComment() async {
     final content = _controller.text.trim();
     if (content.isEmpty || _sending) return;
+    final replyingTo = _replyingTo;
     setState(() {
       _sending = true;
       _error = null;
     });
     try {
-      final result = await widget.api.addComment(
-        widget.post['id'] as int,
-        content,
-      );
+      final result = _attachmentBytes == null
+          ? await widget.api.addComment(
+              widget.post['id'] as int,
+              content,
+              parentCommentId: int.tryParse('${replyingTo?['id']}'),
+            )
+          : await widget.api.addCommentWithMedia(
+              widget.post['id'] as int,
+              content,
+              mediaBytes: _attachmentBytes!,
+              mediaName: _attachmentName!,
+              parentCommentId: int.tryParse('${replyingTo?['id']}'),
+            );
       final comment = result['comment'];
       if (comment is Map<String, dynamic> && mounted) {
         _appendComment(comment, result['comments_count']);
         _controller.clear();
+        setState(() {
+          _replyingTo = null;
+          _attachmentBytes = null;
+          _attachmentName = null;
+        });
       }
     } catch (error) {
       if (mounted) {
@@ -4675,6 +4790,155 @@ class _CommentsSheetState extends State<_CommentsSheet> {
       }
     } finally {
       if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _chooseCommentAttachment() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.image,
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty) return;
+      final file = result.files.single;
+      if (file.size > 5 * 1024 * 1024) {
+        throw const ApiException('Comment images must be 5 MB or smaller.');
+      }
+      if (file.bytes == null) {
+        throw const ApiException('Could not read the selected image.');
+      }
+      if (mounted) {
+        setState(() {
+          _attachmentBytes = file.bytes;
+          _attachmentName = file.name;
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    }
+  }
+
+  Future<void> _reactToComment(
+    Map<String, dynamic> comment,
+    String reaction,
+  ) async {
+    try {
+      final result = await widget.api.setCommentReaction(
+        int.parse('${comment['id']}'),
+        reaction,
+      );
+      final index = _comments.indexWhere((item) => item['id'] == comment['id']);
+      if (index >= 0 && mounted) {
+        setState(() {
+          _comments[index] = {
+            ..._comments[index],
+            'reactions': result['reactions'],
+            'my_reaction': result['reaction'],
+          };
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    }
+  }
+
+  Future<void> _reportComment(Map<String, dynamic> comment) async {
+    try {
+      await widget.api.reportContent(
+        contentType: 'comment',
+        contentId: '${comment['id']}',
+        reason: 'Inappropriate comment',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Comment report submitted.')));
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    }
+  }
+
+  Future<void> _showCommentActions(Map<String, dynamic> comment) async {
+    final isOwnComment = comment['user_id'] == widget.currentUserId;
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Text('👏'),
+              title: const Text('Cheer'),
+              onTap: () => Navigator.pop(context, 'cheer'),
+            ),
+            ListTile(
+              leading: const Text('❤️'),
+              title: const Text('Love'),
+              onTap: () => Navigator.pop(context, 'love'),
+            ),
+            ListTile(
+              leading: const Text('🤝'),
+              title: const Text('Support'),
+              onTap: () => Navigator.pop(context, 'support'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.reply),
+              title: const Text('Reply'),
+              onTap: () => Navigator.pop(context, 'reply'),
+            ),
+            if (isOwnComment) ...[
+              ListTile(
+                leading: const Icon(Icons.edit_outlined),
+                title: const Text('Edit'),
+                onTap: () => Navigator.pop(context, 'edit'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.delete_outline, color: Colors.red),
+                title: const Text('Delete', style: TextStyle(color: Colors.red)),
+                onTap: () => Navigator.pop(context, 'delete'),
+              ),
+            ] else
+              ListTile(
+                leading: const Icon(Icons.flag_outlined),
+                title: const Text('Report'),
+                onTap: () => Navigator.pop(context, 'report'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'cheer':
+      case 'love':
+      case 'support':
+        await _reactToComment(comment, action);
+        break;
+      case 'reply':
+        setState(() => _replyingTo = comment);
+        break;
+      case 'edit':
+        await _editComment(comment);
+        break;
+      case 'delete':
+        await _deleteComment(comment);
+        break;
+      case 'report':
+        await _reportComment(comment);
+        break;
     }
   }
 
@@ -4696,6 +4960,11 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                       style: Theme.of(context).textTheme.titleLarge,
                     ),
                   ),
+                  Badge(
+                    label: Text('${_comments.length}'),
+                    child: const Icon(Icons.chat_bubble_outline, size: 20),
+                  ),
+                  const SizedBox(width: 8),
                   IconButton(
                     tooltip: 'Close',
                     onPressed: () => Navigator.pop(context),
@@ -4717,49 +4986,153 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                       itemCount: _comments.length,
                       itemBuilder: (context, index) {
                         final comment = _comments[index];
-                        return ListTile(
-                          leading: InkWell(
-                            customBorder: const CircleBorder(),
-                            onTap: () => widget.onOpenProfile({
-                              'id': comment['user_id'],
-                            }),
-                            child: const CircleAvatar(
-                              child: Icon(Icons.person_outline),
+                        final reactions = comment['reactions'] is Map
+                            ? Map<String, dynamic>.from(
+                                comment['reactions'] as Map,
+                              )
+                            : <String, dynamic>{};
+                        final nested = comment['parent_comment_id'] != null;
+                        return Padding(
+                          padding: EdgeInsetsDirectional.only(
+                            start: nested ? 28 : 0,
+                          ),
+                          child: ListTile(
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 4,
                             ),
-                          ),
-                          title: GestureDetector(
-                            onTap: () => widget.onOpenProfile({
-                              'id': comment['user_id'],
-                            }),
-                            child: Text(
-                              '${comment['author_name'] ?? 'Deng Link member'}',
+                            leading: InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: () => widget.onOpenProfile({
+                                'id': comment['user_id'],
+                              }),
+                              child: const CircleAvatar(
+                                child: Icon(Icons.person_outline),
+                              ),
                             ),
-                          ),
-                          subtitle: Text(
-                            '${comment['content'] ?? ''}${comment['edited'] == true ? ' (Edited)' : ''}',
-                          ),
-                          trailing: comment['user_id'] == widget.currentUserId
-                              ? PopupMenuButton<String>(
-                                  tooltip: 'Comment options',
-                                  onSelected: (action) {
-                                    if (action == 'edit') {
-                                      unawaited(_editComment(comment));
-                                    } else if (action == 'delete') {
-                                      unawaited(_deleteComment(comment));
-                                    }
-                                  },
-                                  itemBuilder: (context) => const [
-                                    PopupMenuItem(
-                                      value: 'edit',
-                                      child: Text('Edit Comment'),
+                            title: GestureDetector(
+                              onTap: () => widget.onOpenProfile({
+                                'id': comment['user_id'],
+                              }),
+                              child: Text(
+                                '${comment['author_name'] ?? 'Deng Link member'}',
+                              ),
+                            ),
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                GestureDetector(
+                                  onTap: () => unawaited(
+                                    _showCommentActions(comment),
+                                  ),
+                                  onLongPress: () => unawaited(
+                                    _showCommentActions(comment),
+                                  ),
+                                  child: Container(
+                                    width: double.infinity,
+                                    padding: const EdgeInsets.all(10),
+                                    decoration: BoxDecoration(
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.surfaceContainerHighest,
+                                      borderRadius: BorderRadius.circular(14),
                                     ),
-                                    PopupMenuItem(
-                                      value: 'delete',
-                                      child: Text('Delete Comment'),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '${comment['content'] ?? ''}${comment['edited'] == true ? ' (Edited)' : ''}',
+                                        ),
+                                        if (comment['media_url'] is String)
+                                          Padding(
+                                            padding:
+                                                const EdgeInsets.only(top: 6),
+                                            child: Image.network(
+                                              _absoluteMediaUrl(
+                                                widget.api.baseUrl,
+                                                comment['media_url'] as String,
+                                              ),
+                                              height: 180,
+                                              fit: BoxFit.cover,
+                                            ),
+                                          ),
+                                      ],
                                     ),
+                                  ),
+                                ),
+                                Wrap(
+                                  spacing: 4,
+                                  children: [
+                                    TextButton.icon(
+                                      onPressed: () => unawaited(
+                                        _reactToComment(comment, 'cheer'),
+                                      ),
+                                      icon: const Text('👏'),
+                                      label: Text(
+                                        'Cheer ${reactions['cheer'] ?? 0}',
+                                        style: TextStyle(
+                                          fontWeight:
+                                              comment['my_reaction'] == 'cheer'
+                                              ? FontWeight.w800
+                                              : FontWeight.normal,
+                                        ),
+                                      ),
+                                    ),
+                                    TextButton.icon(
+                                      onPressed: () => setState(() {
+                                        _replyingTo = comment;
+                                      }),
+                                      icon: const Icon(Icons.reply, size: 18),
+                                      label: const Text('Reply'),
+                                    ),
+                                    if (comment['user_id'] ==
+                                        widget.currentUserId) ...[
+                                      TextButton.icon(
+                                        onPressed: () => unawaited(
+                                          _editComment(comment),
+                                        ),
+                                        icon: const Icon(
+                                          Icons.edit_outlined,
+                                          size: 16,
+                                        ),
+                                        label: const Text('Edit'),
+                                      ),
+                                      TextButton.icon(
+                                        onPressed: () => unawaited(
+                                          _deleteComment(comment),
+                                        ),
+                                        icon: const Icon(
+                                          Icons.delete_outline,
+                                          size: 16,
+                                        ),
+                                        label: const Text('Delete'),
+                                      ),
+                                    ] else
+                                      TextButton.icon(
+                                        onPressed: () => unawaited(
+                                          _reportComment(comment),
+                                        ),
+                                        icon: const Icon(
+                                          Icons.flag_outlined,
+                                          size: 16,
+                                        ),
+                                        label: const Text('Report'),
+                                      ),
                                   ],
-                                )
-                              : null,
+                                ),
+                              ],
+                            ),
+                            trailing: comment['user_id'] == widget.currentUserId
+                                ? IconButton(
+                                    tooltip: 'Comment actions',
+                                    onPressed: () => unawaited(
+                                      _showCommentActions(comment),
+                                    ),
+                                    icon: const Icon(Icons.more_vert),
+                                  )
+                                : null,
+                          ),
                         );
                       },
                     ),
@@ -4777,10 +5150,43 @@ class _CommentsSheetState extends State<_CommentsSheet> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (_replyingTo != null || _attachmentName != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _replyingTo != null
+                                  ? 'Replying to ${_replyingTo!['author_name']}'
+                                  : 'Attached: $_attachmentName',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Clear reply or attachment',
+                            onPressed: () => setState(() {
+                              _replyingTo = null;
+                              _attachmentBytes = null;
+                              _attachmentName = null;
+                            }),
+                            icon: const Icon(Icons.close, size: 18),
+                          ),
+                        ],
+                      ),
+                    ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
                     child: Row(
                       children: [
+                        IconButton(
+                          tooltip: 'Add photo or GIF',
+                          onPressed: _sending
+                              ? null
+                              : () => unawaited(_chooseCommentAttachment()),
+                          icon: const Icon(Icons.image_outlined),
+                        ),
                         Expanded(
                           child: TextField(
                             controller: _controller,
@@ -4802,7 +5208,6 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                           ),
                           icon: const Icon(Icons.emoji_emotions_outlined),
                         ),
-                        const SizedBox(width: 8),
                         IconButton.filled(
                           tooltip: 'Send comment',
                           onPressed: _sending ? null : _sendComment,
