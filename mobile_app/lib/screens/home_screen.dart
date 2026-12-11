@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../l10n/deng_link_strings.dart';
@@ -18,6 +19,7 @@ import 'live_broadcast_screen.dart';
 import 'live_viewer_screen.dart';
 import 'community_quick_hub_screen.dart';
 import '../widgets/interactive_video_player.dart';
+import '../widgets/feed_video_route_observer.dart';
 import '../widgets/deng_link_avatar.dart';
 import '../widgets/input_language_picker.dart';
 import '../widgets/emoji_sticker_picker.dart';
@@ -1510,6 +1512,7 @@ class _HomeScreenState extends State<HomeScreen> {
       },
     );
     if (!mounted || query == null || query.trim().isEmpty) return;
+    FeedVideoPlayback.pauseAll();
     setState(() {
       _friendSearchController.text = query.trim();
       _selectedTab = 1;
@@ -2078,7 +2081,7 @@ class _HomeScreenState extends State<HomeScreen> {
               title: const Text('Saved Vault'),
               onTap: () {
                 Navigator.pop(context);
-                setState(() => _selectedTab = 4);
+                _selectTab(4);
               },
             ),
             ListTile(
@@ -2086,7 +2089,7 @@ class _HomeScreenState extends State<HomeScreen> {
               title: Text(strings.connections),
               onTap: () {
                 Navigator.pop(context);
-                setState(() => _selectedTab = 1);
+                _selectTab(1);
               },
             ),
             ListTile(
@@ -2094,7 +2097,7 @@ class _HomeScreenState extends State<HomeScreen> {
               title: const Text('Link Clips'),
               onTap: () {
                 Navigator.pop(context);
-                setState(() => _selectedTab = 2);
+                _selectTab(2);
               },
             ),
             ListTile(
@@ -2236,7 +2239,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 TextButton(
-                  onPressed: () => setState(() => _selectedTab = 2),
+                  onPressed: () => _selectTab(2),
                   child: const Text('View Link Clips'),
                 ),
               ],
@@ -2719,45 +2722,83 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
         Expanded(
-          child: _reels.isEmpty
-              ? const _EmptyTab(
-                  icon: Icons.ondemand_video_outlined,
-                  title: 'No Link Clips yet',
-                  detail: 'Choose Link Clip in the composer and share a video with your community.',
-                )
-              : PageView.builder(
-                  scrollDirection: Axis.vertical,
-                  itemCount: _reels.length,
-                  itemBuilder: (context, index) {
-                    final post = _reels[index];
-                    return _ReelPage(
-                      post: post,
-                      baseUrl: widget.api.baseUrl,
-                      currentUserId:
-                          int.tryParse('${widget.profile['id']}') ?? -1,
-                      currentUserProfilePhoto:
-                          (widget.profile['profile_pic'] ??
-                                  widget.profile['profile_photo'])
-                              ?.toString(),
-                      canEdit: _postWithinEditWindow(post),
-                      onLike: () => _chooseReaction(post),
-                      onComment: () => _showComments(post),
-                      onShare: () => _sharePost(post),
-                      onEdit: () => _editPost(post),
-                      onDelete: () => _deletePost(post),
-                      onSave: () => _toggleSavedPost(post),
-                      onTogglePin: () => _togglePostPin(post),
-                      onCopyLink: () => _copyPostLink(post),
-                      onToggleNotifications: () =>
-                          _togglePostNotifications(post),
-                      notificationsOff: _mutedPostIds.contains(
-                        int.tryParse('${post['id']}'),
-                      ),
-                      onHide: () => _hidePost(post),
-                      onReport: () => _reportPost(post),
-                    );
-                  },
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _reels.isEmpty
+                  ? const _EmptyTab(
+                      icon: Icons.ondemand_video_outlined,
+                      title: 'No Link Clips yet',
+                      detail: 'Choose Link Clip in the composer and share a video with your community.',
+                    )
+                  : PageView.builder(
+                      scrollDirection: Axis.vertical,
+                      itemCount: _reels.length,
+                      itemBuilder: (context, index) {
+                        final post = _reels[index];
+                        return _ReelPage(
+                          post: post,
+                          baseUrl: widget.api.baseUrl,
+                          currentUserId:
+                              int.tryParse('${widget.profile['id']}') ?? -1,
+                          currentUserProfilePhoto:
+                              (widget.profile['profile_pic'] ??
+                                      widget.profile['profile_photo'])
+                                  ?.toString(),
+                          canEdit: _postWithinEditWindow(post),
+                          onLike: () => _chooseReaction(post),
+                          onComment: () => _showComments(post),
+                          onShare: () => _sharePost(post),
+                          onEdit: () => _editPost(post),
+                          onDelete: () => _deletePost(post),
+                          onSave: () => _toggleSavedPost(post),
+                          onTogglePin: () => _togglePostPin(post),
+                          onCopyLink: () => _copyPostLink(post),
+                          onToggleNotifications: () =>
+                              _togglePostNotifications(post),
+                          notificationsOff: _mutedPostIds.contains(
+                            int.tryParse('${post['id']}'),
+                          ),
+                          onHide: () => _hidePost(post),
+                          onReport: () => _reportPost(post),
+                        );
+                      },
+                    ),
+              Positioned(
+                top: 4,
+                left: 8,
+                child: SafeArea(
+                  child: Material(
+                    color: Colors.black54,
+                    shape: const CircleBorder(),
+                    child: IconButton(
+                      tooltip: 'Back to Link Stream',
+                      onPressed: () {
+                        _selectTab(0);
+                      },
+                      icon: const Icon(Icons.arrow_back, color: Colors.white),
+                    ),
+                  ),
                 ),
+              ),
+              Positioned(
+                top: 4,
+                right: 12,
+                child: SafeArea(
+                  child: FilledButton.icon(
+                    onPressed: () =>
+                        unawaited(_openCreatePostSheet(postType: 'reel')),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: Colors.black54,
+                      foregroundColor: Colors.white,
+                    ),
+                    icon: const Icon(Icons.add),
+                    label: const Text('Create Clip'),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ],
     );
@@ -2858,9 +2899,9 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     if (eventType == 'friend_accepted') {
-      setState(() => _selectedTab = 1);
+      _selectTab(1);
     } else {
-      setState(() => _selectedTab = 0);
+      _selectTab(0);
       if (const {'post_comment', 'post_like'}.contains(eventType)) {
         final postId = int.tryParse('${notification['target_id']}');
         final allPosts = [..._posts, ..._stories, ..._reels];
@@ -2940,7 +2981,7 @@ class _HomeScreenState extends State<HomeScreen> {
               icon: const Icon(Icons.more_vert),
               onSelected: (value) {
                 if (value == 'saved') {
-                  setState(() => _selectedTab = 4);
+                  _selectTab(4);
                 } else if (value == 'events' ||
                     value == 'marketplace' ||
                     value == 'polls' ||
@@ -3127,7 +3168,7 @@ class _HomeScreenState extends State<HomeScreen> {
       child: InkWell(
         borderRadius: BorderRadius.circular(14),
         onTap: () {
-          setState(() => _selectedTab = index);
+          _selectTab(index);
           if (index == 3) unawaited(_markNotificationsRead());
           if (index == 0) {
             if (_feedScrollController.hasClients) {
@@ -3194,6 +3235,11 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
     );
+  }
+
+  void _selectTab(int index) {
+    if (_selectedTab != index) FeedVideoPlayback.pauseAll();
+    setState(() => _selectedTab = index);
   }
 
   Widget _headerAction({
@@ -5286,15 +5332,61 @@ class _ReelPage extends StatefulWidget {
   State<_ReelPage> createState() => _ReelPageState();
 }
 
-class _ReelPageState extends State<_ReelPage> {
+class _ReelPageState extends State<_ReelPage> with RouteAware {
   VideoPlayerController? _controller;
   String? _videoError;
   bool _isMuted = false;
+  bool _isVisible = false;
+  double _visibleFraction = 0;
+  int _visibilityGeneration = 0;
+  final Key _visibilityKey = UniqueKey();
+  ModalRoute<dynamic>? _route;
 
   @override
   void initState() {
     super.initState();
     _initializeVideo();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of<dynamic>(context);
+    if (route == _route) return;
+    if (_route != null) feedVideoRouteObserver.unsubscribe(this);
+    _route = route;
+    if (route != null) feedVideoRouteObserver.subscribe(this, route);
+  }
+
+  @override
+  void didPushNext() {
+    unawaited(_setVisible(false));
+  }
+
+  @override
+  void didPopNext() {
+    if (_visibleFraction >= 0.5) unawaited(_setVisible(true));
+  }
+
+  Future<void> _setVisible(bool visible) async {
+    _isVisible = visible;
+    final generation = ++_visibilityGeneration;
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (!visible) {
+      await FeedVideoPlayback.pause(controller);
+      return;
+    }
+    if (controller.value.isPlaying) return;
+    try {
+      await controller.setVolume(_isMuted ? 0 : 1);
+      if (!mounted || generation != _visibilityGeneration || !_isVisible) {
+        return;
+      }
+      await controller.play();
+    } catch (error) {
+      if (mounted) setState(() => _videoError = '$error');
+    }
   }
 
   @override
@@ -5304,7 +5396,10 @@ class _ReelPageState extends State<_ReelPage> {
         oldWidget.post['media_url'] != widget.post['media_url']) {
       final previousController = _controller;
       _controller = null;
-      if (previousController != null) unawaited(previousController.dispose());
+      if (previousController != null) {
+        FeedVideoPlayback.unregister(previousController);
+        unawaited(previousController.dispose());
+      }
       _videoError = null;
       _isMuted = false;
       _initializeVideo();
@@ -5318,14 +5413,18 @@ class _ReelPageState extends State<_ReelPage> {
       Uri.parse(_absoluteMediaUrl(widget.baseUrl, mediaUrl)),
     );
     _controller = controller;
+    FeedVideoPlayback.register(controller);
     try {
       await controller.initialize();
       await controller.setLooping(true);
-      await controller.setVolume(1.0);
-      await controller.play();
+      await controller.setVolume(_isMuted ? 0 : 1);
+      if (!mounted || !identical(controller, _controller)) return;
+      if (_isVisible) await controller.play();
       if (mounted) setState(() {});
     } catch (error) {
-      if (mounted) setState(() => _videoError = '$error');
+      if (mounted && identical(controller, _controller)) {
+        setState(() => _videoError = '$error');
+      }
     }
   }
 
@@ -5336,9 +5435,8 @@ class _ReelPageState extends State<_ReelPage> {
       if (controller.value.isPlaying) {
         await controller.pause();
       } else {
-        await controller.setVolume(1.0);
+        await controller.setVolume(_isMuted ? 0 : 1);
         await controller.play();
-        _isMuted = false;
       }
       if (mounted) setState(() {});
     } catch (error) {
@@ -5360,9 +5458,18 @@ class _ReelPageState extends State<_ReelPage> {
 
   @override
   void dispose() {
+    feedVideoRouteObserver.unsubscribe(this);
     final controller = _controller;
-    if (controller != null) unawaited(controller.dispose());
+    if (controller != null) {
+      FeedVideoPlayback.unregister(controller);
+      unawaited(controller.dispose());
+    }
     super.dispose();
+  }
+
+  void _onVisibilityChanged(VisibilityInfo info) {
+    _visibleFraction = info.visibleFraction;
+    unawaited(_setVisible(_visibleFraction >= 0.5));
   }
 
   Widget _videoContent(BuildContext context) {
@@ -5408,11 +5515,41 @@ class _ReelPageState extends State<_ReelPage> {
     }
     return GestureDetector(
       onTap: () => unawaited(_togglePlayback()),
-      child: Center(
-        child: AspectRatio(
-          aspectRatio: controller.value.aspectRatio,
-          child: VideoPlayer(controller),
-        ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Center(
+            child: FittedBox(
+              fit: BoxFit.cover,
+              child: SizedBox(
+                width: controller.value.size.width,
+                height: controller.value.size.height,
+                child: VideoPlayer(controller),
+              ),
+            ),
+          ),
+          ValueListenableBuilder<VideoPlayerValue>(
+            valueListenable: controller,
+            builder: (context, value, _) => value.isPlaying
+                ? const SizedBox.shrink()
+                : IgnorePointer(
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: const BoxDecoration(
+                          color: Colors.black54,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.play_arrow_rounded,
+                          color: Colors.white,
+                          size: 56,
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
+        ],
       ),
     );
   }
@@ -5429,196 +5566,219 @@ class _ReelPageState extends State<_ReelPage> {
                 post['author_profile_photo'] ??
                 (isOwnPost ? widget.currentUserProfilePhoto : null))
             ?.toString();
-    return Container(
-      color: Colors.black,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          _videoContent(context),
-          const DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [Colors.transparent, Colors.black54],
+    return VisibilityDetector(
+      key: _visibilityKey,
+      onVisibilityChanged: _onVisibilityChanged,
+      child: Container(
+        color: Colors.black,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            _videoContent(context),
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Colors.transparent, Colors.black54],
+                ),
               ),
             ),
-          ),
-          Positioned(
-            top: 8,
-            right: 12,
-            child: SafeArea(
-              child: Material(
-                color: Colors.black45,
-                shape: const CircleBorder(),
-                child: PopupMenuButton<String>(
-                  tooltip: 'Post options',
-                  icon: const Icon(Icons.more_vert, color: Colors.white),
-                  onSelected: (action) {
-                    switch (action) {
-                      case 'edit':
-                        widget.onEdit();
-                      case 'pin':
-                        widget.onTogglePin();
-                      case 'save':
-                        widget.onSave();
-                      case 'copy':
-                        widget.onCopyLink();
-                      case 'notifications':
-                        widget.onToggleNotifications();
-                      case 'delete':
-                        widget.onDelete();
-                      case 'hide':
-                        widget.onHide();
-                      case 'report':
-                        widget.onReport();
-                    }
-                  },
-                  itemBuilder: (context) => [
-                    if (isOwnPost && widget.canEdit)
-                      const PopupMenuItem(
-                        value: 'edit',
-                        child: Text('Edit Post'),
-                      ),
-                    if (isOwnPost)
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.centerRight,
+                  end: Alignment.centerLeft,
+                  colors: [Colors.black38, Colors.transparent],
+                  stops: [0, 0.62],
+                ),
+              ),
+            ),
+            Positioned(
+              top: 8,
+              right: 12,
+              child: SafeArea(
+                child: Material(
+                  color: Colors.black45,
+                  shape: const CircleBorder(),
+                  child: PopupMenuButton<String>(
+                    tooltip: 'Post options',
+                    icon: const Icon(Icons.more_vert, color: Colors.white),
+                    onSelected: (action) {
+                      switch (action) {
+                        case 'edit':
+                          widget.onEdit();
+                        case 'pin':
+                          widget.onTogglePin();
+                        case 'save':
+                          widget.onSave();
+                        case 'copy':
+                          widget.onCopyLink();
+                        case 'notifications':
+                          widget.onToggleNotifications();
+                        case 'delete':
+                          widget.onDelete();
+                        case 'hide':
+                          widget.onHide();
+                        case 'report':
+                          widget.onReport();
+                      }
+                    },
+                    itemBuilder: (context) => [
+                      if (isOwnPost && widget.canEdit)
+                        const PopupMenuItem(
+                          value: 'edit',
+                          child: Text('Edit Post'),
+                        ),
+                      if (isOwnPost)
+                        PopupMenuItem(
+                          value: 'pin',
+                          child: Text(
+                            post['is_pinned'] == true
+                                ? 'Unpin from Profile'
+                                : 'Pin to Profile',
+                          ),
+                        ),
                       PopupMenuItem(
-                        value: 'pin',
+                        value: 'save',
                         child: Text(
-                          post['is_pinned'] == true
-                              ? 'Unpin from Profile'
-                              : 'Pin to Profile',
+                          post['saved_by_me'] == true
+                              ? 'Unsave Post'
+                              : 'Save Post',
                         ),
                       ),
-                    PopupMenuItem(
-                      value: 'save',
-                      child: Text(
-                        post['saved_by_me'] == true
-                            ? 'Unsave Post'
-                            : 'Save Post',
+                      const PopupMenuItem(
+                        value: 'copy',
+                        child: Text('Copy Link'),
                       ),
-                    ),
-                    const PopupMenuItem(
-                      value: 'copy',
-                      child: Text('Copy Link'),
-                    ),
-                    if (isOwnPost)
-                      PopupMenuItem(
-                        value: 'notifications',
-                        child: Text(
-                          widget.notificationsOff
-                              ? 'Turn On Notifications'
-                              : 'Turn Off Notifications',
+                      if (isOwnPost)
+                        PopupMenuItem(
+                          value: 'notifications',
+                          child: Text(
+                            widget.notificationsOff
+                                ? 'Turn On Notifications'
+                                : 'Turn Off Notifications',
+                          ),
                         ),
+                      if (isOwnPost)
+                        const PopupMenuItem(
+                          value: 'delete',
+                          child: Text('Erase Post'),
+                        )
+                      else ...[
+                        const PopupMenuItem(
+                          value: 'hide',
+                          child: Text('Hide Post'),
+                        ),
+                        const PopupMenuItem(
+                          value: 'report',
+                          child: Text('Report Post'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: 18,
+              right: 76,
+              bottom: 20,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      DengLinkAvatar(
+                        imageUrl: authorPhoto == null
+                            ? null
+                            : _absoluteMediaUrl(widget.baseUrl, authorPhoto),
+                        fallbackText: authorName,
+                        radius: 15,
                       ),
-                    if (isOwnPost)
-                      const PopupMenuItem(
-                        value: 'delete',
-                        child: Text('Erase Post'),
-                      )
-                    else ...[
-                      const PopupMenuItem(
-                        value: 'hide',
-                        child: Text('Hide Post'),
-                      ),
-                      const PopupMenuItem(
-                        value: 'report',
-                        child: Text('Report Post'),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          authorName,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                            shadows: [
+                              Shadow(blurRadius: 6, color: Colors.black87),
+                            ],
+                          ),
+                        ),
                       ),
                     ],
-                  ],
-                ),
-              ),
-            ),
-          ),
-          Positioned(
-            left: 18,
-            right: 76,
-            bottom: 20,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    DengLinkAvatar(
-                      imageUrl: authorPhoto == null
-                          ? null
-                          : _absoluteMediaUrl(widget.baseUrl, authorPhoto),
-                      fallbackText: authorName,
-                      radius: 15,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        authorName,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 17,
-                          fontWeight: FontWeight.w700,
-                        ),
+                  ),
+                  if ((post['content'] as String?)?.isNotEmpty == true) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      post['content'] as String,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        shadows: [Shadow(blurRadius: 6, color: Colors.black87)],
                       ),
                     ),
                   ],
-                ),
-                if ((post['content'] as String?)?.isNotEmpty == true) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    post['content'] as String,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white),
+                  if (post['reactions'] is Map &&
+                      (post['reactions'] as Map).isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      (post['reactions'] as Map).entries
+                          .map((entry) => '${entry.key}: ${entry.value}')
+                          .join('  ·  '),
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        shadows: [Shadow(blurRadius: 6, color: Colors.black87)],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            Positioned(
+              right: 12,
+              bottom: 18,
+              child: Column(
+                children: [
+                  _ReelAction(
+                    icon: post['liked_by_me'] == true
+                        ? Icons.favorite_rounded
+                        : Icons.favorite_border_rounded,
+                    label: 'Cheer ${post['likes_count'] ?? 0}',
+                    onTap: widget.onLike,
+                    onLongPress: widget.onLike,
+                  ),
+                  const SizedBox(height: 18),
+                  _ReelAction(
+                    icon: Icons.forum_rounded,
+                    label: 'Reply ${post['comments_count'] ?? 0}',
+                    onTap: widget.onComment,
+                  ),
+                  const SizedBox(height: 18),
+                  _ReelAction(
+                    icon: Icons.campaign_rounded,
+                    label: 'Spread',
+                    onTap: widget.onShare,
+                  ),
+                  const SizedBox(height: 18),
+                  _ReelAction(
+                    icon: _isMuted
+                        ? Icons.volume_off_rounded
+                        : Icons.volume_up_rounded,
+                    label: _isMuted ? 'Unmute' : 'Mute',
+                    onTap: () => unawaited(_toggleMute()),
                   ),
                 ],
-                if (post['reactions'] is Map &&
-                    (post['reactions'] as Map).isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    (post['reactions'] as Map).entries
-                        .map((entry) => '${entry.key}: ${entry.value}')
-                        .join('  ·  '),
-                    style: const TextStyle(color: Colors.white70),
-                  ),
-                ],
-              ],
+              ),
             ),
-          ),
-          Positioned(
-            right: 12,
-            bottom: 18,
-            child: Column(
-              children: [
-                _ReelAction(
-                  icon: post['liked_by_me'] == true
-                      ? Icons.favorite_rounded
-                      : Icons.favorite_border_rounded,
-                  label: 'Cheer ${post['likes_count'] ?? 0}',
-                  onTap: widget.onLike,
-                  onLongPress: widget.onLike,
-                ),
-                const SizedBox(height: 18),
-                _ReelAction(
-                  icon: Icons.forum_rounded,
-                  label: 'Reply ${post['comments_count'] ?? 0}',
-                  onTap: widget.onComment,
-                ),
-                const SizedBox(height: 18),
-                _ReelAction(
-                  icon: Icons.campaign_rounded,
-                  label: 'Spread',
-                  onTap: widget.onShare,
-                ),
-                const SizedBox(height: 18),
-                _ReelAction(
-                  icon: _isMuted
-                      ? Icons.volume_off_rounded
-                      : Icons.volume_up_rounded,
-                  label: _isMuted ? 'Unmute' : 'Mute',
-                  onTap: () => unawaited(_toggleMute()),
-                ),
-              ],
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -5649,9 +5809,18 @@ class _ReelAction extends StatelessWidget {
         icon: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon),
+            Icon(
+              icon,
+              shadows: const [Shadow(blurRadius: 6, color: Colors.black87)],
+            ),
             const SizedBox(height: 3),
-            Text(label, style: const TextStyle(fontSize: 11)),
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 11,
+                shadows: [Shadow(blurRadius: 6, color: Colors.black87)],
+              ),
+            ),
           ],
         ),
       ),

@@ -5621,20 +5621,12 @@ def get_admin_users(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
-    require_admin(connection, user_id)
     query = """
         SELECT id, full_name, phone_or_email,
                (is_verified AND (verification_expires_at IS NULL
                                  OR verification_expires_at > NOW())) AS is_verified,
                verification_expires_at, is_suspended,
-               is_admin, is_founder, role, created_at,
-               (SELECT COUNT(*) FROM deng_link_sessions s
-                WHERE s.user_id = users.id AND s.revoked_at IS NULL
-                  AND s.created_at > DATE_SUB(NOW(), INTERVAL 24 HOUR))
-                   AS active_sessions,
-               (SELECT COUNT(*) FROM deng_link_security_alerts a
-                WHERE a.user_id = users.id)
-                   AS security_alerts_count
+               is_admin, is_founder, role, created_at
         FROM users
         WHERE 1 = 1
     """
@@ -5645,18 +5637,66 @@ def get_admin_users(
         parameters.extend((pattern, pattern))
     query += " ORDER BY created_at DESC, id DESC LIMIT %s"
     parameters.append(limit)
-    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
-        cursor.execute(query, parameters)
-        users = cursor.fetchall()
+    try:
+        require_admin(connection, user_id)
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(query, parameters)
+            users = cursor.fetchall()
+            user_ids = [int(account["id"]) for account in users]
+            active_sessions: dict[int, int] = {}
+            security_alerts: dict[int, int] = {}
+            if user_ids:
+                placeholders = ", ".join(["%s"] * len(user_ids))
+                cursor.execute(
+                    f"""
+                    SELECT user_id, COUNT(*) AS active_sessions
+                    FROM deng_link_sessions
+                    WHERE user_id IN ({placeholders})
+                      AND revoked_at IS NULL
+                      AND created_at > DATE_SUB(NOW(), INTERVAL 24 HOUR)
+                    GROUP BY user_id
+                    """,
+                    user_ids,
+                )
+                active_sessions = {
+                    int(row["user_id"]): int(row["active_sessions"])
+                    for row in cursor.fetchall()
+                }
+                cursor.execute(
+                    f"""
+                    SELECT user_id, COUNT(*) AS security_alerts_count
+                    FROM deng_link_security_alerts
+                    WHERE user_id IN ({placeholders})
+                    GROUP BY user_id
+                    """,
+                    user_ids,
+                )
+                security_alerts = {
+                    int(row["user_id"]): int(row["security_alerts_count"])
+                    for row in cursor.fetchall()
+                }
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to load admin user management list")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load admin users. Please retry.",
+        ) from exc
     for account in users:
         account["is_verified"] = bool(account["is_verified"])
         account["is_suspended"] = bool(account["is_suspended"])
         account["is_admin"] = bool(account["is_admin"])
         account["is_founder"] = bool(account["is_founder"])
         account["role"] = str(account.get("role") or "member")
-        account["active_sessions"] = int(account["active_sessions"])
-        account["security_alerts_count"] = int(account["security_alerts_count"])
-        account["created_at"] = account["created_at"].isoformat()
+        account_id = int(account["id"])
+        account["active_sessions"] = active_sessions.get(account_id, 0)
+        account["security_alerts_count"] = security_alerts.get(account_id, 0)
+        created_at = account.get("created_at")
+        account["created_at"] = (
+            created_at.isoformat()
+            if hasattr(created_at, "isoformat")
+            else created_at
+        )
     return {"users": users}
 
 

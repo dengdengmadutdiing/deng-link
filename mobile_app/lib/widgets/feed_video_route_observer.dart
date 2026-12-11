@@ -1,0 +1,34 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:video_player/video_player.dart';
+
+final RouteObserver<ModalRoute<dynamic>> feedVideoRouteObserver =
+    RouteObserver<ModalRoute<dynamic>>();
+
+class FeedVideoPlayback {
+  static final Set<VideoPlayerController> _controllers = {};
+
+  static void register(VideoPlayerController controller) {
+    _controllers.add(controller);
+  }
+
+  static void unregister(VideoPlayerController controller) {
+    _controllers.remove(controller);
+  }
+
+  static void pauseAll() {
+    for (final controller in _controllers.toList()) {
+      unawaited(pause(controller));
+    }
+  }
+
+  static Future<void> pause(VideoPlayerController controller) async {
+    if (!controller.value.isInitialized || !controller.value.isPlaying) return;
+    try {
+      await controller.pause();
+    } on Object catch (error) {
+      debugPrint('Could not pause feed video: $error');
+    }
+  }
+}

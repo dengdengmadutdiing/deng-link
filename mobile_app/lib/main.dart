@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
 import 'app_version.dart';
 import 'services/api_service.dart';
@@ -9,9 +10,13 @@ import 'screens/auth_screen.dart';
 import 'screens/home_screen.dart';
 import 'l10n/deng_link_strings.dart';
 import 'widgets/responsive_app_frame.dart';
+import 'widgets/feed_video_route_observer.dart';
 import 'utils/apk_download_visibility.dart';
 
 void main() {
+  VisibilityDetectorController.instance.updateInterval = const Duration(
+    milliseconds: 100,
+  );
   runApp(const DengLinkApp());
 }
 
@@ -476,6 +481,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return MaterialApp(
       navigatorKey: _navigatorKey,
+      navigatorObservers: [feedVideoRouteObserver],
       title: 'Deng Link',
       debugShowCheckedModeBanner: false,
       scaffoldMessengerKey: _messengerKey,

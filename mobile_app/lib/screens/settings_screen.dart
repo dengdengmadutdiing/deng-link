@@ -3602,6 +3602,7 @@ class _VerificationSubscriptionAdminScreenState
             helperText: 'Eligibility counts accepted friend connections.',
           ),
         ),
+        const SizedBox(height: 12),
         TextField(
           controller: _linksController,
           minLines: 5,

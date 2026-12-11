@@ -2,6 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
+import 'package:visibility_detector/visibility_detector.dart';
+
+import 'feed_video_route_observer.dart';
 
 class InteractiveVideoPlayer extends StatefulWidget {
   const InteractiveVideoPlayer({
@@ -14,13 +17,31 @@ class InteractiveVideoPlayer extends StatefulWidget {
   final double height;
 
   @override
-  State<InteractiveVideoPlayer> createState() =>
-      _InteractiveVideoPlayerState();
+  State<InteractiveVideoPlayer> createState() => _InteractiveVideoPlayerState();
 }
 
-class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer> {
+class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
+    with RouteAware {
   VideoPlayerController? _controller;
   String? _error;
+  final Key _visibilityKey = UniqueKey();
+  ModalRoute<dynamic>? _route;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of<dynamic>(context);
+    if (route == _route) return;
+    if (_route != null) feedVideoRouteObserver.unsubscribe(this);
+    _route = route;
+    if (route != null) feedVideoRouteObserver.subscribe(this, route);
+  }
+
+  @override
+  void didPushNext() {
+    final controller = _controller;
+    if (controller != null) unawaited(FeedVideoPlayback.pause(controller));
+  }
 
   @override
   void initState() {
@@ -35,7 +56,10 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer> {
       final previous = _controller;
       _controller = null;
       _error = null;
-      if (previous != null) unawaited(previous.dispose());
+      if (previous != null) {
+        FeedVideoPlayback.unregister(previous);
+        unawaited(previous.dispose());
+      }
       _initialize();
     }
   }
@@ -43,6 +67,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer> {
   Future<void> _initialize() async {
     final controller = VideoPlayerController.networkUrl(Uri.parse(widget.url));
     _controller = controller;
+    FeedVideoPlayback.register(controller);
     try {
       await controller.initialize();
       if (mounted && identical(controller, _controller)) setState(() {});
@@ -93,10 +118,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer> {
           body: Center(
             child: AspectRatio(
               aspectRatio: controller.value.aspectRatio,
-              child: _buildControls(
-                controller,
-                fullscreen: true,
-              ),
+              child: _buildControls(controller, fullscreen: true),
             ),
           ),
         ),
@@ -106,15 +128,20 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer> {
 
   @override
   void dispose() {
+    feedVideoRouteObserver.unsubscribe(this);
     final controller = _controller;
-    if (controller != null) unawaited(controller.dispose());
+    if (controller != null) {
+      FeedVideoPlayback.unregister(controller);
+      unawaited(controller.dispose());
+    }
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    late final Widget content;
     if (_error != null) {
-      return Container(
+      content = Container(
         height: widget.height,
         color: Colors.black87,
         alignment: Alignment.center,
@@ -125,23 +152,37 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer> {
           style: const TextStyle(color: Colors.white),
         ),
       );
+    } else {
+      final controller = _controller;
+      if (controller == null || !controller.value.isInitialized) {
+        content = Container(
+          height: widget.height,
+          color: Colors.black87,
+          alignment: Alignment.center,
+          child: const CircularProgressIndicator(color: Colors.white),
+        );
+      } else {
+        content = ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: SizedBox(
+            height: widget.height,
+            width: double.infinity,
+            child: _buildControls(controller),
+          ),
+        );
+      }
     }
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) {
-      return Container(
-        height: widget.height,
-        color: Colors.black87,
-        alignment: Alignment.center,
-        child: const CircularProgressIndicator(color: Colors.white),
-      );
-    }
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(12),
-      child: SizedBox(
-        height: widget.height,
-        width: double.infinity,
-        child: _buildControls(controller),
-      ),
+    return VisibilityDetector(
+      key: _visibilityKey,
+      onVisibilityChanged: (visibility) {
+        if (visibility.visibleFraction < 0.5) {
+          final controller = _controller;
+          if (controller != null) {
+            unawaited(FeedVideoPlayback.pause(controller));
+          }
+        }
+      },
+      child: content,
     );
   }
 
@@ -205,7 +246,9 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer> {
                       ),
                     ),
                     IconButton(
-                      tooltip: value.volume == 0 ? 'Unmute video' : 'Mute video',
+                      tooltip: value.volume == 0
+                          ? 'Unmute video'
+                          : 'Mute video',
                       onPressed: () => unawaited(_toggleMute(controller)),
                       color: Colors.white,
                       icon: Icon(

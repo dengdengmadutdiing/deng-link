@@ -163,7 +163,7 @@ class _CallScreenState extends State<CallScreen> {
       }
 
       final connection = await createPeerConnection({
-        'iceServers': await widget.api.getRtcIceServers(),
+        'iceServers': await widget.api.getCallIceServers(),
         'sdpSemantics': 'unified-plan',
       });
       if (!mounted || _ended) {
@@ -549,6 +549,7 @@ class _CallScreenState extends State<CallScreen> {
 
     if (_callStatus == 'calling') return 'Calling...';
     if (_callStatus == 'ringing') return 'Ringing...';
+    if (_callStatus == 'answered') return 'Connecting...';
     return widget.isIncoming ? 'Connecting...' : 'Calling...';
   }
 
@@ -730,13 +731,6 @@ class _CallScreenState extends State<CallScreen> {
                               : Colors.white.withValues(alpha: 0.76),
                         ),
                       ),
-                      if (!_connected &&
-                          !_ended &&
-                          _error == null &&
-                          _terminalStatus == null) ...[
-                        const SizedBox(height: 12),
-                        const CircularProgressIndicator(color: Colors.white),
-                      ],
                       if (_error != null && _terminalStatus == null) ...[
                         const SizedBox(height: 16),
                         Padding(
@@ -784,10 +778,8 @@ class _CallScreenState extends State<CallScreen> {
                             (defaultTargetPlatform == TargetPlatform.android ||
                                 defaultTargetPlatform == TargetPlatform.iOS))
                           _CallControl(
-                            icon: _speaker
-                                ? Icons.volume_up
-                                : Icons.hearing_outlined,
-                            label: _speaker ? 'Speaker On' : 'Earpiece',
+                            icon: Icons.volume_up,
+                            label: _speaker ? 'Speaker On' : 'Speaker',
                             selected: _speaker,
                             onTap: _toggleSpeaker,
                           ),
