@@ -159,26 +159,21 @@ class ApiService {
   }
 
   Future<void> clearStoredSession() async {
+    final userId = _cachedUserProfile?['id'];
+    _clearSessionMemory();
+    await Future.wait([_closeWebSocket(), _removePersistedSession(userId)]);
+  }
+
+  void _clearSessionMemory() {
     _shouldReconnect = false;
     _socketUserId = null;
     _incomingCallPollingTimer?.cancel();
     _incomingCallPollingTimer = null;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
     _deliveredIncomingCallIds.clear();
     _pendingIncomingCallEvents.clear();
     _conversationPrefetchRequest = null;
-    await _closeWebSocket();
-    final preferences = await SharedPreferences.getInstance();
-    await preferences.remove(_authTokenPreferenceKey);
-    await preferences.remove(_userProfilePreferenceKey);
-    await preferences.remove(_conversationPreferenceName);
-    final userId = _cachedUserProfile?['id'];
-    if (userId != null) {
-      for (final key in preferences.getKeys().where(
-        (key) => key.startsWith('$_messagePreferencePrefix${userId}_'),
-      )) {
-        await preferences.remove(key);
-      }
-    }
     _cachedConversations = [];
     _cachedMessages.clear();
     _cachedFeeds.clear();
@@ -188,6 +183,30 @@ class ApiService {
     _hasCachedConversations = false;
     _token = null;
     _cachedUserProfile = null;
+  }
+
+  Future<void> _removePersistedSession(Object? userId) async {
+    final preferences = await SharedPreferences.getInstance();
+    final removals = <Future<bool>>[
+      preferences.remove(_authTokenPreferenceKey),
+      preferences.remove(_userProfilePreferenceKey),
+      preferences.remove(_conversationPreferenceName),
+    ];
+    if (userId != null) {
+      final accountPrefixes = [
+        '$_messagePreferencePrefix${userId}_',
+        '$_feedPreferencePrefix$userId-',
+        '$_friendsPreferencePrefix$userId',
+        '$_notificationsPreferencePrefix$userId',
+        '$_profilePreferencePrefix$userId',
+      ];
+      for (final key in preferences.getKeys()) {
+        if (accountPrefixes.any((prefix) => key.startsWith(prefix))) {
+          removals.add(preferences.remove(key));
+        }
+      }
+    }
+    await Future.wait(removals);
   }
 
   String resolveUrl(String path) {
@@ -1981,6 +2000,69 @@ class ApiService {
     return duration;
   }
 
+  Future<Map<String, dynamic>> getChatSettings(int otherUserId) async {
+    final response = await _client.get(
+      Uri.parse('$baseUrl/messages/$otherUserId/settings'),
+      headers: _authorizedHeaders(),
+    );
+    final result = _mapFromResponse(response);
+    if (result['settings'] is! Map<String, dynamic> ||
+        result['has_chat_lock'] is! bool) {
+      throw const ApiException('The server returned invalid chat settings.');
+    }
+    return result;
+  }
+
+  Future<Map<String, dynamic>> updateChatSettings(
+    int otherUserId,
+    Map<String, dynamic> settings,
+  ) async {
+    final response = await _client.put(
+      Uri.parse('$baseUrl/messages/$otherUserId/settings'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode(settings),
+    );
+    final result = _mapFromResponse(response);
+    if (result['settings'] is! Map<String, dynamic>) {
+      throw const ApiException('The server returned invalid chat settings.');
+    }
+    return result['settings'] as Map<String, dynamic>;
+  }
+
+  Future<void> setChatLock(int otherUserId, String passcode) async {
+    final response = await _client.put(
+      Uri.parse('$baseUrl/messages/$otherUserId/lock'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'passcode': passcode}),
+    );
+    _decodeResponse(response);
+  }
+
+  Future<void> verifyChatLock(int otherUserId, String passcode) async {
+    final response = await _client.post(
+      Uri.parse('$baseUrl/messages/$otherUserId/unlock'),
+      headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'passcode': passcode}),
+    );
+    _decodeResponse(response);
+  }
+
+  Future<void> removeChatLock(int otherUserId) async {
+    final response = await _client.delete(
+      Uri.parse('$baseUrl/messages/$otherUserId/lock'),
+      headers: _authorizedHeaders(),
+    );
+    _decodeResponse(response);
+  }
+
+  Future<void> deleteConversation(int otherUserId) async {
+    final response = await _client.delete(
+      Uri.parse('$baseUrl/messages/$otherUserId/conversation'),
+      headers: _authorizedHeaders(),
+    );
+    _decodeResponse(response);
+  }
+
   Future<Map<String, dynamic>> deleteMessage(
     int messageId, {
     String action = 'unsend',
@@ -1995,6 +2077,24 @@ class ApiService {
         headers: _authorizedHeaders(),
       ),
     );
+  }
+
+  Future<Uint8List> downloadMediaBytes(String mediaUrl) async {
+    final parsed = Uri.parse(mediaUrl);
+    final uri = parsed.hasScheme
+        ? parsed
+        : Uri.parse(baseUrl).resolve(mediaUrl);
+    final response = await _client.get(uri);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        'Could not download the chat photo (HTTP ${response.statusCode}).',
+        statusCode: response.statusCode,
+      );
+    }
+    if (response.bodyBytes.isEmpty) {
+      throw const ApiException('The chat photo is empty.');
+    }
+    return response.bodyBytes;
   }
 
   Future<List<Map<String, dynamic>>> getAdminVerificationRequests() async {
@@ -2141,10 +2241,17 @@ class ApiService {
 
   Future<Map<String, dynamic>> sendMediaMessage(
     int toUserId, {
-    required Uint8List bytes,
     required String fileName,
+    required int fileSize,
+    Uint8List? bytes,
+    Stream<List<int>>? mediaStream,
     String? content,
   }) async {
+    if ((bytes == null) == (mediaStream == null) || fileSize <= 0) {
+      throw const ApiException(
+        'The selected attachment could not be uploaded.',
+      );
+    }
     final request =
         http.MultipartRequest('POST', Uri.parse('$baseUrl/messages/media'))
           ..headers.addAll(_authorizedHeaders())
@@ -2152,13 +2259,22 @@ class ApiService {
     if (content != null && content.trim().isNotEmpty) {
       request.fields['content'] = content.trim();
     }
+    final mediaType = _attachmentContentType(fileName);
     request.files.add(
-      http.MultipartFile.fromBytes(
-        'media',
-        bytes,
-        filename: fileName,
-        contentType: _attachmentContentType(fileName),
-      ),
+      bytes != null
+          ? http.MultipartFile.fromBytes(
+              'media',
+              bytes,
+              filename: fileName,
+              contentType: mediaType,
+            )
+          : http.MultipartFile(
+              'media',
+              mediaStream!,
+              fileSize,
+              filename: fileName,
+              contentType: mediaType,
+            ),
     );
     final streamedResponse = await _client.send(request);
     return _mapFromResponse(await http.Response.fromStream(streamedResponse));
@@ -2183,6 +2299,18 @@ class ApiService {
         return MediaType('video', 'quicktime');
       case 'webm':
         return MediaType('video', 'webm');
+      case 'aac':
+        return MediaType('audio', 'aac');
+      case 'm4a':
+        return MediaType('audio', 'mp4');
+      case 'mp3':
+        return MediaType('audio', 'mpeg');
+      case 'ogg':
+        return MediaType('audio', 'ogg');
+      case 'opus':
+        return MediaType('audio', 'opus');
+      case 'wav':
+        return MediaType('audio', 'wav');
       case 'pdf':
         return MediaType('application', 'pdf');
       case 'txt':
@@ -2191,6 +2319,20 @@ class ApiService {
         return MediaType('text', 'csv');
       case 'zip':
         return MediaType('application', 'zip');
+      case 'doc':
+        return MediaType('application', 'msword');
+      case 'docx':
+        return MediaType(
+          'application',
+          'vnd.openxmlformats-officedocument.wordprocessingml.document',
+        );
+      case 'xls':
+        return MediaType('application', 'vnd.ms-excel');
+      case 'xlsx':
+        return MediaType(
+          'application',
+          'vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        );
       default:
         return MediaType('application', 'octet-stream');
     }
@@ -2463,7 +2605,9 @@ class ApiService {
     required double usdPrice,
     required double sspPrice,
     required int founderSharePercent,
+    required int minimumConnections,
     required Map<String, String> checkoutLinks,
+    required Map<String, String> paymentInstructions,
   }) async {
     return _mapFromResponse(
       await _client.put(
@@ -2473,8 +2617,25 @@ class ApiService {
           'usd_price': usdPrice,
           'ssp_price': sspPrice,
           'founder_share_percent': founderSharePercent,
+          'minimum_connections': minimumConnections,
           'checkout_links': checkoutLinks,
+          'payment_instructions': paymentInstructions,
         }),
+      ),
+    );
+  }
+
+  Future<Map<String, dynamic>> sendVerificationPaymentDetails({
+    required int requestId,
+    required String provider,
+  }) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse(
+          '$baseUrl/admin/verification-requests/$requestId/payment-instructions',
+        ),
+        headers: {..._authorizedHeaders(), 'Content-Type': 'application/json'},
+        body: jsonEncode({'provider': provider}),
       ),
     );
   }
@@ -3007,25 +3168,34 @@ class ApiService {
 
   Future<void> logOut() async {
     final token = _token;
-    if (token != null) {
-      try {
-        await _client.post(
-          Uri.parse('$baseUrl/me/offline'),
-          headers: {'Authorization': 'Bearer $token'},
-        );
-      } on Object catch (error) {
-        debugPrint('Server offline update failed during logout: $error');
-      }
-      try {
-        await _client.post(
-          Uri.parse('$baseUrl/me/logout'),
-          headers: {'Authorization': 'Bearer $token'},
-        );
-      } on Object catch (error) {
-        debugPrint('Server logout failed: $error');
-      }
+    final userId = _cachedUserProfile?['id'];
+    _clearSessionMemory();
+    unawaited(_finishLogout(token, userId));
+  }
+
+  Future<void> _finishLogout(String? token, Object? userId) async {
+    try {
+      await Future.wait([_closeWebSocket(), _removePersistedSession(userId)]);
+    } on Object catch (error) {
+      debugPrint('Local session cleanup failed during logout: $error');
     }
-    await clearStoredSession();
+    if (token == null) return;
+    try {
+      await _client.post(
+        Uri.parse('$baseUrl/me/offline'),
+        headers: {'Authorization': 'Bearer $token'},
+      );
+    } on Object catch (error) {
+      debugPrint('Server offline update failed during logout: $error');
+    }
+    try {
+      await _client.post(
+        Uri.parse('$baseUrl/me/logout'),
+        headers: {'Authorization': 'Bearer $token'},
+      );
+    } on Object catch (error) {
+      debugPrint('Server logout failed: $error');
+    }
   }
 
   void sendSocketEvent(Map<String, dynamic> event) {

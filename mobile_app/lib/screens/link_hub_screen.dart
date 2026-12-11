@@ -437,6 +437,7 @@ class _SavedLinkCard extends StatelessWidget {
                   height: 190,
                   width: double.infinity,
                   fit: BoxFit.cover,
+                  filterQuality: FilterQuality.high,
                   errorBuilder: (context, error, stackTrace) => Container(
                     height: 120,
                     color: Theme.of(context)

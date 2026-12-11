@@ -7,12 +7,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
-import io.flutter.embedding.android.FlutterActivity
+import android.view.WindowManager
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
     private val updaterChannel = "deng_link/apk_updater"
+    private val chatPrivacyChannel = "deng_link/chat_privacy"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -28,6 +30,24 @@ class MainActivity : FlutterActivity() {
                     return@setMethodCallHandler
                 }
                 downloadAndInstall(url, result)
+            }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, chatPrivacyChannel)
+            .setMethodCallHandler { call, result ->
+                if (call.method != "setEnabled") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val enabled = call.arguments as? Boolean
+                if (enabled == null) {
+                    result.error("invalid_argument", "Expected a Boolean value.", null)
+                    return@setMethodCallHandler
+                }
+                if (enabled) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+                result.success(null)
             }
     }
 

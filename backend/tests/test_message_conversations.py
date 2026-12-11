@@ -1028,11 +1028,14 @@ def test_message_media_accepts_allowlisted_documents():
         filename="report.pdf",
     )
 
-    media_kind, content_type, content = main._validate_message_media(upload)
+    media_kind, content_type, content, media_size = main._validate_message_media(
+        upload
+    )
 
     assert media_kind == "file"
     assert content_type == "application/pdf"
-    assert content == b"document"
+    assert content is None
+    assert media_size == len(b"document")
 
 
 def test_registered_users_can_exchange_and_read_messages(api_client):
@@ -1226,3 +1229,114 @@ def test_http_call_signal_is_saved_and_broadcast(monkeypatch):
     assert broadcasts[0][0]["signal_id"] == 17
     assert broadcasts[0][0]["sdp"] == "offer-sdp"
     assert broadcasts[0][1] == 2
+
+
+def test_notifications_exclude_chat_messages_and_count_only_visible_events():
+    class Cursor:
+        def __init__(self):
+            self.queries = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters):
+            self.queries.append((query, parameters))
+
+        def fetchall(self):
+            return [
+                {
+                    "id": 1,
+                    "actor_id": 2,
+                    "event_type": "post_like",
+                    "created_at": None,
+                    "read_at": None,
+                }
+            ]
+
+        def fetchone(self):
+            return {"unread_count": 1}
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+    connection = Connection()
+
+    result = main.get_notifications(user_id=1, connection=connection)
+
+    assert [item["event_type"] for item in result["notifications"]] == ["post_like"]
+    assert result["unread_count"] == 1
+    assert len(connection.fake_cursor.queries) == 2
+    assert all(
+        "event_type IN" in query for query, _ in connection.fake_cursor.queries
+    )
+    assert all("'message'" not in query for query, _ in connection.fake_cursor.queries)
+
+
+def test_disabling_chat_read_receipts_skips_read_updates(monkeypatch):
+    monkeypatch.setattr(main, "_require_message_user", lambda *_: None)
+    monkeypatch.setattr(
+        main,
+        "_chat_preferences",
+        lambda *_: ({"read_receipts": False}, False),
+    )
+
+    result = asyncio.run(
+        main.mark_messages_read(
+            other_id=2,
+            user_id=1,
+            connection=object(),
+        )
+    )
+
+    assert result == {"updated_count": 0, "read_receipts_enabled": False}
+
+
+def test_restricting_chat_disables_read_receipts_and_typing(monkeypatch):
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, query, parameters):
+            self.query = query
+            self.parameters = parameters
+
+    class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+            self.commits = 0
+
+        def cursor(self, *_):
+            return self.fake_cursor
+
+        def commit(self):
+            self.commits += 1
+
+    monkeypatch.setattr(main, "_require_friendship", lambda *_: None)
+    monkeypatch.setattr(
+        main,
+        "_chat_preferences",
+        lambda *_: (dict(main.CHAT_SETTINGS_DEFAULTS), False),
+    )
+    connection = Connection()
+
+    result = main.update_chat_settings(
+        other_id=2,
+        payload=main.ChatSettingsUpdateRequest(restricted=True),
+        user_id=1,
+        connection=connection,
+    )
+
+    assert result["settings"]["restricted"] is True
+    assert result["settings"]["read_receipts"] is False
+    assert result["settings"]["typing_indicator"] is False
+    assert connection.commits == 1

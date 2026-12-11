@@ -114,9 +114,11 @@ FOUNDER_BOOTSTRAP_SECRET = os.getenv("FOUNDER_BOOTSTRAP_SECRET")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_PROFILE_IMAGE_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_POST_MEDIA_BYTES = 250 * 1024 * 1024
-MAX_MESSAGE_MEDIA_BYTES = 50 * 1024 * 1024
+MAX_MESSAGE_MEDIA_BYTES = 100 * 1024 * 1024
+MAX_MESSAGE_VIDEO_BYTES = 50 * 1024 * 1024
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm"}
+ALLOWED_AUDIO_EXTENSIONS = {".aac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"}
 ALLOWED_MESSAGE_FILE_EXTENSIONS = {
     ".csv",
     ".doc",
@@ -128,6 +130,14 @@ ALLOWED_MESSAGE_FILE_EXTENSIONS = {
     ".xls",
     ".xlsx",
     ".zip",
+}
+MESSAGE_AUDIO_CONTENT_TYPES = {
+    ".aac": "audio/aac",
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".wav": "audio/wav",
 }
 MESSAGE_FILE_CONTENT_TYPES = {
     ".csv": "text/csv",
@@ -326,6 +336,7 @@ def ensure_message_columns(cursor: Any) -> None:
         ("media_url", "VARCHAR(512) NULL"),
         ("message_type", "ENUM('text', 'voice', 'media') NOT NULL DEFAULT 'text'"),
         ("media_type", "VARCHAR(255) NULL"),
+        ("media_size", "BIGINT UNSIGNED NULL"),
         ("call_metadata", "JSON NULL"),
         ("created_at", "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP"),
         ("delivered_at", "DATETIME NULL DEFAULT NULL"),
@@ -770,6 +781,7 @@ def initialize_database() -> None:
                     media_url VARCHAR(512) NULL,
                     message_type ENUM('text', 'voice', 'media') NOT NULL DEFAULT 'text',
                     media_type VARCHAR(255) NULL,
+                    media_size BIGINT UNSIGNED NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     delivered_at DATETIME NULL DEFAULT NULL,
                     read_at DATETIME NULL DEFAULT NULL,
@@ -865,6 +877,20 @@ def initialize_database() -> None:
             )
             cursor.execute(
                 """
+                CREATE TABLE IF NOT EXISTS deng_link_chat_preferences (
+                    user_id BIGINT UNSIGNED NOT NULL,
+                    peer_id BIGINT UNSIGNED NOT NULL,
+                    preferences_json TEXT NOT NULL,
+                    chat_lock_hash VARCHAR(255) NULL,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        ON UPDATE CURRENT_TIMESTAMP,
+                    PRIMARY KEY (user_id, peer_id),
+                    INDEX idx_deng_link_chat_preferences_peer (peer_id, user_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            cursor.execute(
+                """
                 CREATE TABLE IF NOT EXISTS deng_link_post_tags (
                     post_id BIGINT UNSIGNED NOT NULL,
                     tagged_user_id BIGINT UNSIGNED NOT NULL,
@@ -919,21 +945,50 @@ def initialize_database() -> None:
                     ssp_price DECIMAL(18, 2) NOT NULL,
                     founder_share_percent TINYINT UNSIGNED NOT NULL DEFAULT 100,
                     checkout_links TEXT NOT NULL,
+                    minimum_connections INT UNSIGNED NOT NULL DEFAULT 0,
+                    payment_instructions LONGTEXT NULL,
                     updated_by BIGINT UNSIGNED NULL,
                     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                         ON UPDATE CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
+            add_column_if_missing(
+                cursor,
+                "deng_link_verification_subscription_config",
+                "minimum_connections",
+                "INT UNSIGNED NOT NULL DEFAULT 0",
+            )
+            add_column_if_missing(
+                cursor,
+                "deng_link_verification_subscription_config",
+                "payment_instructions",
+                "LONGTEXT NULL",
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deng_link_verification_instruction_messages (
+                    message_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+                    request_id BIGINT UNSIGNED NOT NULL,
+                    admin_id BIGINT UNSIGNED NOT NULL,
+                    user_id BIGINT UNSIGNED NOT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_verification_instruction_pair (user_id, admin_id),
+                    INDEX idx_verification_instruction_request (request_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
             cursor.execute(
                 """
                 INSERT IGNORE INTO deng_link_verification_subscription_config
-                    (id, usd_price, ssp_price, founder_share_percent, checkout_links)
-                VALUES (1, %s, %s, 100, '{}')
+                    (id, usd_price, ssp_price, founder_share_percent,
+                     checkout_links, minimum_connections, payment_instructions)
+                VALUES (1, %s, %s, 100, '{}', %s, '{}')
                 """,
                 (
                     os.getenv("VERIFICATION_PRICE_USD", "12.00"),
                     os.getenv("VERIFICATION_PRICE_SSP", "180000.00"),
+                    os.getenv("VERIFICATION_MIN_CONNECTIONS", "0"),
                 ),
             )
             cursor.execute(
@@ -1876,7 +1931,13 @@ class VerificationSubscriptionConfigRequest(BaseModel):
     usd_price: Decimal = Field(gt=0, le=9999999999999999)
     ssp_price: Decimal = Field(gt=0, le=9999999999999999)
     founder_share_percent: int = Field(default=100, ge=0, le=100)
+    minimum_connections: int = Field(default=0, ge=0, le=1_000_000)
     checkout_links: dict[str, str] = Field(default_factory=dict, max_length=20)
+    payment_instructions: dict[str, str] = Field(default_factory=dict, max_length=20)
+
+
+class VerificationPaymentInstructionsRequest(BaseModel):
+    provider: str = Field(min_length=2, max_length=80)
 
 
 class VerificationPaymentRequest(BaseModel):
@@ -1930,6 +1991,20 @@ class AdminAccountStatusRequest(BaseModel):
 
 class ConversationTimerRequest(BaseModel):
     duration_seconds: int | None = Field(default=None, ge=30, le=604800)
+
+
+class ChatSettingsUpdateRequest(BaseModel):
+    read_receipts: bool | None = None
+    typing_indicator: bool | None = None
+    pin_messages: bool | None = None
+    auto_save_photos: bool | None = None
+    restricted: bool | None = None
+    biometric_unlock: bool | None = None
+    pinned_message_ids: list[int] | None = Field(default=None, max_length=100)
+
+
+class ChatLockRequest(BaseModel):
+    passcode: str = Field(min_length=4, max_length=72)
 
 
 class ContentReportRequest(BaseModel):
@@ -4799,6 +4874,17 @@ def request_verification(
                 )
             if user["is_verified"]:
                 return {"status": "approved", "is_verified": True}
+            eligibility = _verification_eligibility(connection, user_id)
+            if not eligibility["eligible"]:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Verification requires "
+                        f"{eligibility['minimum_connections']} accepted "
+                        f"connections; you currently have "
+                        f"{eligibility['connection_count']}."
+                    ),
+                )
             cursor.execute(
                 """
                 SELECT id FROM deng_link_verification_requests
@@ -4846,7 +4932,8 @@ def _verification_subscription_config(
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT usd_price, ssp_price, founder_share_percent, checkout_links
+            SELECT usd_price, ssp_price, founder_share_percent, checkout_links,
+                   minimum_connections, payment_instructions
             FROM deng_link_verification_subscription_config WHERE id = 1
             """
         )
@@ -4858,26 +4945,100 @@ def _verification_subscription_config(
         )
     try:
         checkout_links = json.loads(config["checkout_links"])
+        payment_instructions = json.loads(config["payment_instructions"] or "{}")
     except (TypeError, json.JSONDecodeError) as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Verification checkout configuration is invalid",
+            detail="Verification payment configuration is invalid",
         ) from exc
+    if not isinstance(checkout_links, dict) or not isinstance(
+        payment_instructions, dict
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Verification payment configuration is invalid",
+        )
     return {
         "usd_price": float(config["usd_price"]),
         "ssp_price": float(config["ssp_price"]),
         "founder_share_percent": int(config["founder_share_percent"]),
+        "minimum_connections": int(config["minimum_connections"] or 0),
         "checkout_links": checkout_links,
+        "payment_instructions": payment_instructions,
         "providers": list(VERIFICATION_PAYMENT_PROVIDERS),
     }
 
 
+def _verification_connection_count(
+    connection: pymysql.Connection,
+    user_id: int,
+) -> int:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT COUNT(*) FROM deng_link_friendships
+            WHERE status = 'accepted'
+              AND (requester_id = %s OR addressee_id = %s)
+            """,
+            (user_id, user_id),
+        )
+        return int(cursor.fetchone()[0])
+
+
+def _verification_eligibility(
+    connection: pymysql.Connection,
+    user_id: int,
+) -> dict[str, Any]:
+    config = _verification_subscription_config(connection)
+    connection_count = _verification_connection_count(connection, user_id)
+    minimum_connections = config["minimum_connections"]
+    return {
+        "connection_count": connection_count,
+        "minimum_connections": minimum_connections,
+        "eligible": connection_count >= minimum_connections,
+    }
+
+
+def _render_verification_instructions(
+    template: str,
+    provider: str,
+    config: dict[str, Any],
+    user_name: str,
+    request_id: int | str,
+) -> str:
+    checkout_links = config["checkout_links"]
+    replacements = {
+        "usd_price": f"{config['usd_price']:.2f}",
+        "ssp_price": f"{config['ssp_price']:,.0f}",
+        "provider": provider,
+        "user_name": user_name,
+        "request_id": str(request_id),
+        "checkout_link": str(checkout_links.get(provider) or ""),
+    }
+    rendered = template
+    for key, value in replacements.items():
+        rendered = rendered.replace("{" + key + "}", value)
+    return rendered.strip()
+
+
 @app.get("/verification/subscription")
 def get_verification_subscription(
-    _: int = Depends(current_user_id),
+    user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
-    return _verification_subscription_config(connection)
+    config = _verification_subscription_config(connection)
+    config["eligibility"] = _verification_eligibility(connection, user_id)
+    config["display_payment_instructions"] = {
+        provider: _render_verification_instructions(
+            instructions,
+            provider,
+            config,
+            "your name",
+            "your request",
+        )
+        for provider, instructions in config["payment_instructions"].items()
+    }
+    return config
 
 
 @app.put("/admin/verification-subscription")
@@ -4897,6 +5058,20 @@ def update_verification_subscription(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Checkout links must use HTTPS and a supported payment provider",
         )
+    if any(
+        provider not in VERIFICATION_PAYMENT_PROVIDERS
+        or len(instructions.strip()) > 5000
+        for provider, instructions in payload.payment_instructions.items()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Payment instructions must use a supported method and fit within 5,000 characters",
+        )
+    payment_instructions = {
+        provider: instructions.strip()
+        for provider, instructions in payload.payment_instructions.items()
+        if instructions.strip()
+    }
     try:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -4904,6 +5079,7 @@ def update_verification_subscription(
                 UPDATE deng_link_verification_subscription_config
                 SET usd_price = %s, ssp_price = %s,
                     founder_share_percent = %s, checkout_links = %s,
+                    minimum_connections = %s, payment_instructions = %s,
                     updated_by = %s
                 WHERE id = 1
                 """,
@@ -4912,6 +5088,8 @@ def update_verification_subscription(
                     payload.ssp_price,
                     payload.founder_share_percent,
                     json.dumps(payload.checkout_links),
+                    payload.minimum_connections,
+                    json.dumps(payment_instructions),
                     user_id,
                 ),
             )
@@ -4947,6 +5125,16 @@ async def submit_verification_payment(
             detail="Enter a payment reference of at least 3 characters",
         )
     config = _verification_subscription_config(connection)
+    eligibility = _verification_eligibility(connection, user_id)
+    if not eligibility["eligible"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Verification payment requires "
+                f"{eligibility['minimum_connections']} accepted connections; "
+                f"you currently have {eligibility['connection_count']}."
+            ),
+        )
     amount = Decimal(
         str(config["usd_price"] if currency == "USD" else config["ssp_price"])
     )
@@ -5007,6 +5195,7 @@ async def submit_verification_payment(
         "provider": provider,
         "reference": reference,
         "checkout_url": config["checkout_links"].get(provider),
+        "eligibility": eligibility,
         "status": "pending",
         "message": "Payment proof submitted for administrator review.",
     }
@@ -5176,11 +5365,18 @@ def get_verification_requests(
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     require_admin(connection, user_id)
+    minimum_connections = _verification_subscription_config(connection)[
+        "minimum_connections"
+    ]
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
             SELECT r.id, r.user_id, u.full_name, u.phone_or_email,
-                   r.reason, r.status, r.created_at
+                   r.reason, r.status, r.created_at,
+                   (SELECT COUNT(*) FROM deng_link_friendships f
+                    WHERE f.status = 'accepted'
+                      AND (f.requester_id = r.user_id
+                           OR f.addressee_id = r.user_id)) AS connection_count
             FROM deng_link_verification_requests r
             JOIN users u ON u.id = r.user_id
             WHERE r.status = %s
@@ -5192,7 +5388,151 @@ def get_verification_requests(
         requests = cursor.fetchall()
     for request in requests:
         request["created_at"] = request["created_at"].isoformat()
-    return {"requests": requests}
+        request["connection_count"] = int(request["connection_count"])
+        request["minimum_connections"] = minimum_connections
+        request["eligible"] = request["connection_count"] >= minimum_connections
+    return {"requests": requests, "minimum_connections": minimum_connections}
+
+
+@app.post("/admin/verification-requests/{request_id}/payment-instructions")
+async def send_verification_payment_instructions(
+    request_id: int,
+    payload: VerificationPaymentInstructionsRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    require_admin(connection, user_id)
+    if payload.provider not in VERIFICATION_PAYMENT_PROVIDERS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Choose a supported verification payment provider",
+        )
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT r.user_id, r.status, u.full_name
+                FROM deng_link_verification_requests r
+                JOIN users u ON u.id = r.user_id
+                WHERE r.id = %s
+                FOR UPDATE
+                """,
+                (request_id,),
+            )
+            request = cursor.fetchone()
+            if request is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Verification request not found",
+                )
+            if request["status"] != "pending":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Payment instructions can only be sent to a pending request",
+                )
+            eligibility = _verification_eligibility(
+                connection,
+                int(request["user_id"]),
+            )
+            if not eligibility["eligible"]:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="The applicant does not meet the configured connection requirement",
+                )
+
+        config = _verification_subscription_config(connection)
+        template = str(config["payment_instructions"].get(payload.provider, "")).strip()
+        if not template and config["checkout_links"].get(payload.provider):
+            template = (
+                "Complete the payment using the secure checkout link: "
+                "{checkout_link}"
+            )
+        if not template:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"No payment instructions are configured for {payload.provider}",
+            )
+        instructions = _render_verification_instructions(
+            template,
+            payload.provider,
+            config,
+            str(request["full_name"]),
+            request_id,
+        )
+        if re.search(r"\{[^{}]+\}", instructions):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Payment template contains an unsupported placeholder",
+            )
+        detail = (
+            "Annual Deng Link Blue Tick payment details\n"
+            f"Fee: ${config['usd_price']:.2f} USD or "
+            f"{config['ssp_price']:,.0f} SSP\n"
+            f"Selected method: {payload.provider}\n"
+            f"{instructions}\n"
+            "After payment, submit your payment reference in Settings > "
+            "Verification."
+        )
+        _require_message_user(connection, user_id, int(request["user_id"]))
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO deng_link_messages
+                    (sender_id, recipient_id, content, message_type)
+                VALUES (%s, %s, %s, 'text')
+                """,
+                (user_id, request["user_id"], detail),
+            )
+            message_id = cursor.lastrowid
+            cursor.execute(
+                """
+                INSERT INTO deng_link_verification_instruction_messages
+                    (message_id, request_id, admin_id, user_id)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (message_id, request_id, user_id, request["user_id"]),
+            )
+            _insert_notification(
+                cursor,
+                int(request["user_id"]),
+                user_id,
+                "verification_payment_details",
+                message_id,
+                detail,
+            )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to send verification payment instructions",
+        ) from exc
+
+    message = _message_record(connection, message_id)
+    if message is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Payment instructions were sent but could not be loaded",
+        )
+    await connection_manager.broadcast(
+        {"type": "message", "message": message},
+        recipient_id={user_id, int(request["user_id"])},
+    )
+    await connection_manager.broadcast(
+        {
+            "type": "notification",
+            "notification": {
+                "event_type": "verification_payment_details",
+                "target_id": message_id,
+                "detail": detail,
+            },
+        },
+        recipient_id=int(request["user_id"]),
+    )
+    return {"message": message, "request_id": request_id}
 
 
 @app.put("/admin/verification-requests/{request_id}")
@@ -6321,6 +6661,59 @@ def _store_uploaded_media(
         return _store_local_media(filename, content)
     finally:
         connection.close()
+
+
+def _store_uploaded_file_stream(
+    filename: str,
+    upload: UploadFile,
+    content_type: str,
+    size: int,
+) -> str:
+    global UPLOAD_DIR
+    bucket = os.getenv("S3_BUCKET")
+    cdn_base = os.getenv("CDN_BASE_URL", "").rstrip("/")
+    if bucket and cdn_base:
+        try:
+            from botocore.exceptions import BotoCoreError, ClientError
+        except ImportError as exc:
+            logger.warning(
+                "Object storage client unavailable; saving attachment locally: %s",
+                exc,
+            )
+        else:
+            try:
+                upload.file.seek(0)
+                _s3_client().upload_fileobj(
+                    upload.file,
+                    bucket,
+                    filename,
+                    ExtraArgs={"ContentType": content_type},
+                )
+                return f"{cdn_base}/{filename}"
+            except (HTTPException, BotoCoreError, ClientError) as exc:
+                logger.warning(
+                    "Object storage upload failed; saving attachment locally: %s",
+                    exc,
+                )
+                upload.file.seek(0)
+
+    try:
+        UPLOAD_DIR = _writable_upload_directory()
+        media_path = (UPLOAD_DIR / filename).resolve()
+        if media_path.parent != UPLOAD_DIR.resolve():
+            raise OSError("Invalid media filename")
+        upload.file.seek(0)
+        with media_path.open("wb") as destination:
+            shutil.copyfileobj(upload.file, destination, length=1024 * 1024)
+        if media_path.stat().st_size != size:
+            media_path.unlink(missing_ok=True)
+            raise OSError("Uploaded attachment was not fully saved")
+    except OSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to store media in a writable local directory",
+        ) from exc
+    return f"/uploads/{filename}"
 
 
 def _store_local_media(filename: str, content: bytes) -> str:
@@ -7492,7 +7885,27 @@ def _validate_post_media(upload: UploadFile) -> tuple[str, str, bytes]:
     return "video", suffix, content
 
 
-def _validate_message_media(upload: UploadFile) -> tuple[str, str, bytes]:
+def _upload_size(upload: UploadFile) -> int:
+    try:
+        upload.file.seek(0, os.SEEK_END)
+        size = upload.file.tell()
+        upload.file.seek(0)
+    except (OSError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unable to read the uploaded attachment",
+        ) from exc
+    if size <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Attachment cannot be empty",
+        )
+    return size
+
+
+def _validate_message_media(
+    upload: UploadFile,
+) -> tuple[str, str, bytes | None, int]:
     suffix = Path(upload.filename or "").suffix.lower()
     if suffix in ALLOWED_IMAGE_EXTENSIONS:
         image_suffix, content = validate_upload(upload)
@@ -7508,43 +7921,59 @@ def _validate_message_media(upload: UploadFile) -> tuple[str, str, bytes]:
             ".webp": "image/webp",
             ".gif": "image/gif",
         }
-        return "image", image_types[image_suffix], content
+        return "image", image_types[image_suffix], content, len(content)
 
     if suffix in ALLOWED_VIDEO_EXTENSIONS:
-        upload.file.seek(0, os.SEEK_END)
-        attachment_size = upload.file.tell()
-        upload.file.seek(0)
-        if attachment_size > MAX_MESSAGE_MEDIA_BYTES:
+        if not (upload.content_type or "").startswith("video/"):
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Unsupported video type",
+            )
+        attachment_size = _upload_size(upload)
+        if attachment_size > MAX_MESSAGE_VIDEO_BYTES:
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail="Attachment exceeds 50 MB",
+                detail="Video attachments cannot exceed 50 MB",
             )
-        media_kind, _, content = _validate_post_media(upload)
         video_types = {
             ".mp4": "video/mp4",
             ".m4v": "video/mp4",
             ".mov": "video/quicktime",
             ".webm": "video/webm",
         }
-        return media_kind, video_types[suffix], content
+        return "video", video_types[suffix], None, attachment_size
+
+    if suffix in ALLOWED_AUDIO_EXTENSIONS:
+        if not (upload.content_type or "").startswith("audio/"):
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Unsupported audio type",
+            )
+        attachment_size = _upload_size(upload)
+        if attachment_size > MAX_MESSAGE_MEDIA_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Audio attachments cannot exceed 100 MB",
+            )
+        return (
+            "audio",
+            MESSAGE_AUDIO_CONTENT_TYPES[suffix],
+            None,
+            attachment_size,
+        )
 
     if suffix not in ALLOWED_MESSAGE_FILE_EXTENSIONS:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Use a supported image, video, or document file",
+            detail="Use a supported image, video, audio, or document file",
         )
-    content = upload.file.read(MAX_MESSAGE_MEDIA_BYTES + 1)
-    if not content:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Attachment cannot be empty",
-        )
-    if len(content) > MAX_MESSAGE_MEDIA_BYTES:
+    attachment_size = _upload_size(upload)
+    if attachment_size > MAX_MESSAGE_MEDIA_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Attachment exceeds 50 MB",
+            detail="Documents cannot exceed 100 MB",
         )
-    return "file", MESSAGE_FILE_CONTENT_TYPES[suffix], content
+    return "file", MESSAGE_FILE_CONTENT_TYPES[suffix], None, attachment_size
 
 
 def _live_comment_records(
@@ -7848,18 +8277,21 @@ async def end_live_broadcast(
                 )
 
             if replay is not None:
-                media_type, suffix, media_content = _validate_post_media(replay)
+                if (
+                    Path(replay.filename or "").suffix.lower()
+                    not in ALLOWED_VIDEO_EXTENSIONS
+                    or not (replay.content_type or "").startswith("video/")
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                        detail="A live replay must be a video",
+                    )
+                media_type, media_url = _store_post_media_upload(replay, user_id)
                 if media_type != "video":
                     raise HTTPException(
                         status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
                         detail="A live replay must be a video",
                     )
-                filename = f"live_{user_id}_{uuid4().hex}{suffix}"
-                media_url = _store_uploaded_media(
-                    filename,
-                    media_content,
-                    replay.content_type or "video/mp4",
-                )
 
             post_content = (content or "").strip()
             if not post_content:
@@ -7977,6 +8409,15 @@ async def create_post(
             )
             post_id = cursor.lastrowid
             newly_tagged = _sync_post_tags(connection, post_id, user_id, tags)
+            for tagged_user_id in newly_tagged:
+                _insert_notification(
+                    cursor,
+                    tagged_user_id,
+                    user_id,
+                    "post_tag",
+                    post_id,
+                    "You were tagged in a post.",
+                )
         connection.commit()
     except HTTPException:
         connection.rollback()
@@ -8429,6 +8870,15 @@ async def update_post(
                 if tags is not None
                 else []
             )
+            for tagged_user_id in newly_tagged:
+                _insert_notification(
+                    cursor,
+                    tagged_user_id,
+                    user_id,
+                    "post_tag",
+                    post_id,
+                    "You were tagged in a post.",
+                )
         connection.commit()
     except HTTPException:
         connection.rollback()
@@ -9722,6 +10172,40 @@ def _require_friendship(
             )
 
 
+def _is_verification_chat(
+    connection: pymysql.Connection,
+    user_id: int,
+    other_id: int,
+) -> bool:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT 1 FROM deng_link_verification_instruction_messages
+            WHERE (user_id = %s AND admin_id = %s)
+               OR (user_id = %s AND admin_id = %s)
+            LIMIT 1
+            """,
+            (user_id, other_id, other_id, user_id),
+        )
+        return cursor.fetchone() is not None
+
+
+def _require_friendship_or_verification_chat(
+    connection: pymysql.Connection,
+    user_id: int,
+    other_id: int,
+) -> None:
+    try:
+        _require_friendship(connection, user_id, other_id)
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_403_FORBIDDEN or not _is_verification_chat(
+            connection,
+            user_id,
+            other_id,
+        ):
+            raise
+
+
 def _require_message_user(
     connection: pymysql.Connection,
     current_user: int,
@@ -9798,7 +10282,7 @@ def _message_record(
             cursor.execute(
                 """
             SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                   m.message_type, m.media_type, m.call_metadata,
+                   m.message_type, m.media_type, m.media_size, m.call_metadata,
                    m.created_at, m.delivered_at, m.read_at,
                    m.expires_at,
                    m.is_deleted_by_user, m.unsent_after_window,
@@ -9826,7 +10310,8 @@ def _message_record(
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
                        CASE WHEN m.media_url IS NULL THEN 'text' ELSE 'media' END
                            AS message_type,
-                       NULL AS media_type, NULL AS call_metadata, m.created_at,
+                       NULL AS media_type, NULL AS media_size,
+                       NULL AS call_metadata, m.created_at,
                        NULL AS delivered_at, NULL AS read_at, NULL AS expires_at,
                        FALSE AS is_deleted_by_user,
                        FALSE AS unsent_after_window,
@@ -9850,6 +10335,55 @@ def _conversation_pair(user_id: int, other_id: int) -> tuple[int, int]:
     return (user_id, other_id) if user_id < other_id else (other_id, user_id)
 
 
+CHAT_SETTINGS_DEFAULTS: dict[str, Any] = {
+    "read_receipts": True,
+    "typing_indicator": True,
+    "pin_messages": True,
+    "auto_save_photos": False,
+    "restricted": False,
+    "biometric_unlock": False,
+    "pinned_message_ids": [],
+}
+
+
+def _chat_preferences(
+    connection: pymysql.Connection,
+    user_id: int,
+    other_id: int,
+) -> tuple[dict[str, Any], bool]:
+    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+        cursor.execute(
+            """
+            SELECT preferences_json, chat_lock_hash
+            FROM deng_link_chat_preferences
+            WHERE user_id = %s AND peer_id = %s
+            """,
+            (user_id, other_id),
+        )
+        row = cursor.fetchone()
+    if row is None:
+        return dict(CHAT_SETTINGS_DEFAULTS), False
+    try:
+        stored = json.loads(row["preferences_json"])
+    except (TypeError, json.JSONDecodeError) as exc:
+        logger.exception("Stored chat preferences are invalid")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Chat settings could not be loaded",
+        ) from exc
+    if not isinstance(stored, dict):
+        logger.error("Stored chat preferences are not a JSON object")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Chat settings could not be loaded",
+        )
+    settings = dict(CHAT_SETTINGS_DEFAULTS)
+    settings.update(
+        {key: value for key, value in stored.items() if key in CHAT_SETTINGS_DEFAULTS}
+    )
+    return settings, row.get("chat_lock_hash") is not None
+
+
 def _conversation_duration(
     connection: pymysql.Connection,
     user_id: int,
@@ -9866,6 +10400,231 @@ def _conversation_duration(
         )
         setting = cursor.fetchone()
     return setting[0] if setting is not None else None
+
+
+@app.get("/messages/{other_id}/settings")
+def get_chat_settings(
+    other_id: int,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    _require_friendship_or_verification_chat(connection, user_id, other_id)
+    settings, has_chat_lock = _chat_preferences(connection, user_id, other_id)
+    return {"settings": settings, "has_chat_lock": has_chat_lock}
+
+
+@app.put("/messages/{other_id}/settings")
+def update_chat_settings(
+    other_id: int,
+    payload: ChatSettingsUpdateRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    _require_friendship(connection, user_id, other_id)
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates or any(value is None for value in updates.values()):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Provide at least one valid chat setting",
+        )
+    pinned_ids = updates.get("pinned_message_ids")
+    if pinned_ids is not None and any(message_id <= 0 for message_id in pinned_ids):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Pinned message IDs must be positive",
+        )
+    if pinned_ids:
+        placeholders = ", ".join(["%s"] * len(pinned_ids))
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""
+                SELECT id FROM deng_link_messages
+                WHERE id IN ({placeholders})
+                  AND ((sender_id = %s AND recipient_id = %s)
+                       OR (sender_id = %s AND recipient_id = %s))
+                """,
+                (*pinned_ids, user_id, other_id, other_id, user_id),
+            )
+            matching_ids = {row[0] for row in cursor.fetchall()}
+        if matching_ids != set(pinned_ids):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Pinned messages must belong to this conversation",
+            )
+    settings, _ = _chat_preferences(connection, user_id, other_id)
+    settings.update(updates)
+    if settings["restricted"]:
+        settings["read_receipts"] = False
+        settings["typing_indicator"] = False
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO deng_link_chat_preferences
+                    (user_id, peer_id, preferences_json)
+                VALUES (%s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    preferences_json = VALUES(preferences_json)
+                """,
+                (user_id, other_id, json.dumps(settings)),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to update chat settings",
+        ) from exc
+    return {"settings": settings}
+
+
+@app.put("/messages/{other_id}/lock")
+def set_chat_lock(
+    other_id: int,
+    payload: ChatLockRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, bool]:
+    _require_friendship(connection, user_id, other_id)
+    if not payload.passcode.strip() or len(payload.passcode.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Chat lock passcode must contain 4 to 72 bytes",
+        )
+    preferences, _ = _chat_preferences(connection, user_id, other_id)
+    preferences["biometric_unlock"] = False
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO deng_link_chat_preferences
+                    (user_id, peer_id, preferences_json, chat_lock_hash)
+                VALUES (%s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    preferences_json = VALUES(preferences_json),
+                    chat_lock_hash = VALUES(chat_lock_hash)
+                """,
+                (
+                    user_id,
+                    other_id,
+                    json.dumps(preferences),
+                    password_context.hash(payload.passcode),
+                ),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to enable chat lock",
+        ) from exc
+    return {"has_chat_lock": True}
+
+
+@app.post("/messages/{other_id}/unlock")
+def verify_chat_lock(
+    other_id: int,
+    payload: ChatLockRequest,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, bool]:
+    _require_friendship(connection, user_id, other_id)
+    if len(payload.passcode.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Chat lock passcode must contain 4 to 72 bytes",
+        )
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT chat_lock_hash FROM deng_link_chat_preferences
+            WHERE user_id = %s AND peer_id = %s
+            """,
+            (user_id, other_id),
+        )
+        row = cursor.fetchone()
+    if row is None or not row[0]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Chat lock is not enabled",
+        )
+    if not password_context.verify(payload.passcode, row[0]):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Incorrect chat lock passcode",
+        )
+    return {"unlocked": True}
+
+
+@app.delete("/messages/{other_id}/lock")
+def remove_chat_lock(
+    other_id: int,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, bool]:
+    _require_friendship(connection, user_id, other_id)
+    try:
+        preferences, _ = _chat_preferences(connection, user_id, other_id)
+        preferences["biometric_unlock"] = False
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE deng_link_chat_preferences
+                SET chat_lock_hash = NULL, preferences_json = %s
+                WHERE user_id = %s AND peer_id = %s
+                """,
+                (json.dumps(preferences), user_id, other_id),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to remove chat lock",
+        ) from exc
+    return {"has_chat_lock": False}
+
+
+@app.delete("/messages/{other_id}/conversation")
+def delete_conversation(
+    other_id: int,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, int]:
+    _require_message_user(connection, user_id, other_id)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE deng_link_messages SET deleted_for_sender = TRUE
+                WHERE sender_id = %s AND recipient_id = %s
+                """,
+                (user_id, other_id),
+            )
+            deleted_count = cursor.rowcount
+            cursor.execute(
+                """
+                UPDATE deng_link_messages SET deleted_for_recipient = TRUE
+                WHERE sender_id = %s AND recipient_id = %s
+                """,
+                (other_id, user_id),
+            )
+            deleted_count += cursor.rowcount
+            cursor.execute(
+                """
+                DELETE FROM deng_link_chat_preferences
+                WHERE user_id = %s AND peer_id = %s
+                """,
+                (user_id, other_id),
+            )
+        connection.commit()
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to delete conversation",
+        ) from exc
+    return {"deleted_count": deleted_count}
 
 
 @app.get("/users")
@@ -10283,6 +11042,11 @@ async def get_conversations(
                u.phone_or_email, u.profile_photo,
                COALESCE(u.is_online, FALSE) AS is_online,
                m.id AS last_message_id,
+               EXISTS (
+                   SELECT 1 FROM deng_link_verification_instruction_messages vi
+                   WHERE (vi.user_id = m.sender_id AND vi.admin_id = m.recipient_id)
+                      OR (vi.user_id = m.recipient_id AND vi.admin_id = m.sender_id)
+               ) AS is_verification_contact,
                (SELECT COUNT(*) FROM deng_link_messages unread
                 WHERE unread.sender_id = peers.peer_id
                   AND unread.recipient_id = %s
@@ -10325,7 +11089,7 @@ async def get_conversations(
             ORDER BY latest.created_at DESC, latest.id DESC
             LIMIT 1
         )
-        WHERE NOT EXISTS (
+        WHERE m.id IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM deng_link_user_blocks blocked
             WHERE (blocked.blocker_id = %s AND blocked.blocked_id = peers.peer_id)
                OR (blocked.blocker_id = peers.peer_id AND blocked.blocked_id = %s)
@@ -10339,6 +11103,11 @@ async def get_conversations(
                u.phone_or_email, u.profile_photo,
                COALESCE(u.is_online, FALSE) AS is_online,
                m.id AS last_message_id,
+               EXISTS (
+                   SELECT 1 FROM deng_link_verification_instruction_messages vi
+                   WHERE (vi.user_id = m.sender_id AND vi.admin_id = m.recipient_id)
+                      OR (vi.user_id = m.recipient_id AND vi.admin_id = m.sender_id)
+               ) AS is_verification_contact,
                (SELECT COUNT(*) FROM deng_link_messages unread
                 WHERE unread.sender_id = peers.peer_id
                   AND unread.recipient_id = %s
@@ -10363,7 +11132,7 @@ async def get_conversations(
             ORDER BY latest.created_at DESC, latest.id DESC
             LIMIT 1
         )
-        WHERE NOT EXISTS (
+        WHERE m.id IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM deng_link_user_blocks blocked
             WHERE (blocked.blocker_id = %s AND blocked.blocked_id = peers.peer_id)
                OR (blocked.blocker_id = peers.peer_id AND blocked.blocked_id = %s)
@@ -10429,6 +11198,9 @@ async def get_conversations(
         conversation["is_online"] = _database_bool(
             conversation.get("is_online")
         )
+        conversation["is_verification_contact"] = _database_bool(
+            conversation.get("is_verification_contact")
+        )
         conversation["last_message_preview"] = (
             conversation.get("last_message_preview") or "Start a conversation"
         )
@@ -10487,6 +11259,10 @@ def get_notifications(
                 FROM deng_link_notifications n
                 LEFT JOIN users u ON u.id = n.actor_id
                 WHERE n.recipient_id = %s
+                  AND n.event_type IN (
+                      'post_like', 'post_comment', 'post_mention', 'post_tag',
+                      'friend_accepted', 'verification_payment_details'
+                  )
                 ORDER BY n.created_at IS NULL ASC, n.created_at DESC, n.id DESC
                 LIMIT %s
                 """,
@@ -10497,6 +11273,10 @@ def get_notifications(
                 """
                 SELECT COUNT(*) AS unread_count FROM deng_link_notifications
                 WHERE recipient_id = %s AND read_at IS NULL
+                  AND event_type IN (
+                      'post_like', 'post_comment', 'post_mention', 'post_tag',
+                      'friend_accepted', 'verification_payment_details'
+                  )
                 """,
                 (user_id,),
             )
@@ -10538,6 +11318,10 @@ def mark_notifications_read(
                 UPDATE deng_link_notifications
                 SET read_at = NOW()
                 WHERE recipient_id = %s AND read_at IS NULL
+                  AND event_type IN (
+                      'post_like', 'post_comment', 'post_mention', 'post_tag',
+                      'friend_accepted', 'verification_payment_details'
+                  )
                 """,
                 (user_id,),
             )
@@ -10962,7 +11746,7 @@ async def _get_messages(
         (
             """
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                       m.message_type, m.media_type, m.call_metadata,
+                       m.message_type, m.media_type, m.media_size, m.call_metadata,
                        m.created_at, m.delivered_at, m.read_at,
                        m.expires_at, m.is_deleted_by_user,
                        m.unsent_after_window, m.deleted_for_sender,
@@ -10980,7 +11764,8 @@ async def _get_messages(
         (
             """
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
-                       m.message_type, m.media_type, NULL AS call_metadata,
+                       m.message_type, m.media_type, m.media_size,
+                       NULL AS call_metadata,
                        m.created_at, NULL AS delivered_at,
                        NULL AS read_at, m.expires_at, m.is_deleted_by_user,
                        m.unsent_after_window, m.deleted_for_sender,
@@ -11000,7 +11785,8 @@ async def _get_messages(
                 SELECT m.id, m.sender_id, m.recipient_id, m.content, m.media_url,
                        CASE WHEN m.media_url IS NULL THEN 'text' ELSE 'media' END
                            AS message_type,
-                       NULL AS media_type, NULL AS call_metadata, m.created_at,
+                       NULL AS media_type, NULL AS media_size,
+                       NULL AS call_metadata, m.created_at,
                        NULL AS delivered_at, NULL AS read_at, NULL AS expires_at,
                        FALSE AS is_deleted_by_user,
                        FALSE AS unsent_after_window,
@@ -11078,6 +11864,9 @@ async def mark_messages_read(
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     _require_message_user(connection, user_id, other_id)
+    preferences, _ = _chat_preferences(connection, user_id, other_id)
+    if not preferences["read_receipts"]:
+        return {"updated_count": 0, "read_receipts_enabled": False}
     try:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -11316,13 +12105,25 @@ async def send_media_message(
 ) -> dict[str, Any]:
     _require_message_user(connection, user_id, to_user_id)
     _require_friendship(connection, user_id, to_user_id)
-    media_kind, media_content_type, media_content = _validate_message_media(media)
+    media_kind, media_content_type, media_content, media_size = (
+        _validate_message_media(media)
+    )
     filename = f"message_{user_id}_{uuid4().hex}{Path(media.filename or '').suffix.lower()}"
-    media_url = _store_uploaded_media(filename, media_content, media_content_type)
+    media_url = (
+        _store_uploaded_media(filename, media_content, media_content_type)
+        if media_content is not None
+        else _store_uploaded_file_stream(
+            filename,
+            media,
+            media_content_type,
+            media_size,
+        )
+    )
     caption = (content or "").strip()
     message_content = caption or {
         "image": "Photo",
         "video": "Video",
+        "audio": "Audio",
         "file": "File",
     }[media_kind]
     try:
@@ -11333,8 +12134,8 @@ async def send_media_message(
                     """
                     INSERT INTO deng_link_messages
                         (sender_id, recipient_id, content, media_url, media_type,
-                         message_type, expires_at)
-                    VALUES (%s, %s, %s, %s, %s, 'media',
+                         media_size, message_type, expires_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, 'media',
                             TIMESTAMPADD(SECOND, %s, NOW()))
                     """,
                     (
@@ -11343,6 +12144,7 @@ async def send_media_message(
                         message_content,
                         media_url,
                         media_content_type,
+                        media_size,
                         duration,
                     ),
                 )
@@ -11817,6 +12619,43 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                             "call_type": outgoing["call_type"],
                             "sender_id": recipient_id,
                         }
+                    )
+                continue
+
+            if event.get("type") == "typing":
+                try:
+                    recipient_id = int(event.get("to_user_id"))
+                except (TypeError, ValueError):
+                    await websocket.send_json(
+                        {"type": "error", "detail": "to_user_id must be an integer"}
+                    )
+                    continue
+                is_typing = event.get("is_typing")
+                if recipient_id == user_id or not isinstance(is_typing, bool):
+                    await websocket.send_json(
+                        {"type": "error", "detail": "Invalid typing event"}
+                    )
+                    continue
+                try:
+                    _require_friendship(connection, user_id, recipient_id)
+                    recipient_preferences, _ = _chat_preferences(
+                        connection,
+                        recipient_id,
+                        user_id,
+                    )
+                except HTTPException as exc:
+                    await websocket.send_json(
+                        {"type": "error", "detail": str(exc.detail)}
+                    )
+                    continue
+                if recipient_preferences["typing_indicator"]:
+                    await connection_manager.broadcast(
+                        {
+                            "type": "typing",
+                            "sender_id": user_id,
+                            "is_typing": is_typing,
+                        },
+                        recipient_id=recipient_id,
                     )
                 continue
 

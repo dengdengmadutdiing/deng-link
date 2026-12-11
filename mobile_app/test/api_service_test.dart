@@ -1489,6 +1489,7 @@ void main() {
         18,
         bytes: Uint8List.fromList([1, 2, 3]),
         fileName: 'photo.jpg',
+        fileSize: 3,
         content: 'photo.jpg',
       );
 
@@ -1561,4 +1562,67 @@ void main() {
     expect(await api.getCallSignals('call-123'), isEmpty);
     await api.dispose();
   });
+
+  test(
+    'saves Blue Tick eligibility and sends selected payment details',
+    () async {
+      final client = MockClient((request) async {
+        if (request.url.path == '/login') {
+          return http.Response(
+            jsonEncode({
+              'token': 'admin-token',
+              'user': {'id': 42, 'full_name': 'Test Admin'},
+            }),
+            200,
+          );
+        }
+        expect(request.headers['Authorization'], 'Bearer admin-token');
+        if (request.url.path == '/admin/verification-subscription') {
+          expect(request.method, 'PUT');
+          expect(jsonDecode(request.body), {
+            'usd_price': 12.0,
+            'ssp_price': 180000.0,
+            'founder_share_percent': 100,
+            'minimum_connections': 25,
+            'checkout_links': {'Visa': 'https://payments.example.test'},
+            'payment_instructions': {
+              'm-Gurush': 'Dial *355# and pay {ssp_price} SSP.',
+            },
+          });
+          return http.Response(jsonEncode({'status': 'updated'}), 200);
+        }
+        expect(
+          request.url.path,
+          '/admin/verification-requests/7/payment-instructions',
+        );
+        expect(request.method, 'POST');
+        expect(jsonDecode(request.body), {'provider': 'm-Gurush'});
+        return http.Response(jsonEncode({'request_id': 7}), 200);
+      });
+      final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+      await api.logIn(phoneOrEmail: 'admin@example.test', password: 'password');
+
+      expect(
+        (await api.updateVerificationSubscription(
+          usdPrice: 12,
+          sspPrice: 180000,
+          founderSharePercent: 100,
+          minimumConnections: 25,
+          checkoutLinks: {'Visa': 'https://payments.example.test'},
+          paymentInstructions: {
+            'm-Gurush': 'Dial *355# and pay {ssp_price} SSP.',
+          },
+        ))['status'],
+        'updated',
+      );
+      expect(
+        (await api.sendVerificationPaymentDetails(
+          requestId: 7,
+          provider: 'm-Gurush',
+        ))['request_id'],
+        7,
+      );
+      await api.dispose();
+    },
+  );
 }

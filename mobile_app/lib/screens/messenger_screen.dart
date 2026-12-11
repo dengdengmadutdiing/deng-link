@@ -2,19 +2,32 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:gal/gal.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:local_auth/local_auth.dart';
 import 'package:record/record.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/api_service.dart';
 import '../widgets/emoji_sticker_picker.dart';
+import '../widgets/deng_link_avatar.dart';
 import '../widgets/interactive_video_player.dart';
 import '../widgets/input_language_picker.dart';
 import '../widgets/responsive_app_frame.dart';
 import 'call_screen.dart';
 
-enum _ChatAttachmentSource { media, document }
+enum _ChatAttachmentSource {
+  galleryPhoto,
+  galleryVideo,
+  cameraPhoto,
+  cameraVideo,
+  audio,
+  document,
+}
 
 class MessengerScreen extends StatefulWidget {
   const MessengerScreen({
@@ -251,7 +264,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _openConversation(Map<String, dynamic> friend) async {
-    await Navigator.of(context).push<void>(
+    await Navigator.of(context).push<bool>(
       MaterialPageRoute(
         builder: (context) => ChatScreen(
           api: widget.api,
@@ -261,6 +274,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
         ),
       ),
     );
+    if (mounted) {
+      unawaited(_loadConversations());
+      unawaited(_loadActiveUsers());
+    }
   }
 
   @override
@@ -326,6 +343,86 @@ class _MessengerScreenState extends State<MessengerScreen> {
     if (_loading && !_hasLoadedConversations) {
       return const Center(child: CircularProgressIndicator());
     }
+    return Column(
+      children: [
+        _buildOnlineConnectionsStrip(),
+        Expanded(child: _buildConversationResults()),
+      ],
+    );
+  }
+
+  Widget _buildOnlineConnectionsStrip() {
+    final onlineUsers = _activeUsers
+        .where((user) => user['is_online'] == true)
+        .toList();
+    return SizedBox(
+      height: 110,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+            child: Text(
+              'Online connections',
+              style: Theme.of(context).textTheme.titleSmall
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+          ),
+          Expanded(
+            child: onlineUsers.isEmpty
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        _loadingActiveUsers
+                            ? 'Checking who is online...'
+                            : 'No connections online right now',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  )
+                : ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    itemCount: onlineUsers.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 8),
+                    itemBuilder: (context, index) {
+                      final friend = onlineUsers[index];
+                      return SizedBox(
+                        width: 68,
+                        child: InkWell(
+                          onTap: () => _openConversation(friend),
+                          borderRadius: BorderRadius.circular(12),
+                          child: Column(
+                            children: [
+                              _OnlineAvatar(
+                                user: friend,
+                                baseUrl: widget.api.baseUrl,
+                                radius: 23,
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '${friend['full_name'] ?? 'Connection'}'
+                                    .split(' ')
+                                    .first,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.labelSmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildConversationResults() {
     if (_filteredConversations.isEmpty) {
       if (_conversationError != null) {
         return _SimpleError(
@@ -365,8 +462,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
             child: Text('${friend['full_name'] ?? 'Deng Link member'}'),
           ),
           subtitle: Text(
-            '${friend['is_online'] == true ? 'Online' : 'Connection'}'
-            ' · ${friend['last_message_preview'] ?? 'Start a conversation'}',
+            '${friend['last_message_preview'] ?? 'Start a conversation'}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
@@ -508,21 +604,40 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
+  static const MethodChannel _chatPrivacyChannel = MethodChannel(
+    'deng_link/chat_privacy',
+  );
+
   final TextEditingController _messageController = TextEditingController();
   final FocusNode _messageFocusNode = FocusNode();
+  final ScrollController _messageScrollController = ScrollController();
   final AudioRecorder _recorder = AudioRecorder();
+  final ImagePicker _imagePicker = ImagePicker();
+  final LocalAuthentication _localAuthentication = LocalAuthentication();
   final List<Map<String, dynamic>> _messages = [];
   late final StreamSubscription<Map<String, dynamic>> _eventSubscription;
   StreamSubscription<Uint8List>? _recordingSubscription;
   BytesBuilder? _recordedBytes;
   bool _loading = true;
+  bool _isLocked = true;
   bool _sending = false;
   bool _startingCall = false;
   bool _recording = false;
-  bool _timerLoading = true;
+  bool _otherTyping = false;
+  bool _sentTypingState = false;
   int? _timerSeconds;
-  String? _timerError;
+  Map<String, dynamic> _chatSettings = {
+    'read_receipts': true,
+    'typing_indicator': true,
+    'pin_messages': true,
+    'auto_save_photos': false,
+    'restricted': false,
+    'biometric_unlock': false,
+    'pinned_message_ids': <int>[],
+  };
   Timer? _expiryTimer;
+  Timer? _typingTimer;
+  Timer? _remoteTypingTimer;
   String? _error;
   String? _loadError;
   String? _readError;
@@ -533,21 +648,121 @@ class _ChatScreenState extends State<ChatScreen> {
   void initState() {
     super.initState();
     _messages.addAll(widget.api.cachedMessagesFor(_friendId));
-    _loading = _messages.isEmpty;
     _eventSubscription = widget.api.events.listen(_handleEvent);
-    unawaited(_loadMessages());
-    unawaited(_loadConversationTimer());
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS)) {
+      unawaited(_setScreenshotProtection(true));
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollToLatest(animate: false);
+    });
+    unawaited(_prepareConversation());
   }
 
   @override
   void dispose() {
     _eventSubscription.cancel();
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS)) {
+      unawaited(_setScreenshotProtection(false));
+    }
     _expiryTimer?.cancel();
+    _typingTimer?.cancel();
+    _remoteTypingTimer?.cancel();
+    if (_sentTypingState) unawaited(_sendTypingState(false));
+    _messageScrollController.dispose();
     _recordingSubscription?.cancel();
     _recorder.dispose();
     _messageController.dispose();
     _messageFocusNode.dispose();
     super.dispose();
+  }
+
+  Future<void> _setScreenshotProtection(bool enabled) async {
+    try {
+      await _chatPrivacyChannel.invokeMethod<void>('setEnabled', enabled);
+    } on PlatformException catch (error) {
+      debugPrint('Could not update Link Chat screenshot protection: $error');
+    }
+  }
+
+  Future<void> _prepareConversation() async {
+    setState(() {
+      _isLocked = true;
+      _loading = true;
+      _loadError = null;
+    });
+    try {
+      final response = await widget.api.getChatSettings(_friendId);
+      final settings = response['settings'] as Map<String, dynamic>;
+      var isUnlocked = response['has_chat_lock'] != true;
+      if (!isUnlocked && settings['biometric_unlock'] == true) {
+        try {
+          isUnlocked = await _localAuthentication.authenticate(
+            localizedReason: 'Unlock this Link Chat conversation',
+            options: const AuthenticationOptions(
+              biometricOnly: true,
+              stickyAuth: true,
+            ),
+          );
+        } on Object catch (error) {
+          debugPrint('Biometric Link Chat unlock failed: $error');
+        }
+      }
+      if (!isUnlocked) {
+        final passcode = await _promptForChatPasscode();
+        if (passcode == null || !mounted) {
+          if (mounted) Navigator.of(context).maybePop();
+          return;
+        }
+        await widget.api.verifyChatLock(_friendId, passcode);
+        isUnlocked = true;
+      }
+      if (!mounted) return;
+      setState(() {
+        _chatSettings = settings;
+        _isLocked = !isUnlocked;
+      });
+      if (!isUnlocked) return;
+      await _loadMessages();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadError = error is ApiException ? error.message : '$error';
+      });
+    }
+  }
+
+  Future<String?> _promptForChatPasscode() {
+    final controller = TextEditingController();
+    return showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: const Text('Unlock Link Chat'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          obscureText: true,
+          keyboardType: TextInputType.visiblePassword,
+          decoration: const InputDecoration(labelText: 'Passcode or password'),
+          onSubmitted: (value) => Navigator.pop(context, value),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, controller.text),
+            child: const Text('Unlock'),
+          ),
+        ],
+      ),
+    ).whenComplete(controller.dispose);
   }
 
   Future<void> _loadMessages() async {
@@ -568,16 +783,9 @@ class _ChatScreenState extends State<ChatScreen> {
         _loading = false;
         _loadError = null;
       });
+      _scrollToLatest(animate: false);
       _scheduleExpiry();
-      try {
-        await widget.api.markMessagesRead(_friendId);
-      } catch (error) {
-        if (mounted) {
-          setState(
-            () => _readError = error is ApiException ? error.message : '$error',
-          );
-        }
-      }
+      await _markCurrentChatRead();
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -588,6 +796,22 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _handleEvent(Map<String, dynamic> event) {
+    if (event['type'] == 'typing') {
+      if (int.tryParse('${event['sender_id']}') != _friendId ||
+          _chatSettings['typing_indicator'] != true ||
+          !mounted) {
+        return;
+      }
+      final isTyping = event['is_typing'] == true;
+      _remoteTypingTimer?.cancel();
+      setState(() => _otherTyping = isTyping);
+      if (isTyping) {
+        _remoteTypingTimer = Timer(const Duration(seconds: 3), () {
+          if (mounted) setState(() => _otherTyping = false);
+        });
+      }
+      return;
+    }
     if (event['type'] == 'message_receipts') {
       final ids = (event['message_ids'] as List?)
           ?.map((id) => int.tryParse('$id'))
@@ -651,6 +875,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _markCurrentChatRead() async {
+    if (_chatSettings['read_receipts'] != true) return;
     try {
       await widget.api.markMessagesRead(_friendId);
       if (mounted) setState(() => _readError = null);
@@ -665,6 +890,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _upsertMessage(Map<String, dynamic> message) {
     if (!mounted) return;
+    final isNew = !_messages.any((item) => item['id'] == message['id']);
     setState(() {
       final index = _messages.indexWhere((item) => item['id'] == message['id']);
       if (index >= 0) {
@@ -673,45 +899,106 @@ class _ChatScreenState extends State<ChatScreen> {
         _messages.add(message);
       }
     });
+    if (isNew) {
+      _scrollToLatest();
+      if (_chatSettings['auto_save_photos'] == true) {
+        unawaited(_autoSavePhoto(message));
+      }
+    }
     unawaited(widget.api.cacheMessagesFor(_friendId, _messages));
     _scheduleExpiry();
   }
 
-  Future<void> _loadConversationTimer() async {
+  Future<void> _autoSavePhoto(Map<String, dynamic> message) async {
+    if (message['sender_id'] == widget.currentUserId ||
+        message['message_type'] != 'media' ||
+        !'${message['media_type'] ?? ''}'.toLowerCase().startsWith('image/') ||
+        kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.android &&
+            defaultTargetPlatform != TargetPlatform.iOS)) {
+      return;
+    }
     try {
-      final duration = await widget.api.getConversationTimer(_friendId);
-      if (mounted) setState(() => _timerSeconds = duration);
+      var hasPermission = await Gal.hasAccess();
+      if (!hasPermission) hasPermission = await Gal.requestAccess();
+      if (!hasPermission) {
+        throw const ApiException('Photo-library access was not granted.');
+      }
+      final mediaUrl = message['media_url']?.toString();
+      if (mediaUrl == null || mediaUrl.isEmpty) {
+        throw const ApiException('The received photo has no media URL.');
+      }
+      final bytes = await widget.api.downloadMediaBytes(
+        _mediaUrl(widget.api.baseUrl, mediaUrl),
+      );
+      await Gal.putImageBytes(
+        bytes,
+        name:
+            'deng_link_${message['id'] ?? DateTime.now().millisecondsSinceEpoch}',
+        album: 'Deng Link Chats',
+      );
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _timerError = error is ApiException ? error.message : '$error',
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Could not save the received photo: '
+              '${error is ApiException ? error.message : error}',
+            ),
+          ),
         );
       }
-    } finally {
-      if (mounted) setState(() => _timerLoading = false);
     }
   }
 
-  Future<void> _setConversationTimer(int seconds) async {
-    setState(() {
-      _timerLoading = true;
-      _timerError = null;
-    });
-    try {
-      final duration = await widget.api.updateConversationTimer(
-        _friendId,
-        seconds == 0 ? null : seconds,
+  void _onMessageChanged(String text) {
+    if (_chatSettings['typing_indicator'] != true) return;
+    final isTyping = text.trim().isNotEmpty;
+    if (isTyping && !_sentTypingState) unawaited(_sendTypingState(true));
+    _typingTimer?.cancel();
+    if (isTyping) {
+      _typingTimer = Timer(
+        const Duration(seconds: 2),
+        () => unawaited(_sendTypingState(false)),
       );
-      if (mounted) setState(() => _timerSeconds = duration);
-    } catch (error) {
-      if (mounted) {
-        setState(
-          () => _timerError = error is ApiException ? error.message : '$error',
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _timerLoading = false);
+    } else if (_sentTypingState) {
+      unawaited(_sendTypingState(false));
     }
+  }
+
+  Future<void> _sendTypingState(bool isTyping) async {
+    if (isTyping && _chatSettings['typing_indicator'] != true) return;
+    if (_sentTypingState == isTyping) return;
+    _sentTypingState = isTyping;
+    try {
+      widget.api.sendSocketEvent({
+        'type': 'typing',
+        'to_user_id': _friendId,
+        'is_typing': isTyping,
+      });
+    } on ApiException catch (error) {
+      _sentTypingState = false;
+      debugPrint('Could not send Link Chat typing status: $error');
+    }
+  }
+
+  void _scrollToLatest({bool animate = true}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_messageScrollController.hasClients) return;
+      final position = _messageScrollController.position;
+      final target = position.maxScrollExtent;
+      if (animate) {
+        unawaited(
+          _messageScrollController.animateTo(
+            target,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+          ),
+        );
+      } else {
+        _messageScrollController.jumpTo(target);
+      }
+    });
   }
 
   void _scheduleExpiry() {
@@ -787,12 +1074,22 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _showMessageOptions(Map<String, dynamic> message) async {
     final isMine = message['sender_id'] == widget.currentUserId;
+    final messageId = int.tryParse('${message['id']}');
+    final isPinned = messageId != null && _pinnedMessageIds.contains(messageId);
     final action = await showModalBottomSheet<String>(
       context: context,
       builder: (context) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (_chatSettings['pin_messages'] == true)
+              ListTile(
+                leading: Icon(
+                  isPinned ? Icons.push_pin_outlined : Icons.push_pin,
+                ),
+                title: Text(isPinned ? 'Unpin message' : 'Pin message'),
+                onTap: () => Navigator.pop(context, isPinned ? 'unpin' : 'pin'),
+              ),
             if (isMine)
               ListTile(
                 leading: const Icon(Icons.undo),
@@ -816,6 +1113,8 @@ class _ChatScreenState extends State<ChatScreen> {
     );
     if (action == 'reply') {
       _replyTo(message);
+    } else if (action == 'pin' || action == 'unpin') {
+      await _togglePinnedMessage(message);
     } else if (action != null) {
       await _deleteMessage(message, action);
     }
@@ -832,6 +1131,70 @@ class _ChatScreenState extends State<ChatScreen> {
       offset: _messageController.text.length,
     );
     _messageFocusNode.requestFocus();
+  }
+
+  List<int> get _pinnedMessageIds =>
+      (_chatSettings['pinned_message_ids'] as List? ?? const [])
+          .map((id) => int.tryParse('$id'))
+          .whereType<int>()
+          .toList();
+
+  Future<void> _togglePinnedMessage(Map<String, dynamic> message) async {
+    final messageId = int.tryParse('${message['id']}');
+    if (messageId == null) return;
+    final pinnedIds = _pinnedMessageIds;
+    if (pinnedIds.contains(messageId)) {
+      pinnedIds.remove(messageId);
+    } else {
+      if (pinnedIds.length >= 100) {
+        setState(() => _error = 'This chat already has 100 pinned messages.');
+        return;
+      }
+      pinnedIds.add(messageId);
+    }
+    try {
+      final settings = await widget.api.updateChatSettings(_friendId, {
+        'pinned_message_ids': pinnedIds,
+      });
+      _applyChatSettings(settings);
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    }
+  }
+
+  void _applyChatSettings(Map<String, dynamic> settings) {
+    if (!mounted) return;
+    setState(() => _chatSettings = settings);
+    if (settings['typing_indicator'] != true) {
+      _typingTimer?.cancel();
+      _remoteTypingTimer?.cancel();
+      if (_sentTypingState) unawaited(_sendTypingState(false));
+      setState(() => _otherTyping = false);
+    }
+  }
+
+  Future<void> _openChatSettings() async {
+    final shouldCloseChat = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (context) => ChatSettingsScreen(
+          api: widget.api,
+          friend: widget.friend,
+          initialSettings: _chatSettings,
+          initialTimerSeconds: _timerSeconds,
+          onSettingsChanged: _applyChatSettings,
+          onTimerChanged: (seconds) {
+            if (mounted) setState(() => _timerSeconds = seconds);
+          },
+        ),
+      ),
+    );
+    if (shouldCloseChat == true && mounted) {
+      Navigator.of(context).pop(true);
+    }
   }
 
   Future<void> _sendText() async {
@@ -866,12 +1229,36 @@ class _ChatScreenState extends State<ChatScreen> {
           children: [
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
-              title: const Text('Photo or video'),
-              onTap: () => Navigator.pop(context, _ChatAttachmentSource.media),
+              title: const Text('Choose photo from gallery'),
+              onTap: () =>
+                  Navigator.pop(context, _ChatAttachmentSource.galleryPhoto),
+            ),
+            ListTile(
+              leading: const Icon(Icons.video_library_outlined),
+              title: const Text('Choose video from gallery'),
+              onTap: () =>
+                  Navigator.pop(context, _ChatAttachmentSource.galleryVideo),
+            ),
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined),
+              title: const Text('Take a photo'),
+              onTap: () =>
+                  Navigator.pop(context, _ChatAttachmentSource.cameraPhoto),
+            ),
+            ListTile(
+              leading: const Icon(Icons.videocam_outlined),
+              title: const Text('Record a video'),
+              onTap: () =>
+                  Navigator.pop(context, _ChatAttachmentSource.cameraVideo),
+            ),
+            ListTile(
+              leading: const Icon(Icons.audiotrack_outlined),
+              title: const Text('Choose audio file'),
+              onTap: () => Navigator.pop(context, _ChatAttachmentSource.audio),
             ),
             ListTile(
               leading: const Icon(Icons.attach_file),
-              title: const Text('Document or file'),
+              title: const Text('Choose document'),
               onTap: () =>
                   Navigator.pop(context, _ChatAttachmentSource.document),
             ),
@@ -885,12 +1272,39 @@ class _ChatScreenState extends State<ChatScreen> {
       _error = null;
     });
     try {
+      if (source != _ChatAttachmentSource.audio &&
+          source != _ChatAttachmentSource.document) {
+        final isPhoto =
+            source == _ChatAttachmentSource.galleryPhoto ||
+            source == _ChatAttachmentSource.cameraPhoto;
+        final isCamera =
+            source == _ChatAttachmentSource.cameraPhoto ||
+            source == _ChatAttachmentSource.cameraVideo;
+        final pickedFile = isPhoto
+            ? await _imagePicker.pickImage(
+                source: isCamera ? ImageSource.camera : ImageSource.gallery,
+                imageQuality: 85,
+                maxWidth: 2048,
+                maxHeight: 2048,
+              )
+            : await _imagePicker.pickVideo(
+                source: isCamera ? ImageSource.camera : ImageSource.gallery,
+              );
+        if (pickedFile == null) return;
+        await _sendPickedMedia(
+          fileName: pickedFile.name,
+          fileSize: await pickedFile.length(),
+          mediaStream: pickedFile.openRead(),
+        );
+        return;
+      }
+
+      final isAudio = source == _ChatAttachmentSource.audio;
       final selection = await FilePicker.platform.pickFiles(
-        type: source == _ChatAttachmentSource.media
-            ? FileType.media
-            : FileType.custom,
-        allowedExtensions: source == _ChatAttachmentSource.document
-            ? const [
+        type: isAudio ? FileType.audio : FileType.custom,
+        allowedExtensions: isAudio
+            ? const ['aac', 'm4a', 'mp3', 'ogg', 'opus', 'wav']
+            : const [
                 'csv',
                 'doc',
                 'docx',
@@ -901,27 +1315,24 @@ class _ChatScreenState extends State<ChatScreen> {
                 'xls',
                 'xlsx',
                 'zip',
-              ]
-            : null,
+              ],
         allowMultiple: false,
-        withData: true,
+        withReadStream: true,
       );
       if (selection == null || selection.files.isEmpty) return;
       final file = selection.files.single;
-      if (file.size > 50 * 1024 * 1024) {
-        throw const ApiException('Attachments must be 50 MB or smaller.');
-      }
+      final mediaStream = file.readStream;
       final bytes = file.bytes;
-      if (bytes == null || bytes.isEmpty) {
+      if ((mediaStream == null || file.size <= 0) &&
+          (bytes == null || bytes.isEmpty)) {
         throw const ApiException('The selected file could not be read.');
       }
-      final message = await widget.api.sendMediaMessage(
-        _friendId,
-        bytes: bytes,
+      await _sendPickedMedia(
         fileName: file.name,
-        content: source == _ChatAttachmentSource.document ? file.name : null,
+        fileSize: file.size,
+        mediaStream: mediaStream,
+        bytes: mediaStream == null ? bytes : null,
       );
-      _upsertMessage(message);
     } catch (error) {
       if (mounted) {
         setState(
@@ -931,6 +1342,34 @@ class _ChatScreenState extends State<ChatScreen> {
     } finally {
       if (mounted) setState(() => _sending = false);
     }
+  }
+
+  Future<void> _sendPickedMedia({
+    required String fileName,
+    required int fileSize,
+    Stream<List<int>>? mediaStream,
+    Uint8List? bytes,
+  }) async {
+    final extension = fileName.split('.').last.toLowerCase();
+    final maxSize = {'jpg', 'jpeg', 'png', 'webp', 'gif'}.contains(extension)
+        ? 5 * 1024 * 1024
+        : {'mp4', 'm4v', 'mov', 'webm'}.contains(extension)
+        ? 50 * 1024 * 1024
+        : 100 * 1024 * 1024;
+    if (fileSize > maxSize) {
+      throw ApiException(
+        'This attachment exceeds the ${maxSize ~/ (1024 * 1024)} MB limit.',
+      );
+    }
+    final message = await widget.api.sendMediaMessage(
+      _friendId,
+      bytes: bytes,
+      fileName: fileName,
+      fileSize: fileSize,
+      mediaStream: mediaStream,
+      content: fileName,
+    );
+    _upsertMessage(message);
   }
 
   Future<void> _pickEmoji() async {
@@ -1115,6 +1554,9 @@ class _ChatScreenState extends State<ChatScreen> {
             api: widget.api,
             otherUserId: _friendId,
             otherUserName: name,
+            otherUserProfilePhoto:
+                widget.friend['profile_photo']?.toString() ??
+                widget.friend['avatar_url']?.toString(),
             callId: callId,
             isVideo: video,
             isIncoming: false,
@@ -1180,7 +1622,9 @@ class _ChatScreenState extends State<ChatScreen> {
                       ),
                     ),
                     Text(
-                      widget.friend['is_online'] == true
+                      _otherTyping
+                          ? 'Typing...'
+                          : widget.friend['is_online'] == true
                           ? 'Online'
                           : 'Link Chat',
                       style: Theme.of(context).textTheme.labelSmall,
@@ -1191,54 +1635,47 @@ class _ChatScreenState extends State<ChatScreen> {
             ],
           ),
           actions: [
-            PopupMenuButton<int>(
-              tooltip: _timerError == null
-                  ? 'Disappearing messages'
-                  : 'Timer setting failed: $_timerError',
-              enabled: !_timerLoading,
-              initialValue: _timerSeconds ?? 0,
-              onSelected: _setConversationTimer,
-              icon: Icon(
-                Icons.timer_outlined,
-                color: _timerSeconds == null
-                    ? null
-                    : Theme.of(context).colorScheme.primary,
+            if (widget.friend['is_verification_contact'] != true) ...[
+              IconButton(
+                tooltip: 'Chat settings',
+                onPressed: _openChatSettings,
+                icon: const Icon(Icons.settings_outlined),
               ),
-              itemBuilder: (context) => const [
-                PopupMenuItem(value: 0, child: Text('Off')),
-                PopupMenuItem(value: 30, child: Text('30 Seconds')),
-                PopupMenuItem(value: 300, child: Text('5 Minutes')),
-                PopupMenuItem(value: 3600, child: Text('1 Hour')),
-                PopupMenuItem(value: 86400, child: Text('24 Hours')),
-                PopupMenuItem(value: 604800, child: Text('7 Days')),
-              ],
-            ),
-            IconButton(
-              tooltip: 'Audio call',
-              onPressed: _startingCall
-                  ? null
-                  : () => unawaited(_startCall(video: false)),
-              icon: const Icon(Icons.call_outlined),
-            ),
-            IconButton(
-              tooltip: 'Video call',
-              onPressed: _startingCall
-                  ? null
-                  : () => unawaited(_startCall(video: true)),
-              icon: const Icon(Icons.videocam_outlined),
-            ),
+              IconButton(
+                tooltip: 'Audio call',
+                onPressed: _startingCall
+                    ? null
+                    : () => unawaited(_startCall(video: false)),
+                icon: const Icon(Icons.call_outlined),
+              ),
+              IconButton(
+                tooltip: 'Video call',
+                onPressed: _startingCall
+                    ? null
+                    : () => unawaited(_startCall(video: true)),
+                icon: const Icon(Icons.videocam_outlined),
+              ),
+            ],
           ],
         ),
         body: Column(
           children: [
             Expanded(
-              child: _loading
+              child: _isLocked
+                  ? _loadError != null
+                        ? _SimpleError(
+                            message: _loadError!,
+                            onRetry: _prepareConversation,
+                          )
+                        : const Center(child: CircularProgressIndicator())
+                  : _loading
                   ? const Center(child: CircularProgressIndicator())
                   : _loadError != null && _messages.isEmpty
                   ? _SimpleError(message: _loadError!, onRetry: _loadMessages)
                   : _visibleMessages.isEmpty
                   ? const Center(child: Text('Say hello to start chatting.'))
                   : ListView.builder(
+                      controller: _messageScrollController,
                       padding: const EdgeInsets.all(14),
                       itemCount: _visibleMessages.length,
                       itemBuilder: (context, index) {
@@ -1279,34 +1716,37 @@ class _ChatScreenState extends State<ChatScreen> {
                 padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
                 child: Row(
                   children: [
-                    IconButton(
-                      tooltip: 'Choose emoji',
-                      onPressed: _sending || _recording ? null : _pickEmoji,
-                      icon: const Icon(Icons.emoji_emotions_outlined),
-                    ),
-                    IconButton(
-                      tooltip: 'Attach photo, video, or file',
-                      onPressed: _sending || _recording
-                          ? null
-                          : _pickAttachment,
-                      icon: const Icon(Icons.attach_file),
-                    ),
-                    IconButton(
-                      tooltip: _recording
-                          ? 'Stop and send voice note'
-                          : 'Record voice note',
-                      onPressed: _sending ? null : _toggleRecording,
-                      color: _recording ? Colors.red : null,
-                      icon: Icon(
-                        _recording ? Icons.stop_circle : Icons.mic_none,
+                    if (widget.friend['is_verification_contact'] != true) ...[
+                      IconButton(
+                        tooltip: 'Choose emoji',
+                        onPressed: _sending || _recording ? null : _pickEmoji,
+                        icon: const Icon(Icons.emoji_emotions_outlined),
                       ),
-                    ),
+                      IconButton(
+                        tooltip: 'Attach photo, video, or file',
+                        onPressed: _sending || _recording
+                            ? null
+                            : _pickAttachment,
+                        icon: const Icon(Icons.attach_file),
+                      ),
+                      IconButton(
+                        tooltip: _recording
+                            ? 'Stop and send voice note'
+                            : 'Record voice note',
+                        onPressed: _sending ? null : _toggleRecording,
+                        color: _recording ? Colors.red : null,
+                        icon: Icon(
+                          _recording ? Icons.stop_circle : Icons.mic_none,
+                        ),
+                      ),
+                    ],
                     Expanded(
                       child: TextField(
                         controller: _messageController,
                         focusNode: _messageFocusNode,
                         textCapitalization: TextCapitalization.sentences,
                         textInputAction: TextInputAction.send,
+                        onChanged: _onMessageChanged,
                         onSubmitted: (_) => _sendText(),
                         decoration: InputDecoration(
                           hintText: _recording
@@ -1340,6 +1780,550 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class ChatSettingsScreen extends StatefulWidget {
+  const ChatSettingsScreen({
+    required this.api,
+    required this.friend,
+    required this.initialSettings,
+    required this.initialTimerSeconds,
+    required this.onSettingsChanged,
+    required this.onTimerChanged,
+    super.key,
+  });
+
+  final ApiService api;
+  final Map<String, dynamic> friend;
+  final Map<String, dynamic> initialSettings;
+  final int? initialTimerSeconds;
+  final ValueChanged<Map<String, dynamic>> onSettingsChanged;
+  final ValueChanged<int?> onTimerChanged;
+
+  @override
+  State<ChatSettingsScreen> createState() => _ChatSettingsScreenState();
+}
+
+class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
+  final LocalAuthentication _localAuthentication = LocalAuthentication();
+  late Map<String, dynamic> _settings;
+  int? _timerSeconds;
+  bool _hasChatLock = false;
+  bool _loading = true;
+  bool _saving = false;
+  String? _error;
+
+  int get _friendId => widget.friend['id'] as int;
+
+  bool get _gallerySupported =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  @override
+  void initState() {
+    super.initState();
+    _settings = Map<String, dynamic>.of(widget.initialSettings);
+    _timerSeconds = widget.initialTimerSeconds;
+    unawaited(_loadSettings());
+  }
+
+  Future<void> _loadSettings() async {
+    try {
+      final values = await Future.wait([
+        widget.api.getChatSettings(_friendId),
+        widget.api.getConversationTimer(_friendId),
+      ]);
+      final response = values[0] as Map<String, dynamic>;
+      if (!mounted) return;
+      setState(() {
+        _settings = response['settings'] as Map<String, dynamic>;
+        _hasChatLock = response['has_chat_lock'] == true;
+        _timerSeconds = values[1] as int?;
+        _error = null;
+      });
+      widget.onSettingsChanged(_settings);
+      widget.onTimerChanged(_timerSeconds);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _error = error is ApiException ? error.message : '$error');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _updateSettings(Map<String, dynamic> updates) async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final settings = await widget.api.updateChatSettings(_friendId, updates);
+      if (!mounted) return;
+      setState(() => _settings = settings);
+      widget.onSettingsChanged(settings);
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _setBoolean(String key, bool value) async {
+    final updates = <String, dynamic>{key: value};
+    if (key == 'restricted' && value) {
+      updates['read_receipts'] = false;
+      updates['typing_indicator'] = false;
+    }
+    await _updateSettings(updates);
+  }
+
+  Future<void> _changeTimer(int seconds) async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final duration = await widget.api.updateConversationTimer(
+        _friendId,
+        seconds == 0 ? null : seconds,
+      );
+      if (!mounted) return;
+      setState(() => _timerSeconds = duration);
+      widget.onTimerChanged(duration);
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _setChatLock() async {
+    final passcode = TextEditingController();
+    final confirmation = TextEditingController();
+    String? dialogError;
+    final shouldSave = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(_hasChatLock ? 'Change chat lock' : 'Set chat lock'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: passcode,
+                autofocus: true,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'PIN or password (4 to 72 characters)',
+                ),
+              ),
+              TextField(
+                controller: confirmation,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'Confirm PIN or password',
+                ),
+              ),
+              if (dialogError != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    dialogError!,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (passcode.text.trim().length < 4 ||
+                    passcode.text.length > 72) {
+                  setDialogState(() {
+                    dialogError = 'Use 4 to 72 characters.';
+                  });
+                  return;
+                }
+                if (passcode.text != confirmation.text) {
+                  setDialogState(() {
+                    dialogError = 'The passcodes do not match.';
+                  });
+                  return;
+                }
+                Navigator.pop(context, true);
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (shouldSave != true || !mounted) {
+      passcode.dispose();
+      confirmation.dispose();
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.setChatLock(_friendId, passcode.text);
+      if (!mounted) return;
+      setState(() {
+        _hasChatLock = true;
+        _settings['biometric_unlock'] = false;
+      });
+      widget.onSettingsChanged(_settings);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Chat lock enabled.')));
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      passcode.dispose();
+      confirmation.dispose();
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _removeChatLock() async {
+    final confirmed = await _confirm(
+      title: 'Remove chat lock?',
+      message: 'This conversation will no longer require a passcode to open.',
+      action: 'Remove',
+    );
+    if (!confirmed || !mounted) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.removeChatLock(_friendId);
+      if (!mounted) return;
+      setState(() {
+        _hasChatLock = false;
+        _settings['biometric_unlock'] = false;
+      });
+      widget.onSettingsChanged(_settings);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Chat lock removed.')));
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _toggleBiometric(bool enabled) async {
+    if (enabled) {
+      try {
+        final available = await _localAuthentication.getAvailableBiometrics();
+        if (available.isEmpty) {
+          throw const ApiException(
+            'No biometric unlock method is enrolled on this device.',
+          );
+        }
+      } catch (error) {
+        if (mounted) {
+          setState(
+            () => _error = error is ApiException ? error.message : '$error',
+          );
+        }
+        return;
+      }
+    }
+    await _setBoolean('biometric_unlock', enabled);
+  }
+
+  Future<void> _blockFriend() async {
+    final confirmed = await _confirm(
+      title: 'Block this connection?',
+      message: 'Blocking removes the friendship and prevents profile and message access.',
+      action: 'Block',
+    );
+    if (!confirmed || !mounted) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.blockUser(_friendId);
+      if (mounted) Navigator.of(context).pop(true);
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _deleteChat() async {
+    final confirmed = await _confirm(
+      title: 'Delete this chat?',
+      message: 'This removes the conversation history from your chat list.',
+      action: 'Delete',
+    );
+    if (!confirmed || !mounted) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.deleteConversation(_friendId);
+      if (mounted) Navigator.of(context).pop(true);
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is ApiException ? error.message : '$error',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<bool> _confirm({
+    required String title,
+    required String message,
+    required String action,
+  }) async {
+    return await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(title),
+            content: Text(message),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: Text(action),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final friendName =
+        '${widget.friend['full_name'] ?? 'Deng Link connection'}';
+    return ResponsiveAppFrame(
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Chat Settings')),
+        body: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : ListView(
+                children: [
+                  if (_error != null)
+                    MaterialBanner(
+                      content: Text(_error!),
+                      actions: [
+                        TextButton(
+                          onPressed: _loadSettings,
+                          child: const Text('Retry'),
+                        ),
+                      ],
+                    ),
+                  ListTile(
+                    leading: const Icon(Icons.person_outline),
+                    title: Text(friendName),
+                    subtitle: const Text('Settings apply to this conversation'),
+                  ),
+                  const Divider(),
+                  ListTile(
+                    leading: const Icon(Icons.timer_outlined),
+                    title: const Text('Disappearing Messages'),
+                    subtitle: const Text(
+                      'Choose when messages expire for both participants.',
+                    ),
+                    trailing: DropdownButton<int>(
+                      value:
+                          const {
+                            0,
+                            30,
+                            300,
+                            3600,
+                            86400,
+                            604800,
+                          }.contains(_timerSeconds ?? 0)
+                          ? _timerSeconds ?? 0
+                          : 0,
+                      onChanged: _saving
+                          ? null
+                          : (seconds) {
+                              if (seconds != null) {
+                                unawaited(_changeTimer(seconds));
+                              }
+                            },
+                      items: const [
+                        DropdownMenuItem(value: 0, child: Text('Off')),
+                        DropdownMenuItem(value: 30, child: Text('30 sec')),
+                        DropdownMenuItem(value: 300, child: Text('5 min')),
+                        DropdownMenuItem(value: 3600, child: Text('1 hour')),
+                        DropdownMenuItem(value: 86400, child: Text('24 hours')),
+                        DropdownMenuItem(value: 604800, child: Text('7 days')),
+                      ],
+                    ),
+                  ),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.done_all),
+                    title: const Text('Read Receipts'),
+                    subtitle: const Text(
+                      'Let this connection know when you read messages.',
+                    ),
+                    value: _settings['read_receipts'] == true,
+                    onChanged: _saving
+                        ? null
+                        : (value) =>
+                              unawaited(_setBoolean('read_receipts', value)),
+                  ),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.more_horiz),
+                    title: const Text('Typing Indicator'),
+                    subtitle: const Text('Show when either of you is typing.'),
+                    value: _settings['typing_indicator'] == true,
+                    onChanged: _saving
+                        ? null
+                        : (value) =>
+                              unawaited(_setBoolean('typing_indicator', value)),
+                  ),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.push_pin_outlined),
+                    title: const Text('Pin Messages'),
+                    subtitle: Text(
+                      '${(_settings['pinned_message_ids'] as List? ?? const []).length} messages pinned',
+                    ),
+                    value: _settings['pin_messages'] == true,
+                    onChanged: _saving
+                        ? null
+                        : (value) =>
+                              unawaited(_setBoolean('pin_messages', value)),
+                  ),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.photo_library_outlined),
+                    title: const Text('Auto-Save Photos'),
+                    subtitle: Text(
+                      _gallerySupported
+                          ? 'Save received chat photos to your device gallery.'
+                          : 'Gallery auto-save is available on Android and iOS.',
+                    ),
+                    value: _settings['auto_save_photos'] == true,
+                    onChanged: _saving
+                        ? null
+                        : (value) {
+                            if (value && !_gallerySupported) {
+                              setState(
+                                () => _error = 'Gallery auto-save is available on Android and iOS.',
+                              );
+                              return;
+                            }
+                            unawaited(_setBoolean('auto_save_photos', value));
+                          },
+                  ),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.visibility_off_outlined),
+                    title: const Text('Restrict'),
+                    subtitle: const Text(
+                      'Turn off read receipts and typing status for this chat.',
+                    ),
+                    value: _settings['restricted'] == true,
+                    onChanged: _saving
+                        ? null
+                        : (value) =>
+                              unawaited(_setBoolean('restricted', value)),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.lock_outline),
+                    title: const Text('Chat Lock'),
+                    subtitle: Text(
+                      _hasChatLock
+                          ? 'Passcode enabled${_settings['biometric_unlock'] == true ? ' · Biometric unlock' : ''}'
+                          : 'Protect this conversation with a PIN or password.',
+                    ),
+                    trailing: TextButton(
+                      onPressed: _saving
+                          ? null
+                          : _hasChatLock
+                          ? _removeChatLock
+                          : _setChatLock,
+                      child: Text(_hasChatLock ? 'Remove' : 'Set up'),
+                    ),
+                  ),
+                  if (_hasChatLock)
+                    SwitchListTile(
+                      secondary: const Icon(Icons.fingerprint),
+                      title: const Text('Biometric Unlock'),
+                      subtitle: const Text(
+                        'Use this device biometrics after setting a passcode.',
+                      ),
+                      value: _settings['biometric_unlock'] == true,
+                      onChanged: _saving
+                          ? null
+                          : (value) => unawaited(_toggleBiometric(value)),
+                    ),
+                  const Divider(),
+                  ListTile(
+                    leading: const Icon(Icons.block_outlined),
+                    title: const Text('Block'),
+                    subtitle: const Text(
+                      'Remove the friendship and block profile and message access.',
+                    ),
+                    onTap: _saving ? null : _blockFriend,
+                  ),
+                  ListTile(
+                    leading: Icon(
+                      Icons.delete_outline,
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                    title: Text(
+                      'Delete Chat',
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                    subtitle: const Text('Delete this conversation history.'),
+                    onTap: _saving ? null : _deleteChat,
+                  ),
+                  if (_saving)
+                    const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Center(child: CircularProgressIndicator()),
+                    ),
+                ],
+              ),
       ),
     );
   }
@@ -1419,6 +2403,8 @@ class _MessageBubble extends StatelessWidget {
                         url: mediaUrl,
                         mediaType: '${message['media_type'] ?? ''}',
                         fileName: '${message['content'] ?? 'File'}',
+                        fileSize: int.tryParse('${message['media_size']}'),
+                        isMine: isMine,
                       )
                     else if (isCallLog)
                       InkWell(
@@ -1568,17 +2554,21 @@ class _ChatMediaAttachment extends StatelessWidget {
     required this.url,
     required this.mediaType,
     required this.fileName,
+    required this.fileSize,
+    required this.isMine,
   });
 
   final String url;
   final String mediaType;
   final String fileName;
+  final int? fileSize;
+  final bool isMine;
 
   @override
   Widget build(BuildContext context) {
     if (mediaType.startsWith('image/')) {
       return InkWell(
-        onTap: () => unawaited(_openChatMedia(context, url)),
+        onTap: () => unawaited(_showChatImagePreview(context, url)),
         borderRadius: BorderRadius.circular(12),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(12),
@@ -1587,6 +2577,7 @@ class _ChatMediaAttachment extends StatelessWidget {
             width: 250,
             height: 210,
             fit: BoxFit.cover,
+            filterQuality: FilterQuality.high,
             errorBuilder: (context, error, stackTrace) => const SizedBox(
               width: 250,
               height: 150,
@@ -1595,6 +2586,9 @@ class _ChatMediaAttachment extends StatelessWidget {
           ),
         ),
       );
+    }
+    if (mediaType.startsWith('audio/')) {
+      return _VoiceNotePlayer(url: url, isMine: isMine);
     }
     if (mediaType.startsWith('video/')) {
       return SizedBox(
@@ -1617,10 +2611,16 @@ class _ChatMediaAttachment extends StatelessWidget {
             const Icon(Icons.insert_drive_file_outlined),
             const SizedBox(width: 10),
             Expanded(
-              child: Text(
-                fileName,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(fileName, maxLines: 2, overflow: TextOverflow.ellipsis),
+                  if (fileSize != null)
+                    Text(
+                      _formatAttachmentSize(fileSize!),
+                      style: Theme.of(context).textTheme.labelSmall,
+                    ),
+                ],
               ),
             ),
             const Icon(Icons.download_outlined),
@@ -1629,6 +2629,54 @@ class _ChatMediaAttachment extends StatelessWidget {
       ),
     );
   }
+}
+
+Future<void> _showChatImagePreview(BuildContext context, String url) {
+  return showDialog<void>(
+    context: context,
+    builder: (context) => Dialog.fullscreen(
+      backgroundColor: Colors.black,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: InteractiveViewer(
+              minScale: 1,
+              maxScale: 5,
+              child: Center(
+                child: Image.network(
+                  url,
+                  fit: BoxFit.contain,
+                  filterQuality: FilterQuality.high,
+                  errorBuilder: (context, error, stackTrace) => const Icon(
+                    Icons.broken_image_outlined,
+                    color: Colors.white,
+                    size: 56,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          SafeArea(
+            child: Align(
+              alignment: Alignment.topRight,
+              child: IconButton(
+                tooltip: 'Close preview',
+                onPressed: () => Navigator.pop(context),
+                color: Colors.white,
+                icon: const Icon(Icons.close),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+String _formatAttachmentSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
 }
 
 Future<void> _openChatMedia(BuildContext context, String url) async {
@@ -1875,21 +2923,23 @@ class _VoiceNotePlayerState extends State<_VoiceNotePlayer> {
 }
 
 class _OnlineAvatar extends StatelessWidget {
-  const _OnlineAvatar({required this.user, required this.baseUrl});
+  const _OnlineAvatar({required this.user, required this.baseUrl, this.radius});
 
   final Map<String, dynamic> user;
   final String baseUrl;
+  final double? radius;
 
   @override
   Widget build(BuildContext context) {
     final name = '${user['full_name'] ?? 'D'}';
     return Stack(
       children: [
-        CircleAvatar(
-          foregroundImage: user['profile_photo'] == null
+        DengLinkAvatar(
+          imageUrl: user['profile_photo'] == null
               ? null
-              : NetworkImage(_mediaUrl(baseUrl, '${user['profile_photo']}')),
-          child: Text(name.isEmpty ? 'D' : name[0].toUpperCase()),
+              : _mediaUrl(baseUrl, '${user['profile_photo']}'),
+          fallbackText: name,
+          radius: radius ?? 20,
         ),
         if (user['is_online'] == true)
           Positioned(

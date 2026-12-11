@@ -28,8 +28,14 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Deng Link uses your camera for video calls and post photos.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Use Face ID to unlock protected Link Chat conversations.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Deng Link uses your microphone for calls and voice notes.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Deng Link saves received chat photos to your photo library when Auto-Save Photos is enabled.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Deng Link saves received chat photos to your photo library when Auto-Save Photos is enabled.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -11,6 +11,7 @@ import '../app_version.dart';
 import '../l10n/deng_link_strings.dart';
 import '../services/api_service.dart';
 import '../widgets/birthday_change_request_dialog.dart';
+import '../widgets/deng_link_avatar.dart';
 import '../widgets/deng_link_brand.dart';
 import '../widgets/interactive_video_player.dart';
 import '../widgets/responsive_app_frame.dart';
@@ -1793,6 +1794,8 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
               : 'Submit a request for review. Verification is granted by '
                     'Deng Link after review; submitting does not activate a badge.',
         ),
+        const SizedBox(height: 16),
+        _VerificationSubscriptionPanel(api: widget.api),
         if (!isVerified) ...[
           const SizedBox(height: 18),
           FilledButton(
@@ -2676,22 +2679,16 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
                   const ListTile(title: Text('No followers yet.')),
                 for (final follower in followers)
                   ListTile(
-                    leading: CircleAvatar(
-                      backgroundImage:
+                    leading: DengLinkAvatar(
+                      imageUrl:
                           (follower['profile_pic'] ?? follower['profile_photo'])
                               is String
-                          ? NetworkImage(
-                              widget.api.resolveUrl(
-                                '${follower['profile_pic'] ?? follower['profile_photo']}',
-                              ),
+                          ? widget.api.resolveUrl(
+                              '${follower['profile_pic'] ?? follower['profile_photo']}',
                             )
                           : null,
-                      child:
-                          (follower['profile_pic'] ??
-                                  follower['profile_photo']) ==
-                              null
-                          ? const Icon(Icons.person_outline)
-                          : null,
+                      fallbackText: '',
+                      placeholder: const Icon(Icons.person_outline),
                     ),
                     title: Text('${follower['full_name'] ?? 'Member'}'),
                     subtitle: Text('Connected ${follower['created_at'] ?? ''}'),
@@ -3290,6 +3287,15 @@ class _VerificationSubscriptionPanelState
         : providers.isEmpty
         ? null
         : providers.first;
+    final eligibility = _config!['eligibility'] is Map
+        ? _config!['eligibility'] as Map
+        : const <String, dynamic>{};
+    final instructions = _config!['display_payment_instructions'] is Map
+        ? _config!['display_payment_instructions'] as Map
+        : const <String, dynamic>{};
+    final selectedInstructions = selectedProvider == null
+        ? null
+        : instructions[selectedProvider]?.toString().trim();
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -3306,6 +3312,19 @@ class _VerificationSubscriptionPanelState
               'Annual subscription: ${_config!['usd_price']} USD or '
               '${_config!['ssp_price']} SSP.',
             ),
+            const SizedBox(height: 6),
+            Text(
+              'Friends/followers: '
+              '${eligibility['connection_count'] ?? 0} / '
+              '${eligibility['minimum_connections'] ?? _config!['minimum_connections'] ?? 0}'
+              '${eligibility['eligible'] == true ? ' · Eligible' : ' · Requirement not met'}',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: eligibility['eligible'] == true
+                    ? Colors.green.shade700
+                    : Theme.of(context).colorScheme.error,
+              ),
+            ),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
               initialValue: _currency,
@@ -3320,7 +3339,6 @@ class _VerificationSubscriptionPanelState
                       if (value != null) setState(() => _currency = value);
                     },
             ),
-            const SizedBox(height: 8),
             DropdownButtonFormField<String>(
               initialValue: selectedProvider,
               decoration: const InputDecoration(labelText: 'Payment method'),
@@ -3334,6 +3352,20 @@ class _VerificationSubscriptionPanelState
                       if (value != null) setState(() => _provider = value);
                     },
             ),
+            if (selectedInstructions != null &&
+                selectedInstructions.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              SelectableText(
+                selectedInstructions,
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ] else
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text(
+                  'Payment recipient details will appear here after an admin sends them.',
+                ),
+              ),
             const SizedBox(height: 8),
             if (price != null) Text('Amount due: $price $_currency per year.'),
             OutlinedButton.icon(
@@ -3414,7 +3446,9 @@ class _VerificationSubscriptionAdminScreenState
   final _usdController = TextEditingController();
   final _sspController = TextEditingController();
   final _shareController = TextEditingController(text: '100');
+  final _minimumConnectionsController = TextEditingController(text: '0');
   final _linksController = TextEditingController(text: '{}');
+  final Map<String, TextEditingController> _instructionControllers = {};
   bool _loading = true;
   bool _saving = false;
   String? _error;
@@ -3430,7 +3464,11 @@ class _VerificationSubscriptionAdminScreenState
     _usdController.dispose();
     _sspController.dispose();
     _shareController.dispose();
+    _minimumConnectionsController.dispose();
     _linksController.dispose();
+    for (final controller in _instructionControllers.values) {
+      controller.dispose();
+    }
     super.dispose();
   }
 
@@ -3438,10 +3476,24 @@ class _VerificationSubscriptionAdminScreenState
     try {
       final config = await widget.api.getVerificationSubscription();
       if (!mounted) return;
+      final instructions = config['payment_instructions'];
+      final savedInstructions = instructions is Map
+          ? instructions
+          : const <String, dynamic>{};
+      for (final provider in (config['providers'] as List? ?? const [])) {
+        final name = '$provider';
+        final controller = _instructionControllers.putIfAbsent(
+          name,
+          TextEditingController.new,
+        );
+        controller.text = '${savedInstructions[name] ?? ''}';
+      }
       setState(() {
         _usdController.text = '${config['usd_price']}';
         _sspController.text = '${config['ssp_price']}';
         _shareController.text = '${config['founder_share_percent']}';
+        _minimumConnectionsController.text =
+            '${config['minimum_connections'] ?? 0}';
         _linksController.text = const JsonEncoder.withIndent('  ')
             .convert(config['checkout_links'] ?? {});
         _loading = false;
@@ -3461,6 +3513,9 @@ class _VerificationSubscriptionAdminScreenState
     final usd = double.tryParse(_usdController.text.trim());
     final ssp = double.tryParse(_sspController.text.trim());
     final share = int.tryParse(_shareController.text.trim());
+    final minimumConnections = int.tryParse(
+      _minimumConnectionsController.text.trim(),
+    );
     dynamic decodedLinks;
     try {
       decodedLinks = jsonDecode(_linksController.text);
@@ -3471,12 +3526,13 @@ class _VerificationSubscriptionAdminScreenState
     if (usd == null ||
         ssp == null ||
         share == null ||
+        minimumConnections == null ||
         decodedLinks is! Map<String, dynamic> ||
         share < 0 ||
-        share > 100) {
+        share > 100 ||
+        minimumConnections < 0) {
       setState(
-        () => _error =
-            'Enter valid prices, a 0–100 share, and a JSON checkout-link map.',
+        () => _error = 'Enter valid prices, a 0–100 share, a nonnegative connection requirement, and a JSON checkout-link map.',
       );
       return;
     }
@@ -3489,9 +3545,15 @@ class _VerificationSubscriptionAdminScreenState
         usdPrice: usd,
         sspPrice: ssp,
         founderSharePercent: share,
+        minimumConnections: minimumConnections,
         checkoutLinks: decodedLinks.map(
           (key, value) => MapEntry(key, '$value'),
         ),
+        paymentInstructions: {
+          for (final entry in _instructionControllers.entries)
+            if (entry.value.text.trim().isNotEmpty)
+              entry.key: entry.value.text.trim(),
+        },
       );
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -3533,6 +3595,14 @@ class _VerificationSubscriptionAdminScreenState
           ),
         ),
         TextField(
+          controller: _minimumConnectionsController,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+            labelText: 'Minimum required friends/followers',
+            helperText: 'Eligibility counts accepted friend connections.',
+          ),
+        ),
+        TextField(
           controller: _linksController,
           minLines: 5,
           maxLines: 12,
@@ -3542,6 +3612,21 @@ class _VerificationSubscriptionAdminScreenState
                 'Example: {"Stripe":"https://…","m-Gurush":"https://…"}',
           ),
         ),
+        for (final entry in _instructionControllers.entries)
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: TextField(
+              controller: entry.value,
+              minLines: 2,
+              maxLines: 5,
+              decoration: InputDecoration(
+                labelText: '${entry.key} payment instructions',
+                helperText:
+                    'Available placeholders: {usd_price}, {ssp_price}, '
+                    '{user_name}, {request_id}, {checkout_link}.',
+              ),
+            ),
+          ),
         if (_error != null)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
@@ -3557,7 +3642,7 @@ class _VerificationSubscriptionAdminScreenState
                   dimension: 18,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
-              : const Text('Save pricing and checkout links'),
+              : const Text('Save verification settings'),
         ),
       ],
     );
@@ -3667,6 +3752,7 @@ class _VerificationPaymentsAdminScreenState
                                 .toString(),
                             height: 180,
                             fit: BoxFit.contain,
+                            filterQuality: FilterQuality.high,
                           ),
                         ),
                       Row(
@@ -4625,6 +4711,7 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
   List<Map<String, dynamic>> _supportTickets = [];
   List<Map<String, dynamic>> _activeBroadcasts = [];
   List<Map<String, dynamic>> _contentReports = [];
+  final Set<int> _sendingPaymentDetails = {};
 
   @override
   void initState() {
@@ -4699,6 +4786,75 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
   Future<void> _loadVerificationRequests() async {
     final requests = await widget.api.getAdminVerificationRequests();
     if (mounted) setState(() => _verificationRequests = requests);
+  }
+
+  Future<void> _sendVerificationPaymentDetails(int requestId) async {
+    try {
+      final config = await widget.api.getVerificationSubscription();
+      final providers = (config['providers'] as List? ?? const [])
+          .map((provider) => '$provider')
+          .toList();
+      if (providers.isEmpty) {
+        throw const ApiException(
+          'No verification payment providers are configured.',
+        );
+      }
+      if (!mounted) return;
+      var selectedProvider = providers.first;
+      final provider = await showDialog<String>(
+        context: context,
+        builder: (context) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('Send payment details'),
+            content: DropdownButtonFormField<String>(
+              initialValue: selectedProvider,
+              decoration: const InputDecoration(labelText: 'Payment method'),
+              items: [
+                for (final item in providers)
+                  DropdownMenuItem(value: item, child: Text(item)),
+              ],
+              onChanged: (value) {
+                if (value != null) {
+                  setDialogState(() => selectedProvider = value);
+                }
+              },
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, selectedProvider),
+                child: const Text('Send'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (provider == null || !mounted) return;
+      setState(() => _sendingPaymentDetails.add(requestId));
+      await widget.api.sendVerificationPaymentDetails(
+        requestId: requestId,
+        provider: provider,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Payment details sent by notification and Link Chat.'),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(error is ApiException ? error.message : '$error'),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sendingPaymentDetails.remove(requestId));
+    }
   }
 
   Future<void> _loadSupportTickets() async {
@@ -5613,6 +5769,7 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
                       child: Image.network(
                         resolvedMediaUrl,
                         fit: BoxFit.contain,
+                        filterQuality: FilterQuality.high,
                         errorBuilder: (context, error, stackTrace) =>
                             const Text('Media preview could not be loaded.'),
                       ),
@@ -5662,6 +5819,7 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
                               width: 48,
                               height: 48,
                               fit: BoxFit.cover,
+                              filterQuality: FilterQuality.high,
                               errorBuilder: (context, error, stackTrace) =>
                                   const Icon(Icons.broken_image_outlined),
                             ),
@@ -5735,6 +5893,17 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
                       children: [
                         Text('User ID: ${req['user_id'] ?? ''}'),
                         Text(
+                          'Friends/followers: '
+                          '${req['connection_count'] ?? 0} / '
+                          '${req['minimum_connections'] ?? 0}'
+                          '${req['eligible'] == true ? ' · Eligible' : ' · Requirement not met'}',
+                          style: TextStyle(
+                            color: req['eligible'] == true
+                                ? Colors.green.shade700
+                                : Theme.of(context).colorScheme.error,
+                          ),
+                        ),
+                        Text(
                           '${req['created_at'] ?? ''}',
                           style: const TextStyle(
                             fontSize: 11,
@@ -5743,25 +5912,38 @@ class _AdminControlsScreenState extends State<_AdminControlsScreen>
                         ),
                       ],
                     ),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        TextButton(
-                          onPressed: () => _decideVerification(
-                            int.parse('${req['id']}'),
-                            'approved',
+                    trailing:
+                        _sendingPaymentDetails.contains(
+                          int.tryParse('${req['id']}'),
+                        )
+                        ? const SizedBox.square(
+                            dimension: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : PopupMenuButton<String>(
+                            onSelected: (action) {
+                              final id = int.parse('${req['id']}');
+                              if (action == 'payment_details') {
+                                unawaited(_sendVerificationPaymentDetails(id));
+                              } else {
+                                unawaited(_decideVerification(id, action));
+                              }
+                            },
+                            itemBuilder: (context) => const [
+                              PopupMenuItem(
+                                value: 'payment_details',
+                                child: Text('Send Payment Details'),
+                              ),
+                              PopupMenuItem(
+                                value: 'approved',
+                                child: Text('Approve'),
+                              ),
+                              PopupMenuItem(
+                                value: 'declined',
+                                child: Text('Decline'),
+                              ),
+                            ],
                           ),
-                          child: const Text('Approve'),
-                        ),
-                        TextButton(
-                          onPressed: () => _decideVerification(
-                            int.parse('${req['id']}'),
-                            'declined',
-                          ),
-                          child: const Text('Decline'),
-                        ),
-                      ],
-                    ),
                   ),
                 );
               },

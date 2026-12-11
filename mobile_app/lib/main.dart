@@ -310,16 +310,11 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   Future<void> _logOut() async {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
-    final pendingHeartbeat = _heartbeatRequest;
-    if (pendingHeartbeat != null) await pendingHeartbeat;
-    try {
-      await _api.logOut();
-    } catch (error) {
-      _messengerKey.currentState?.showSnackBar(
-        SnackBar(content: Text('Could not log out: $error')),
-      );
-      return;
-    }
+    unawaited(
+      _api.logOut().catchError((Object error) {
+        debugPrint('Local logout initialization failed: $error');
+      }),
+    );
     if (!mounted) return;
     setState(() {
       _profile = null;

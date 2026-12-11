@@ -993,6 +993,24 @@ void main() {
       if (request.url.path == '/messages/11' && request.method == 'GET') {
         return http.Response(jsonEncode({'messages': []}), 200);
       }
+      if (request.url.path == '/messages/11/settings' &&
+          request.method == 'GET') {
+        return http.Response(
+          jsonEncode({
+            'settings': {
+              'read_receipts': true,
+              'typing_indicator': true,
+              'pin_messages': true,
+              'auto_save_photos': false,
+              'restricted': false,
+              'biometric_unlock': false,
+              'pinned_message_ids': [],
+            },
+            'has_chat_lock': false,
+          }),
+          200,
+        );
+      }
       if (request.url.path == '/messages/11/timer' && request.method == 'GET') {
         return http.Response(jsonEncode({'duration_seconds': null}), 200);
       }

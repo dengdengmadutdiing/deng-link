@@ -18,6 +18,7 @@ import 'live_broadcast_screen.dart';
 import 'live_viewer_screen.dart';
 import 'community_quick_hub_screen.dart';
 import '../widgets/interactive_video_player.dart';
+import '../widgets/deng_link_avatar.dart';
 import '../widgets/input_language_picker.dart';
 import '../widgets/emoji_sticker_picker.dart';
 
@@ -54,6 +55,8 @@ class _HomeScreenState extends State<HomeScreen> {
   final TextEditingController _headlineController = TextEditingController();
   final TextEditingController _friendSearchController = TextEditingController();
   final ScrollController _feedScrollController = ScrollController();
+  final GlobalKey<RefreshIndicatorState> _feedRefreshKey =
+      GlobalKey<RefreshIndicatorState>();
   final List<Map<String, dynamic>> _notifications = [];
   final List<Map<String, dynamic>> _messages = [];
   final Map<String, List<Map<String, dynamic>>> _incomingCallCandidates = {};
@@ -116,10 +119,15 @@ class _HomeScreenState extends State<HomeScreen> {
     final cachedNotifications = widget.api.cachedNotifications;
     final notifications = cachedNotifications?['notifications'];
     if (notifications is List) {
-      _notifications.addAll(notifications.whereType<Map<String, dynamic>>());
+      _notifications.addAll(
+        notifications.whereType<Map<String, dynamic>>().where(
+          _isFeedNotification,
+        ),
+      );
     }
-    _unreadNotifications =
-        int.tryParse('${cachedNotifications?['unread_count'] ?? 0}') ?? 0;
+    _unreadNotifications = _notifications
+        .where((notification) => notification['read_at'] == null)
+        .length;
     _eventSubscription = widget.api.events.listen(_handleEvent);
     for (final event in widget.api.takePendingIncomingCalls()) {
       _handleEvent(event);
@@ -151,7 +159,6 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     final type = event['type'];
     if (const {
-      'message',
       'friend_request',
       'friend_accepted',
       'friend_declined',
@@ -348,7 +355,11 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _notifications
           ..clear()
-          ..addAll(notifications.whereType<Map<String, dynamic>>());
+          ..addAll(
+            notifications.whereType<Map<String, dynamic>>().where(
+              _isFeedNotification,
+            ),
+          );
         _unreadNotifications = response['unread_count'] as int;
         _notificationsError = null;
       });
@@ -540,6 +551,7 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
     unawaited(_refreshUnreadMessages());
+    unawaited(_loadFriends());
   }
 
   Future<void> _handleIncomingCall(Map<String, dynamic> event) async {
@@ -603,6 +615,9 @@ class _HomeScreenState extends State<HomeScreen> {
               api: widget.api,
               otherUserId: otherUserId,
               otherUserName: name,
+              otherUserProfilePhoto:
+                  friend?['profile_photo']?.toString() ??
+                  friend?['avatar_url']?.toString(),
               callId: callId,
               isVideo: isVideo,
               isIncoming: true,
@@ -763,6 +778,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_isPosting) return;
     final content = _postController.text.trim();
     final postType = _selectedPostType;
+    final uploadedFromStream = _selectedMediaStream != null;
     if (content.isEmpty &&
         _selectedMedia == null &&
         _selectedMediaStream == null) {
@@ -808,7 +824,19 @@ class _HomeScreenState extends State<HomeScreen> {
       Navigator.of(context).pop(createdPost);
     } catch (error) {
       if (mounted) {
-        _showMessage(error is ApiException ? error.message : '$error');
+        if (uploadedFromStream) {
+          setState(() {
+            _selectedMediaStream = null;
+            _selectedMediaSize = null;
+            _selectedMediaName = null;
+          });
+        }
+        final message = error is ApiException ? error.message : '$error';
+        _showMessage(
+          uploadedFromStream
+              ? '$message Select the video again to retry.'
+              : message,
+        );
       }
     } finally {
       if (mounted) setState(() => _isPosting = false);
@@ -1508,6 +1536,7 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
     unawaited(_refreshUnreadMessages());
+    unawaited(_loadFriends());
   }
 
   void _messageSeller(String sellerName) {
@@ -1573,14 +1602,17 @@ class _HomeScreenState extends State<HomeScreen> {
   void _createStory() => unawaited(_openCreatePostSheet(postType: 'story'));
 
   void _launchLiveBroadcast() {
-    unawaited(
-      Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (context) =>
-              LiveBroadcastScreen(api: widget.api, profile: widget.profile),
-        ),
+    unawaited(_openLiveBroadcast());
+  }
+
+  Future<void> _openLiveBroadcast() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (context) =>
+            LiveBroadcastScreen(api: widget.api, profile: widget.profile),
       ),
     );
+    if (mounted) await _loadInitialContent();
   }
 
   Future<void> _openCreatePostSheet({
@@ -1618,38 +1650,6 @@ class _HomeScreenState extends State<HomeScreen> {
                   'event' => 'Create an Event',
                   _ => 'Create Post',
                 }),
-                actions: [
-                  TextButton(
-                    onPressed: _isPosting
-                        ? null
-                        : () {
-                            final request = _publishPost();
-                            setSheetState(() {});
-                            unawaited(
-                              request.whenComplete(() {
-                                if (sheetContext.mounted) {
-                                  setSheetState(() {});
-                                }
-                              }),
-                            );
-                          },
-                    child: _isPosting
-                        ? const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              SizedBox.square(
-                                dimension: 14,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              ),
-                              SizedBox(width: 8),
-                              Text('Posting...'),
-                            ],
-                          )
-                        : const Text('Publish'),
-                  ),
-                ],
               ),
               body: SafeArea(
                 child: SingleChildScrollView(
@@ -2014,17 +2014,17 @@ class _HomeScreenState extends State<HomeScreen> {
                 color: const Color(0xFF0D47A1),
                 child: Row(
                   children: [
-                    CircleAvatar(
+                    DengLinkAvatar(
+                      imageUrl: photo == null
+                          ? null
+                          : _absoluteMediaUrl(widget.api.baseUrl, photo),
+                      fallbackText: name,
                       radius: 27,
                       backgroundColor: Colors.white,
-                      backgroundImage: photo == null
-                          ? null
-                          : NetworkImage(
-                              _absoluteMediaUrl(widget.api.baseUrl, photo),
-                            ),
-                      child: photo == null
-                          ? const Icon(Icons.person, color: Color(0xFF0D47A1))
-                          : null,
+                      placeholder: const Icon(
+                        Icons.person,
+                        color: Color(0xFF0D47A1),
+                      ),
                     ),
                     const SizedBox(width: 14),
                     Expanded(
@@ -2205,88 +2205,94 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildFeed() {
     final profile = widget.profile;
-    return ListView(
-      controller: _feedScrollController,
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
-      children: [
-        _ComposerLauncherCard(
-          name: profile['full_name']?.toString() ?? 'Deng Link member',
-          profilePhoto: profile['profile_photo']?.toString(),
-          baseUrl: widget.api.baseUrl,
-          onOpen: _createPost,
-          onOpenProfile: _showProfile,
-          onLiveVideo: _launchLiveBroadcast,
-          onPickMedia: _createPostWithMedia,
-          onFeeling: () => unawaited(_addFeelingFromLauncher()),
-        ),
-        const SizedBox(height: 12),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  'Daily Moments',
-                  style: Theme.of(context).textTheme.titleMedium
-                      ?.copyWith(fontWeight: FontWeight.w800),
-                ),
-              ),
-              TextButton(
-                onPressed: () => setState(() => _selectedTab = 2),
-                child: const Text('View Link Clips'),
-              ),
-            ],
+    return RefreshIndicator(
+      key: _feedRefreshKey,
+      onRefresh: _loadInitialContent,
+      child: ListView(
+        controller: _feedScrollController,
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+        children: [
+          _ComposerLauncherCard(
+            name: profile['full_name']?.toString() ?? 'Deng Link member',
+            profilePhoto: profile['profile_photo']?.toString(),
+            baseUrl: widget.api.baseUrl,
+            onOpen: _createPost,
+            onOpenProfile: _showProfile,
+            onLiveVideo: _launchLiveBroadcast,
+            onPickMedia: _createPostWithMedia,
+            onFeeling: () => unawaited(_addFeelingFromLauncher()),
           ),
-        ),
-        _StoriesStrip(
-          stories: _stories,
-          baseUrl: widget.api.baseUrl,
-          profile: profile,
-          onCreateStory: _createStory,
-          onOpenStory: _showPostDetails,
-        ),
-        const SizedBox(height: 12),
-        if (_isLoadingFeed)
-          const Padding(
-            padding: EdgeInsets.all(30),
-            child: Center(child: CircularProgressIndicator()),
-          )
-        else if (_feedError != null)
-          _FeedError(message: _feedError!, onRetry: _loadInitialContent)
-        else if (_posts.isEmpty)
-          _EmptyTab(
-            icon: Icons.dynamic_feed_outlined,
-            title: 'Your Link Stream starts here',
-            detail: 'Share a moment or see what your community is saying.',
-          )
-        else
-          for (final post in _posts)
-            _PostCard(
-              post: post,
-              baseUrl: widget.api.baseUrl,
-              currentUserId: int.tryParse('${widget.profile['id']}') ?? -1,
-              currentUserProfilePhoto:
-                  (widget.profile['profile_pic'] ??
-                          widget.profile['profile_photo'])
-                      ?.toString(),
-              canEdit: _postWithinEditWindow(post),
-              onComment: () => _showComments(post),
-              onShare: () => _sharePost(post),
-              onSave: () => _toggleSavedPost(post),
-              onReact: () => _chooseReaction(post),
-              onEdit: () => _editPost(post),
-              onDelete: () => _deletePost(post),
-              onTogglePin: () => _togglePostPin(post),
-              onCopyLink: () => _copyPostLink(post),
-              onToggleNotifications: () => _togglePostNotifications(post),
-              notificationsOff: _mutedPostIds.contains(
-                int.tryParse('${post['id']}'),
-              ),
-              onHide: () => _hidePost(post),
-              onReport: () => _reportPost(post),
-              onOpenProfile: () => _openUserProfile({'id': post['author_id']}),
+          const SizedBox(height: 12),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Daily Moments',
+                    style: Theme.of(context).textTheme.titleMedium
+                        ?.copyWith(fontWeight: FontWeight.w800),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => setState(() => _selectedTab = 2),
+                  child: const Text('View Link Clips'),
+                ),
+              ],
             ),
-      ],
+          ),
+          _StoriesStrip(
+            stories: _stories,
+            baseUrl: widget.api.baseUrl,
+            profile: profile,
+            onCreateStory: _createStory,
+            onOpenStory: _showPostDetails,
+          ),
+          const SizedBox(height: 12),
+          if (_isLoadingFeed)
+            const Padding(
+              padding: EdgeInsets.all(30),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (_feedError != null)
+            _FeedError(message: _feedError!, onRetry: _loadInitialContent)
+          else if (_posts.isEmpty)
+            _EmptyTab(
+              icon: Icons.dynamic_feed_outlined,
+              title: 'Your Link Stream starts here',
+              detail: 'Share a moment or see what your community is saying.',
+            )
+          else
+            for (final post in _posts)
+              _PostCard(
+                post: post,
+                baseUrl: widget.api.baseUrl,
+                currentUserId: int.tryParse('${widget.profile['id']}') ?? -1,
+                currentUserProfilePhoto:
+                    (widget.profile['profile_pic'] ??
+                            widget.profile['profile_photo'])
+                        ?.toString(),
+                canEdit: _postWithinEditWindow(post),
+                onComment: () => _showComments(post),
+                onShare: () => _sharePost(post),
+                onSave: () => _toggleSavedPost(post),
+                onReact: () => _chooseReaction(post),
+                onEdit: () => _editPost(post),
+                onDelete: () => _deletePost(post),
+                onTogglePin: () => _togglePostPin(post),
+                onCopyLink: () => _copyPostLink(post),
+                onToggleNotifications: () => _togglePostNotifications(post),
+                notificationsOff: _mutedPostIds.contains(
+                  int.tryParse('${post['id']}'),
+                ),
+                onHide: () => _hidePost(post),
+                onReport: () => _reportPost(post),
+                onOpenProfile: () =>
+                    _openUserProfile({'id': post['author_id']}),
+              ),
+        ],
+      ),
     );
   }
 
@@ -2799,28 +2805,36 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   IconData _notificationIcon(dynamic eventType) => switch (eventType) {
-    'global_alert' => Icons.campaign_outlined,
-    'message' => Icons.forum_outlined,
-    'friend_request' || 'friend_accepted' => Icons.people_outline,
+    'friend_accepted' => Icons.people_outline,
     'post_comment' => Icons.chat_bubble_outline,
     'post_like' => Icons.favorite_border,
-    'post_share' => Icons.repeat,
+    'post_mention' || 'post_tag' => Icons.alternate_email,
+    'verification_payment_details' => Icons.payments_outlined,
     _ => Icons.notifications_active_outlined,
   };
 
   String _notificationTitle(Map<String, dynamic> notification) {
     final actor = notification['actor_name'] ?? 'A Deng Link member';
     return switch (notification['event_type']) {
-      'global_alert' => 'Deng Link global alert',
-      'message' => '$actor sent you a message',
-      'friend_request' => '$actor sent a connection request',
       'friend_accepted' => '$actor accepted your connection request',
       'post_like' => '$actor cheered on your post',
       'post_comment' => '$actor replied to your post',
-      'post_share' => '$actor spread your post',
+      'post_mention' => '$actor mentioned you in a post',
+      'post_tag' => '$actor tagged you in a post',
+      'verification_payment_details' =>
+        'Payment instructions for Blue Tick verification',
       _ => 'Deng Link update',
     };
   }
+
+  bool _isFeedNotification(Map<String, dynamic> notification) => const {
+    'friend_accepted',
+    'post_comment',
+    'post_like',
+    'post_mention',
+    'post_tag',
+    'verification_payment_details',
+  }.contains(notification['event_type']);
 
   String _notificationDetail(Map<String, dynamic> notification) {
     final detail = notification['detail']?.toString().trim() ?? '';
@@ -2830,27 +2844,24 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _openNotification(Map<String, dynamic> notification) {
     final eventType = notification['event_type'];
-    if (eventType == 'message') {
-      final actorId = int.tryParse('${notification['actor_id']}');
-      final friend = _friends.cast<Map<String, dynamic>?>().firstWhere(
-        (item) => int.tryParse('${item?['id']}') == actorId,
-        orElse: () => null,
-      );
-      if (friend == null) {
-        unawaited(_showMessenger());
-      } else {
-        unawaited(_openChat(friend));
+    if (eventType == 'verification_payment_details') {
+      final adminId = int.tryParse('${notification['actor_id']}');
+      if (adminId != null) {
+        unawaited(
+          _openChat({
+            'id': adminId,
+            'full_name': notification['actor_name'] ?? 'Deng Link Support',
+            'is_verification_contact': true,
+          }),
+        );
       }
-    } else if (eventType == 'friend_request' ||
-        eventType == 'friend_accepted') {
+      return;
+    }
+    if (eventType == 'friend_accepted') {
       setState(() => _selectedTab = 1);
     } else {
       setState(() => _selectedTab = 0);
-      if (const {
-        'post_comment',
-        'post_like',
-        'post_share',
-      }.contains(eventType)) {
+      if (const {'post_comment', 'post_like'}.contains(eventType)) {
         final postId = int.tryParse('${notification['target_id']}');
         final allPosts = [..._posts, ..._stories, ..._reels];
         final postIndex = allPosts.indexWhere(
@@ -3118,6 +3129,22 @@ class _HomeScreenState extends State<HomeScreen> {
         onTap: () {
           setState(() => _selectedTab = index);
           if (index == 3) unawaited(_markNotificationsRead());
+          if (index == 0) {
+            if (_feedScrollController.hasClients) {
+              unawaited(
+                _feedScrollController.animateTo(
+                  0,
+                  duration: const Duration(milliseconds: 350),
+                  curve: Curves.easeOutCubic,
+                ),
+              );
+            }
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _selectedTab == 0) {
+                unawaited(_feedRefreshKey.currentState?.show());
+              }
+            });
+          }
         },
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 0, vertical: 3),
@@ -3222,15 +3249,11 @@ class _ComposerLauncherCard extends StatelessWidget {
                 InkWell(
                   customBorder: const CircleBorder(),
                   onTap: onOpenProfile,
-                  child: CircleAvatar(
-                    foregroundImage: profilePhoto == null
+                  child: DengLinkAvatar(
+                    imageUrl: profilePhoto == null
                         ? null
-                        : NetworkImage(
-                            _absoluteMediaUrl(baseUrl, profilePhoto!),
-                          ),
-                    child: profilePhoto == null
-                        ? Text(name.isEmpty ? 'D' : name[0].toUpperCase())
-                        : null,
+                        : _absoluteMediaUrl(baseUrl, profilePhoto!),
+                    fallbackText: name,
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -3365,13 +3388,11 @@ class _ComposerCard extends StatelessWidget {
             ),
             Row(
               children: [
-                CircleAvatar(
-                  foregroundImage: profilePhoto == null
+                DengLinkAvatar(
+                  imageUrl: profilePhoto == null
                       ? null
-                      : NetworkImage(_absoluteMediaUrl(baseUrl, profilePhoto!)),
-                  child: profilePhoto == null
-                      ? Text(name.isEmpty ? 'D' : name[0].toUpperCase())
-                      : null,
+                      : _absoluteMediaUrl(baseUrl, profilePhoto!),
+                  fallbackText: name,
                 ),
                 const SizedBox(width: 10),
                 Expanded(
@@ -3516,7 +3537,7 @@ class _ComposerCard extends StatelessWidget {
                               child: CircularProgressIndicator(strokeWidth: 2),
                             ),
                             SizedBox(width: 8),
-                            Text('Posting...'),
+                            Text('Publishing...'),
                           ],
                         )
                       : const Text('Publish'),
@@ -3782,6 +3803,7 @@ class _StoriesStrip extends StatelessWidget {
                             child: Image.network(
                               _absoluteMediaUrl(baseUrl, profilePhoto),
                               fit: BoxFit.cover,
+                              filterQuality: FilterQuality.high,
                             ),
                           ),
                   ),
@@ -3859,21 +3881,13 @@ class _StoriesStrip extends StatelessWidget {
                         colors: [Color(0xFF0D47A1), Color(0xFFF59E0B)],
                       ),
                     ),
-                    child: CircleAvatar(
+                    child: DengLinkAvatar(
+                      imageUrl: authorPhoto == null
+                          ? null
+                          : _absoluteMediaUrl(baseUrl, authorPhoto),
+                      fallbackText: authorName,
                       radius: 18,
                       backgroundColor: Colors.white,
-                      foregroundImage: authorPhoto == null
-                          ? null
-                          : NetworkImage(
-                              _absoluteMediaUrl(baseUrl, authorPhoto),
-                            ),
-                      child: authorPhoto == null
-                          ? Text(
-                              authorName.isEmpty
-                                  ? 'D'
-                                  : authorName[0].toUpperCase(),
-                            )
-                          : null,
                     ),
                   ),
                 ),
@@ -4027,15 +4041,11 @@ class _PostCard extends StatelessWidget {
                     InkWell(
                       customBorder: const CircleBorder(),
                       onTap: onOpenProfile,
-                      child: CircleAvatar(
-                        foregroundImage: profilePhoto == null
+                      child: DengLinkAvatar(
+                        imageUrl: profilePhoto == null
                             ? null
-                            : NetworkImage(
-                                _absoluteMediaUrl(baseUrl, profilePhoto),
-                              ),
-                        child: profilePhoto == null
-                            ? Text(name.isEmpty ? 'D' : name[0].toUpperCase())
-                            : null,
+                            : _absoluteMediaUrl(baseUrl, profilePhoto),
+                        fallbackText: name,
                       ),
                     ),
                     if (post['author_is_online'] == true)
@@ -4330,6 +4340,7 @@ class _PostMedia extends StatelessWidget {
           width: double.infinity,
           height: height,
           fit: BoxFit.cover,
+          filterQuality: FilterQuality.high,
           errorBuilder: (context, error, stackTrace) =>
               _mediaPlaceholder(context),
         ),
@@ -4509,11 +4520,11 @@ class _FriendAvatar extends StatelessWidget {
   Widget build(BuildContext context) {
     return Stack(
       children: [
-        CircleAvatar(
-          foregroundImage: profilePhoto == null
+        DengLinkAvatar(
+          imageUrl: profilePhoto == null
               ? null
-              : NetworkImage(_absoluteMediaUrl(baseUrl, profilePhoto!)),
-          child: Text(name.isEmpty ? 'D' : name[0].toUpperCase()),
+              : _absoluteMediaUrl(baseUrl, profilePhoto!),
+          fallbackText: name,
         ),
         if (isOnline)
           Positioned(
@@ -4858,9 +4869,9 @@ class _CommentsSheetState extends State<_CommentsSheet> {
         reason: 'Inappropriate comment',
       );
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Comment report submitted.')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Comment report submitted.')),
+      );
     } catch (error) {
       if (mounted) {
         setState(
@@ -4907,7 +4918,10 @@ class _CommentsSheetState extends State<_CommentsSheet> {
               ),
               ListTile(
                 leading: const Icon(Icons.delete_outline, color: Colors.red),
-                title: const Text('Delete', style: TextStyle(color: Colors.red)),
+                title: const Text(
+                  'Delete',
+                  style: TextStyle(color: Colors.red),
+                ),
                 onTap: () => Navigator.pop(context, 'delete'),
               ),
             ] else
@@ -5022,19 +5036,17 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 GestureDetector(
-                                  onTap: () => unawaited(
-                                    _showCommentActions(comment),
-                                  ),
-                                  onLongPress: () => unawaited(
-                                    _showCommentActions(comment),
-                                  ),
+                                  onTap: () =>
+                                      unawaited(_showCommentActions(comment)),
+                                  onLongPress: () =>
+                                      unawaited(_showCommentActions(comment)),
                                   child: Container(
                                     width: double.infinity,
                                     padding: const EdgeInsets.all(10),
                                     decoration: BoxDecoration(
-                                      color: Theme.of(
-                                        context,
-                                      ).colorScheme.surfaceContainerHighest,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .surfaceContainerHighest,
                                       borderRadius: BorderRadius.circular(14),
                                     ),
                                     child: Column(
@@ -5046,8 +5058,9 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                                         ),
                                         if (comment['media_url'] is String)
                                           Padding(
-                                            padding:
-                                                const EdgeInsets.only(top: 6),
+                                            padding: const EdgeInsets.only(
+                                              top: 6,
+                                            ),
                                             child: Image.network(
                                               _absoluteMediaUrl(
                                                 widget.api.baseUrl,
@@ -5055,6 +5068,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                                               ),
                                               height: 180,
                                               fit: BoxFit.cover,
+                                              filterQuality: FilterQuality.high,
                                             ),
                                           ),
                                       ],
@@ -5089,9 +5103,8 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                                     if (comment['user_id'] ==
                                         widget.currentUserId) ...[
                                       TextButton.icon(
-                                        onPressed: () => unawaited(
-                                          _editComment(comment),
-                                        ),
+                                        onPressed: () =>
+                                            unawaited(_editComment(comment)),
                                         icon: const Icon(
                                           Icons.edit_outlined,
                                           size: 16,
@@ -5099,9 +5112,8 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                                         label: const Text('Edit'),
                                       ),
                                       TextButton.icon(
-                                        onPressed: () => unawaited(
-                                          _deleteComment(comment),
-                                        ),
+                                        onPressed: () =>
+                                            unawaited(_deleteComment(comment)),
                                         icon: const Icon(
                                           Icons.delete_outline,
                                           size: 16,
@@ -5110,9 +5122,8 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                                       ),
                                     ] else
                                       TextButton.icon(
-                                        onPressed: () => unawaited(
-                                          _reportComment(comment),
-                                        ),
+                                        onPressed: () =>
+                                            unawaited(_reportComment(comment)),
                                         icon: const Icon(
                                           Icons.flag_outlined,
                                           size: 16,
@@ -5126,9 +5137,8 @@ class _CommentsSheetState extends State<_CommentsSheet> {
                             trailing: comment['user_id'] == widget.currentUserId
                                 ? IconButton(
                                     tooltip: 'Comment actions',
-                                    onPressed: () => unawaited(
-                                      _showCommentActions(comment),
-                                    ),
+                                    onPressed: () =>
+                                        unawaited(_showCommentActions(comment)),
                                     icon: const Icon(Icons.more_vert),
                                   )
                                 : null,
@@ -5371,6 +5381,7 @@ class _ReelPageState extends State<_ReelPage> {
       return Image.network(
         _absoluteMediaUrl(widget.baseUrl, mediaUrl),
         fit: BoxFit.cover,
+        filterQuality: FilterQuality.high,
         errorBuilder: (context, error, stackTrace) => const Center(
           child: Icon(
             Icons.broken_image_outlined,
@@ -5528,20 +5539,12 @@ class _ReelPageState extends State<_ReelPage> {
               children: [
                 Row(
                   children: [
-                    CircleAvatar(
-                      radius: 15,
-                      foregroundImage: authorPhoto == null
+                    DengLinkAvatar(
+                      imageUrl: authorPhoto == null
                           ? null
-                          : NetworkImage(
-                              _absoluteMediaUrl(widget.baseUrl, authorPhoto),
-                            ),
-                      child: authorPhoto == null
-                          ? Text(
-                              authorName.isEmpty
-                                  ? 'D'
-                                  : authorName[0].toUpperCase(),
-                            )
-                          : null,
+                          : _absoluteMediaUrl(widget.baseUrl, authorPhoto),
+                      fallbackText: authorName,
+                      radius: 15,
                     ),
                     const SizedBox(width: 8),
                     Expanded(
@@ -5738,22 +5741,16 @@ class _CreatorDashboardScreen extends StatelessWidget {
                 const Divider(),
                 for (final follower in followers)
                   ListTile(
-                    leading: CircleAvatar(
-                      backgroundImage:
+                    leading: DengLinkAvatar(
+                      imageUrl:
                           (follower['profile_pic'] ?? follower['profile_photo'])
                               is String
-                          ? NetworkImage(
-                              api.resolveUrl(
-                                '${follower['profile_pic'] ?? follower['profile_photo']}',
-                              ),
+                          ? api.resolveUrl(
+                              '${follower['profile_pic'] ?? follower['profile_photo']}',
                             )
                           : null,
-                      child:
-                          (follower['profile_pic'] ??
-                                  follower['profile_photo']) ==
-                              null
-                          ? const Icon(Icons.person_outline)
-                          : null,
+                      fallbackText: '',
+                      placeholder: const Icon(Icons.person_outline),
                     ),
                     title: Text('${follower['full_name'] ?? 'Member'}'),
                     subtitle: Text('Connected ${follower['created_at'] ?? ''}'),

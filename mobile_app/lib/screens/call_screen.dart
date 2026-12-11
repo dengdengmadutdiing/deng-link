@@ -6,6 +6,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../services/api_service.dart';
+import '../widgets/deng_link_avatar.dart';
 import '../widgets/responsive_app_frame.dart';
 
 class CallScreen extends StatefulWidget {
@@ -13,6 +14,7 @@ class CallScreen extends StatefulWidget {
     required this.api,
     required this.otherUserId,
     required this.otherUserName,
+    this.otherUserProfilePhoto,
     required this.callId,
     required this.isVideo,
     required this.isIncoming,
@@ -27,6 +29,7 @@ class CallScreen extends StatefulWidget {
   final ApiService api;
   final int otherUserId;
   final String otherUserName;
+  final String? otherUserProfilePhoto;
   final String callId;
   final bool isVideo;
   final bool isIncoming;
@@ -543,9 +546,20 @@ class _CallScreenState extends State<CallScreen> {
       final seconds = (_duration.inSeconds % 60).toString().padLeft(2, '0');
       return '$minutes:$seconds';
     }
+
     if (_callStatus == 'calling') return 'Calling...';
     if (_callStatus == 'ringing') return 'Ringing...';
     return widget.isIncoming ? 'Connecting...' : 'Calling...';
+  }
+
+  String? get _otherUserAvatarUrl {
+    final photo = widget.otherUserProfilePhoto?.trim();
+    if (photo == null || photo.isEmpty) return null;
+    final uri = Uri.tryParse(photo);
+    if (uri == null) return null;
+    return uri.hasScheme
+        ? photo
+        : Uri.parse(widget.api.baseUrl).resolve(photo).toString();
   }
 
   Future<void> _toggleMute() async {
@@ -668,23 +682,34 @@ class _CallScreenState extends State<CallScreen> {
                       ? RTCVideoView(_remoteRenderer, mirror: false)
                       : const ColoredBox(color: Color(0xFF111827)),
                 ),
+                if (widget.isVideo && _remoteRenderer.srcObject != null)
+                  Positioned(
+                    top: 16,
+                    left: 16,
+                    child: DengLinkAvatar(
+                      imageUrl: _otherUserAvatarUrl,
+                      fallbackText: widget.otherUserName,
+                      radius: 24,
+                      backgroundColor: Colors.white.withValues(alpha: 0.14),
+                      fallbackTextStyle: const TextStyle(color: Colors.white),
+                    ),
+                  ),
                 Center(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       if (!widget.isVideo || _remoteRenderer.srcObject == null)
-                        CircleAvatar(
+                        DengLinkAvatar(
+                          imageUrl: _otherUserAvatarUrl,
+                          fallbackText: widget.otherUserName.isEmpty
+                              ? '?'
+                              : widget.otherUserName,
                           radius: 64,
                           backgroundColor: Colors.white.withValues(alpha: 0.14),
-                          child: Text(
-                            widget.otherUserName.isEmpty
-                                ? '?'
-                                : widget.otherUserName[0].toUpperCase(),
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 44,
-                              fontWeight: FontWeight.w600,
-                            ),
+                          fallbackTextStyle: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 44,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                       const SizedBox(height: 22),
@@ -762,7 +787,7 @@ class _CallScreenState extends State<CallScreen> {
                             icon: _speaker
                                 ? Icons.volume_up
                                 : Icons.hearing_outlined,
-                            label: _speaker ? 'Speaker' : 'Earpiece',
+                            label: _speaker ? 'Speaker On' : 'Earpiece',
                             selected: _speaker,
                             onTap: _toggleSpeaker,
                           ),

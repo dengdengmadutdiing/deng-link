@@ -7,6 +7,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../services/api_service.dart';
 import '../widgets/birthday_change_request_dialog.dart';
+import '../widgets/deng_link_avatar.dart';
 import '../widgets/responsive_app_frame.dart';
 import '../widgets/interactive_video_player.dart';
 
@@ -791,6 +792,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             : Image.network(
                                 _mediaUrl(coverPhoto),
                                 fit: BoxFit.cover,
+                                filterQuality: FilterQuality.high,
                                 errorBuilder: (_, _, _) =>
                                     const ColoredBox(color: Color(0xFF0D47A1)),
                               ),
@@ -835,6 +837,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                           width: 116,
                                           height: 116,
                                           fit: BoxFit.cover,
+                                          filterQuality: FilterQuality.high,
                                           errorBuilder: (_, _, _) => Center(
                                             child: Text(
                                               name.isEmpty
@@ -1135,6 +1138,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                                       _mediaUrl(photo),
                                                       width: double.infinity,
                                                       fit: BoxFit.cover,
+                                                      filterQuality:
+                                                          FilterQuality.high,
                                                     ),
                                             ),
                                           ),
@@ -1637,14 +1642,13 @@ class _ChroniclePost extends StatelessWidget {
                 InkWell(
                   customBorder: const CircleBorder(),
                   onTap: onOpenProfile,
-                  child: CircleAvatar(
-                    radius: 18,
-                    backgroundImage: authorPhoto == null
+                  child: DengLinkAvatar(
+                    imageUrl: authorPhoto == null
                         ? null
-                        : NetworkImage(mediaUrl(authorPhoto)),
-                    child: authorPhoto == null
-                        ? const Icon(Icons.person_outline, size: 20)
-                        : null,
+                        : mediaUrl(authorPhoto),
+                    fallbackText: '${post['author_name'] ?? 'Member'}',
+                    radius: 18,
+                    placeholder: const Icon(Icons.person_outline, size: 20),
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -1733,6 +1737,7 @@ class _ChroniclePost extends StatelessWidget {
                   width: double.infinity,
                   height: 260,
                   fit: BoxFit.cover,
+                  filterQuality: FilterQuality.high,
                 ),
               ),
             ],

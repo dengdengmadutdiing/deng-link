@@ -470,78 +470,57 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   Future<void> _endBroadcast() async {
     final broadcastId = _broadcastId;
     if (broadcastId == null || _isEnding) return;
-    setState(() => _isEnding = true);
+    _durationTimer?.cancel();
+    setState(() {
+      _isEnding = true;
+      _isLive = false;
+    });
 
     String? replayWarning;
-    final endRequest = widget.api.endLiveBroadcast(
-      broadcastId: broadcastId,
-      content:
-          'Live studio broadcast by '
-          '${widget.profile['full_name'] ?? 'a Deng Link member'} has ended.',
-    );
-    final replayRequest = _finishRecording().catchError((Object error) {
-      replayWarning = 'The video replay could not be saved: $error';
-      return null;
-    });
+    Uint8List? replay;
+    final replayRequest = _finishRecording();
     try {
-      await _stopLocalMedia();
-      final response = await endRequest;
-      final replay = await replayRequest;
-      if (replay != null) {
-        final post = response['post'];
-        final postId = post is Map<String, dynamic>
-            ? int.tryParse('${post['id']}')
-            : null;
-        if (postId == null) {
-          replayWarning =
-              'The live ended, but its replay could not be attached.';
-        } else {
-          try {
-            await widget.api.updatePost(
-              postId: postId,
-              content:
-                  'Live broadcast replay from '
-                  '${widget.profile['full_name'] ?? 'a Deng Link member'}.',
-              mediaBytes: replay,
-              mediaName: kIsWeb ? 'live_replay.webm' : 'live_replay.mp4',
-            );
-          } catch (error) {
-            replayWarning = 'The video replay could not be saved: $error';
-          }
-        }
-      }
-      if (!mounted) return;
-      _durationTimer?.cancel();
-      setState(() {
-        _isLive = false;
-        _isEnding = false;
-        _broadcastId = null;
-      });
-      await _closeViewerConnections();
-      if (!mounted) return;
-      _showMessage(
-        replayWarning == null
-            ? 'Live broadcast ended. A Link Stream update was saved.'
-            : 'Live broadcast ended.',
-      );
-      if (replayWarning != null) _showMessage(replayWarning!);
-      Navigator.of(context).pop();
+      await _stopLocalMedia().timeout(const Duration(seconds: 2));
     } catch (error) {
-      if (!mounted) return;
-      _durationTimer?.cancel();
-      await _closeViewerConnections();
-      if (!mounted) return;
-      setState(() {
-        _isEnding = false;
-        _isLive = false;
-        _broadcastId = null;
-      });
-      _showMessage(error is ApiException ? error.message : '$error');
-      Navigator.of(context).pop();
+      replayWarning = 'The camera or microphone could not be released: $error';
     }
+
+    try {
+      replay = await replayRequest.timeout(const Duration(seconds: 4));
+    } catch (error) {
+      replayWarning ??= 'The video replay could not be saved: $error';
+    }
+
+    try {
+      await widget.api
+          .endLiveBroadcast(
+            broadcastId: broadcastId,
+            content:
+                'Live studio broadcast by '
+                '${widget.profile['full_name'] ?? 'a Deng Link member'} has ended.',
+            replayBytes: replay,
+            replayName: kIsWeb ? 'live_replay.webm' : 'live_replay.mp4',
+          )
+          .timeout(const Duration(seconds: 5));
+    } catch (error) {
+      replayWarning ??=
+          'The broadcast ended on this device, but the server could not be updated: $error';
+    }
+
+    unawaited(_closeViewerConnections());
+    if (!mounted) return;
+    setState(() {
+      _isEnding = false;
+      _broadcastId = null;
+    });
+    _showMessage(
+      replayWarning ?? 'Live broadcast ended. A Link Stream update was saved.',
+    );
+    Navigator.of(context).pop();
   }
 
   Future<void> _handleBack() async {
+    if (_isEnding) return;
     if (!_isLive) {
       Navigator.of(context).pop();
       return;
@@ -610,7 +589,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   Widget build(BuildContext context) {
     return ResponsiveAppFrame(
       child: PopScope(
-        canPop: !_isLive,
+        canPop: !_isLive && !_isEnding,
         onPopInvokedWithResult: (didPop, _) {
           if (!didPop) unawaited(_handleBack());
         },
