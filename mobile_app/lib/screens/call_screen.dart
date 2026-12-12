@@ -505,9 +505,7 @@ class _CallScreenState extends State<CallScreen> {
         : _remoteStream;
     if (stream == null) return;
     _remoteStream = stream;
-    if (widget.isVideo && _remoteRendererInitialized) {
-      _remoteRenderer.srcObject = stream;
-    }
+    if (_remoteRendererInitialized) _remoteRenderer.srcObject = stream;
   }
 
   void _handleConnectionState(RTCPeerConnectionState state) {
@@ -544,7 +542,7 @@ class _CallScreenState extends State<CallScreen> {
     if (_connected) {
       final minutes = _duration.inMinutes.toString().padLeft(2, '0');
       final seconds = (_duration.inSeconds % 60).toString().padLeft(2, '0');
-      return '$minutes:$seconds';
+      return 'Connected ($minutes:$seconds)';
     }
 
     if (_callStatus == 'calling') return 'Calling...';
@@ -584,7 +582,32 @@ class _CallScreenState extends State<CallScreen> {
   Future<void> _toggleSpeaker() async {
     final enabled = !_speaker;
     try {
-      await Helper.setSpeakerphoneOn(enabled);
+      if (kIsWeb) {
+        final outputs = await Helper.audiooutputs;
+        if (outputs.isEmpty) {
+          throw const ApiException(
+            'This browser does not expose an audio output device.',
+          );
+        }
+        final target = enabled
+            ? outputs.firstWhere(
+                (device) =>
+                    device.label.toLowerCase().contains('speaker') ||
+                    device.label.toLowerCase().contains('built-in'),
+                orElse: () => outputs.first,
+              )
+            : outputs.firstWhere(
+                (device) => device.deviceId == 'default',
+                orElse: () => outputs.first,
+              );
+        if (!await _remoteRenderer.audioOutput(target.deviceId)) {
+          throw const ApiException(
+            'This browser does not support selecting an audio output.',
+          );
+        }
+      } else {
+        await Helper.setSpeakerphoneOn(enabled);
+      }
       if (mounted) setState(() => _speaker = enabled);
     } catch (error) {
       _showError('Could not change audio output: $error');
@@ -774,9 +797,9 @@ class _CallScreenState extends State<CallScreen> {
                           selected: _muted,
                           onTap: _toggleMute,
                         ),
-                        if (!kIsWeb &&
-                            (defaultTargetPlatform == TargetPlatform.android ||
-                                defaultTargetPlatform == TargetPlatform.iOS))
+                        if (kIsWeb ||
+                            defaultTargetPlatform == TargetPlatform.android ||
+                            defaultTargetPlatform == TargetPlatform.iOS)
                           _CallControl(
                             icon: Icons.volume_up,
                             label: _speaker ? 'Speaker On' : 'Speaker',

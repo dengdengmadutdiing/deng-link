@@ -3,75 +3,11 @@ import 'package:flutter/material.dart';
 import '../services/api_service.dart';
 import '../widgets/responsive_app_frame.dart';
 
-class HelpScreen extends StatefulWidget {
+class HelpScreen extends StatelessWidget {
   const HelpScreen({required this.api, required this.profile, super.key});
 
   final ApiService api;
   final Map<String, dynamic> profile;
-
-  @override
-  State<HelpScreen> createState() => _HelpScreenState();
-}
-
-class _HelpScreenState extends State<HelpScreen> {
-  late final TextEditingController _contactController;
-  final TextEditingController _subjectController = TextEditingController();
-  final TextEditingController _messageController = TextEditingController();
-  bool _sending = false;
-  String? _error;
-
-  @override
-  void initState() {
-    super.initState();
-    _contactController = TextEditingController(
-      text: '${widget.profile['phone_or_email'] ?? ''}',
-    );
-  }
-
-  @override
-  void dispose() {
-    _contactController.dispose();
-    _subjectController.dispose();
-    _messageController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit() async {
-    final contact = _contactController.text.trim();
-    final subject = _subjectController.text.trim();
-    final message = _messageController.text.trim();
-    if (contact.length < 3 || subject.length < 3 || message.length < 10) {
-      setState(() {
-        _error = 'Add a contact, a subject, and a message with at least 10 characters.';
-      });
-      return;
-    }
-    setState(() {
-      _sending = true;
-      _error = null;
-    });
-    try {
-      await widget.api.submitSupportRequest(
-        contact: contact,
-        subject: subject,
-        message: message,
-      );
-      if (!mounted) return;
-      _subjectController.clear();
-      _messageController.clear();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Your support request has been sent.')),
-      );
-    } catch (error) {
-      if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _sending = false);
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -148,62 +84,6 @@ class _HelpScreenState extends State<HelpScreen> {
                       ],
                     ),
                   ),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  'Help & Support',
-                  style: Theme.of(context).textTheme.titleLarge
-                      ?.copyWith(fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  'Describe what you need help with and we’ll keep your request on file.',
-                ),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: _contactController,
-                  decoration: const InputDecoration(
-                    labelText: 'Your email or phone',
-                    prefixIcon: Icon(Icons.contact_mail_outlined),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _subjectController,
-                  decoration: const InputDecoration(
-                    labelText: 'Subject',
-                    prefixIcon: Icon(Icons.subject),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _messageController,
-                  minLines: 4,
-                  maxLines: 8,
-                  decoration: const InputDecoration(
-                    labelText: 'How can we help?',
-                    alignLabelWithHint: true,
-                  ),
-                ),
-                if (_error != null) ...[
-                  const SizedBox(height: 10),
-                  Text(
-                    _error!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 14),
-                FilledButton.icon(
-                  onPressed: _sending ? null : _submit,
-                  icon: _sending
-                      ? const SizedBox.square(
-                          dimension: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.send_outlined),
-                  label: Text(_sending ? 'Sending...' : 'Send Support Request'),
                 ),
               ],
             ),

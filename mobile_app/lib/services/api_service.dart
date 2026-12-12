@@ -31,6 +31,7 @@ class ApiService {
   static const _conversationPreferenceName = 'cached_conversations_v1';
   static const _appVersionPreferenceName = 'cached_app_version_v1';
   static const _messagePreferencePrefix = 'deng_link_messages_v1_';
+  static const _chatSettingsPreferencePrefix = 'deng_link_chat_settings_v1_';
   static const _feedPreferencePrefix = 'deng_link_feed_v1_';
   static const _friendsPreferencePrefix = 'deng_link_friends_v1_';
   static const _notificationsPreferencePrefix = 'deng_link_notifications_v1_';
@@ -56,6 +57,7 @@ class ApiService {
   Map<String, dynamic>? _cachedNotifications;
   List<Map<String, dynamic>> _cachedConversations = [];
   final Map<int, List<Map<String, dynamic>>> _cachedMessages = {};
+  final Map<int, Map<String, dynamic>> _cachedChatSettings = {};
   bool _hasCachedConversations = false;
   Map<String, String>? _cachedAppVersion;
   WebSocketChannel? _channel;
@@ -89,6 +91,10 @@ class ApiService {
       List<Map<String, dynamic>>.unmodifiable(
         _cachedMessages[otherUserId] ?? const [],
       );
+  Map<String, dynamic>? cachedChatSettingsFor(int otherUserId) {
+    final settings = _cachedChatSettings[otherUserId];
+    return settings == null ? null : Map<String, dynamic>.of(settings);
+  }
 
   List<Map<String, dynamic>> cachedPostsFor({
     int? authorId,
@@ -176,6 +182,7 @@ class ApiService {
     _conversationPrefetchRequest = null;
     _cachedConversations = [];
     _cachedMessages.clear();
+    _cachedChatSettings.clear();
     _cachedFeeds.clear();
     _cachedProfiles.clear();
     _cachedFriends = [];
@@ -195,6 +202,7 @@ class ApiService {
     if (userId != null) {
       final accountPrefixes = [
         '$_messagePreferencePrefix${userId}_',
+        '$_chatSettingsPreferencePrefix${userId}_',
         '$_feedPreferencePrefix$userId-',
         '$_friendsPreferencePrefix$userId',
         '$_notificationsPreferencePrefix$userId',
@@ -792,6 +800,26 @@ class ApiService {
         debugPrint('Ignoring unreadable cached profile data.');
       }
     }
+    final chatSettingsPrefix = '$_chatSettingsPreferencePrefix${userId}_';
+    for (final key in preferences.getKeys().where(
+      (key) => key.startsWith(chatSettingsPrefix),
+    )) {
+      final otherUserId = int.tryParse(
+        key.substring(chatSettingsPrefix.length),
+      );
+      final savedSettings = preferences.getString(key);
+      if (otherUserId == null || savedSettings == null) continue;
+      try {
+        final decoded = jsonDecode(savedSettings);
+        if (decoded is Map<String, dynamic> &&
+            decoded['settings'] is Map<String, dynamic> &&
+            decoded['has_chat_lock'] is bool) {
+          _cachedChatSettings[otherUserId] = decoded;
+        }
+      } on FormatException {
+        debugPrint('Ignoring unreadable chat settings for $otherUserId.');
+      }
+    }
   }
 
   List<Map<String, dynamic>> _decodeCachedList(String? saved, String label) {
@@ -811,6 +839,30 @@ class ApiService {
     final userId = _cachedUserProfile?['id'];
     if (userId == null) return null;
     return '$_messagePreferencePrefix${userId}_$otherUserId';
+  }
+
+  String? _chatSettingsPreferenceKey(int otherUserId) {
+    final userId = _cachedUserProfile?['id'];
+    if (userId == null) return null;
+    return '$_chatSettingsPreferencePrefix${userId}_$otherUserId';
+  }
+
+  Future<void> _cacheChatSettings(
+    int otherUserId,
+    Map<String, dynamic> settings,
+  ) async {
+    final key = _chatSettingsPreferenceKey(otherUserId);
+    if (key == null) return;
+    _cachedChatSettings[otherUserId] = Map<String, dynamic>.of(settings);
+    try {
+      final saved = await (await SharedPreferences.getInstance()).setString(
+        key,
+        jsonEncode(settings),
+      );
+      if (!saved) debugPrint('Could not cache chat settings for $otherUserId.');
+    } on Object catch (error) {
+      debugPrint('Could not cache chat settings for $otherUserId: $error');
+    }
   }
 
   void _loadCachedMessages(SharedPreferences preferences) {
@@ -1279,6 +1331,7 @@ class ApiService {
     Stream<List<int>>? mediaStream,
     int? mediaSize,
     String? mediaName,
+    void Function(double progress)? onUploadProgress,
   }) async {
     final request = http.MultipartRequest('POST', Uri.parse('$baseUrl/posts'))
       ..headers.addAll(_authorizedHeaders());
@@ -1329,7 +1382,10 @@ class ApiService {
         ),
       );
     }
-    final streamedResponse = await _client.send(request);
+    final streamedResponse = await _sendMultipart(
+      request,
+      onProgress: onUploadProgress,
+    );
     final response = await http.Response.fromStream(streamedResponse);
     final decoded = _decodeResponse(response);
     if (decoded is! Map<String, dynamic>) {
@@ -1349,6 +1405,7 @@ class ApiService {
     int? mediaSize,
     String? mediaName,
     bool removeMedia = false,
+    void Function(double progress)? onUploadProgress,
   }) async {
     final request = http.MultipartRequest(
       'PUT',
@@ -1388,7 +1445,7 @@ class ApiService {
       );
     }
     final response = await http.Response.fromStream(
-      await _client.send(request),
+      await _sendMultipart(request, onProgress: onUploadProgress),
     );
     return _mapFromResponse(response);
   }
@@ -2010,6 +2067,7 @@ class ApiService {
         result['has_chat_lock'] is! bool) {
       throw const ApiException('The server returned invalid chat settings.');
     }
+    await _cacheChatSettings(otherUserId, result);
     return result;
   }
 
@@ -2026,7 +2084,15 @@ class ApiService {
     if (result['settings'] is! Map<String, dynamic>) {
       throw const ApiException('The server returned invalid chat settings.');
     }
-    return result['settings'] as Map<String, dynamic>;
+    final updatedSettings = result['settings'] as Map<String, dynamic>;
+    final cached = _cachedChatSettings[otherUserId];
+    if (cached != null) {
+      await _cacheChatSettings(otherUserId, {
+        ...cached,
+        'settings': updatedSettings,
+      });
+    }
+    return updatedSettings;
   }
 
   Future<void> setChatLock(int otherUserId, String passcode) async {
@@ -2036,6 +2102,10 @@ class ApiService {
       body: jsonEncode({'passcode': passcode}),
     );
     _decodeResponse(response);
+    final cached = _cachedChatSettings[otherUserId];
+    if (cached != null) {
+      await _cacheChatSettings(otherUserId, {...cached, 'has_chat_lock': true});
+    }
   }
 
   Future<void> verifyChatLock(int otherUserId, String passcode) async {
@@ -2053,6 +2123,13 @@ class ApiService {
       headers: _authorizedHeaders(),
     );
     _decodeResponse(response);
+    final cached = _cachedChatSettings[otherUserId];
+    if (cached != null) {
+      await _cacheChatSettings(otherUserId, {
+        ...cached,
+        'has_chat_lock': false,
+      });
+    }
   }
 
   Future<void> deleteConversation(int otherUserId) async {
@@ -2246,6 +2323,7 @@ class ApiService {
     Uint8List? bytes,
     Stream<List<int>>? mediaStream,
     String? content,
+    void Function(double progress)? onUploadProgress,
   }) async {
     if ((bytes == null) == (mediaStream == null) || fileSize <= 0) {
       throw const ApiException(
@@ -2276,8 +2354,43 @@ class ApiService {
               contentType: mediaType,
             ),
     );
-    final streamedResponse = await _client.send(request);
+    final streamedResponse = await _sendMultipart(
+      request,
+      onProgress: onUploadProgress,
+    );
     return _mapFromResponse(await http.Response.fromStream(streamedResponse));
+  }
+
+  Future<http.StreamedResponse> _sendMultipart(
+    http.MultipartRequest request, {
+    void Function(double progress)? onProgress,
+  }) async {
+    if (onProgress == null) return _client.send(request);
+
+    final body = request.finalize();
+    final totalBytes = request.contentLength;
+    final progressRequest = http.StreamedRequest(request.method, request.url)
+      ..headers.addAll(request.headers)
+      ..contentLength = totalBytes;
+    var sentBytes = 0;
+    final transfer = body
+        .transform(
+          StreamTransformer<List<int>, List<int>>.fromHandlers(
+            handleData: (chunk, sink) {
+              sentBytes += chunk.length;
+              onProgress(
+                totalBytes == 0
+                    ? 1
+                    : (sentBytes / totalBytes).clamp(0, 1).toDouble(),
+              );
+              sink.add(chunk);
+            },
+          ),
+        )
+        .pipe(progressRequest.sink);
+    final response = await _client.send(progressRequest);
+    await transfer;
+    return response;
   }
 
   MediaType _attachmentContentType(String fileName) {

@@ -78,6 +78,193 @@ def test_json_response_normalizes_naive_and_offset_timestamps_to_utc_z():
         "label": "unchanged",
     }
 
+def test_r2_media_upload_uses_configured_public_https_url(monkeypatch):
+    for name in (
+        "CLOUDINARY_CLOUD_NAME",
+        "CLOUDINARY_API_KEY",
+        "CLOUDINARY_API_SECRET",
+        "R2_ACCOUNT_ID",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "R2_BUCKET_NAME",
+        "R2_PUBLIC_URL",
+        "S3_BUCKET",
+        "CDN_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("R2_ACCOUNT_ID", "account")
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "access")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "secret")
+    monkeypatch.setenv("R2_BUCKET_NAME", "deng-link-media")
+    monkeypatch.setenv("R2_PUBLIC_URL", "https://media.example.test")
+
+    class Client:
+        def __init__(self):
+            self.upload = None
+
+        def put_object(self, **kwargs):
+            self.upload = kwargs
+
+    client = Client()
+    monkeypatch.setattr(main, "_s3_client", lambda: client)
+
+    url = main._store_uploaded_media("video.mp4", b"video", "video/mp4")
+
+    assert url == "https://media.example.test/video.mp4"
+    assert client.upload == {
+        "Bucket": "deng-link-media",
+        "Key": "video.mp4",
+        "Body": b"video",
+        "ContentType": "video/mp4",
+    }
+
+
+def test_cloudinary_media_upload_uses_auto_resource_type_and_secure_url(
+    monkeypatch,
+):
+    import cloudinary
+    import cloudinary.uploader
+
+    for name in (
+        "CLOUDINARY_CLOUD_NAME",
+        "CLOUDINARY_API_KEY",
+        "CLOUDINARY_API_SECRET",
+        "R2_ACCOUNT_ID",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "R2_BUCKET_NAME",
+        "R2_PUBLIC_URL",
+        "S3_BUCKET",
+        "CDN_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CLOUDINARY_CLOUD_NAME", "test-cloud")
+    monkeypatch.setenv("CLOUDINARY_API_KEY", "test-key")
+    monkeypatch.setenv("CLOUDINARY_API_SECRET", "test-secret")
+    configured = {}
+    uploaded = {}
+
+    def configure(**kwargs):
+        configured.update(kwargs)
+
+    def upload(file, **options):
+        uploaded["content"] = file.read()
+        uploaded["options"] = options
+        return {"secure_url": "https://res.cloudinary.com/test-cloud/video/upload/v1/test.mp4"}
+
+    monkeypatch.setattr(cloudinary, "config", configure)
+    monkeypatch.setattr(cloudinary.uploader, "upload", upload)
+
+    url = main._store_uploaded_media("test.mp4", b"video-data", "video/mp4")
+
+    assert url == "https://res.cloudinary.com/test-cloud/video/upload/v1/test.mp4"
+    assert configured == {
+        "cloud_name": "test-cloud",
+        "api_key": "test-key",
+        "api_secret": "test-secret",
+        "secure": True,
+    }
+    assert uploaded == {
+        "content": b"video-data",
+        "options": {
+            "filename": "test.mp4",
+            "public_id": "test",
+            "resource_type": "auto",
+            "overwrite": True,
+        },
+    }
+
+
+def test_cloudinary_stream_uses_chunked_upload_for_large_files(monkeypatch):
+    import cloudinary
+    import cloudinary.uploader
+
+    monkeypatch.setenv("CLOUDINARY_CLOUD_NAME", "test-cloud")
+    monkeypatch.setenv("CLOUDINARY_API_KEY", "test-key")
+    monkeypatch.setenv("CLOUDINARY_API_SECRET", "test-secret")
+    calls = {}
+
+    def upload_large(file, **options):
+        calls["content"] = file.read()
+        calls["options"] = options
+        return {"secure_url": "https://res.cloudinary.com/test-cloud/video/upload/v2/clip.mp4"}
+
+    monkeypatch.setattr(cloudinary, "config", lambda **_: None)
+    monkeypatch.setattr(cloudinary.uploader, "upload_large", upload_large)
+    upload = main.UploadFile(
+        file=BytesIO(b"large video"),
+        filename="clip.mp4",
+        headers=Headers({"content-type": "video/mp4"}),
+    )
+
+    url = main._store_uploaded_file_stream(
+        "clip.mp4",
+        upload,
+        "video/mp4",
+        101 * 1024 * 1024,
+    )
+
+    assert url.endswith("/video/upload/v2/clip.mp4")
+    assert calls == {
+        "content": b"large video",
+        "options": {
+            "chunk_size": 20_000_000,
+            "filename": "clip.mp4",
+            "public_id": "clip",
+            "resource_type": "auto",
+            "overwrite": True,
+        },
+    }
+
+
+def test_partial_cloudinary_configuration_fails_without_local_fallback(monkeypatch):
+    for name in (
+        "CLOUDINARY_API_KEY",
+        "CLOUDINARY_API_SECRET",
+        "R2_ACCOUNT_ID",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "R2_BUCKET_NAME",
+        "R2_PUBLIC_URL",
+        "S3_BUCKET",
+        "CDN_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CLOUDINARY_CLOUD_NAME", "test-cloud")
+
+    with pytest.raises(main.HTTPException) as error:
+        main._store_uploaded_media("test.jpg", b"image-data", "image/jpeg")
+
+    assert error.value.status_code == 503
+    assert "Configure all three Cloudinary" in error.value.detail
+
+
+def test_cloudinary_media_deletion_uses_public_id_and_resource_type(monkeypatch):
+    import cloudinary
+    import cloudinary.uploader
+
+    monkeypatch.setenv("CLOUDINARY_CLOUD_NAME", "test-cloud")
+    monkeypatch.setenv("CLOUDINARY_API_KEY", "test-key")
+    monkeypatch.setenv("CLOUDINARY_API_SECRET", "test-secret")
+    configured = []
+    deleted = []
+
+    monkeypatch.setattr(cloudinary, "config", lambda **kwargs: configured.append(kwargs))
+    monkeypatch.setattr(
+        cloudinary.uploader,
+        "destroy",
+        lambda public_id, **kwargs: deleted.append((public_id, kwargs)),
+    )
+
+    main._delete_uploaded_media(
+        "https://res.cloudinary.com/test-cloud/video/upload/v17/posts/clip.mp4"
+    )
+
+    assert deleted == [
+        ("posts/clip", {"resource_type": "video", "invalidate": True})
+    ]
+    assert configured[0]["cloud_name"] == "test-cloud"
+
 
 def test_profile_image_upload_limit_allows_images_over_five_megabytes():
     content = b"\xff\xd8\xff" + b"x" * (5 * 1024 * 1024)
@@ -382,7 +569,7 @@ def test_logout_others_revokes_only_noncurrent_sessions(monkeypatch):
     assert parameters == (7, "current-session")
 
 
-def test_heartbeat_updates_online_presence():
+def test_heartbeat_updates_online_presence(monkeypatch):
     class Cursor:
         def __init__(self):
             self.statements = []
@@ -412,13 +599,18 @@ def test_heartbeat_updates_online_presence():
 
     connection = Connection()
 
-    assert main.heartbeat_current_user(user_id=7, connection=connection) == {
-        "is_online": True
-    }
+    async def has_connections(user_id):
+        return user_id == 7
+
+    monkeypatch.setattr(main.connection_manager, "has_connections", has_connections)
+
+    assert asyncio.run(
+        main.heartbeat_current_user(user_id=7, connection=connection)
+    ) == {"is_online": True}
     assert "UPDATE users SET is_online = %s, last_seen_at = NOW()" in (
-        connection.fake_cursor.statements[1][0]
+        connection.fake_cursor.statements[2][0]
     )
-    assert connection.fake_cursor.statements[1][1] == (True, 7)
+    assert connection.fake_cursor.statements[2][1] == (True, 7)
     assert connection.commits == 1
 
 
@@ -514,7 +706,7 @@ def test_app_info_put_persists_apk_url_for_subsequent_get(monkeypatch):
     }
 
 
-def test_active_users_query_uses_45_second_online_window():
+def test_active_users_query_uses_30_second_online_window():
     class Cursor:
         query = ""
 
@@ -543,7 +735,7 @@ def test_active_users_query_uses_45_second_online_window():
         "users": []
     }
     assert "u.is_online = TRUE" in connection.fake_cursor.query
-    assert "INTERVAL 45 SECOND" in connection.fake_cursor.query
+    assert "INTERVAL 30 SECOND" in connection.fake_cursor.query
 
 
 def test_json_profile_includes_friendship_status():

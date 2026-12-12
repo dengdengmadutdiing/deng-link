@@ -1,6 +1,8 @@
 package com.example.mobile_app
 
+import android.app.Activity
 import android.app.DownloadManager
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -15,6 +17,34 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterFragmentActivity() {
     private val updaterChannel = "deng_link/apk_updater"
     private val chatPrivacyChannel = "deng_link/chat_privacy"
+    private var isChatScreenActive = false
+    private val screenshotCallback = Activity.ScreenCaptureCallback {
+        if (isChatScreenActive) {
+            runOnUiThread {
+                AlertDialog.Builder(this)
+                    .setTitle("Privacy Notice")
+                    .setMessage(
+                        "Users on Deng Link are protected according to Deng Link policy on privacy and security.",
+                    )
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            registerScreenCaptureCallback(mainExecutor, screenshotCallback)
+        }
+    }
+
+    override fun onStop() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            unregisterScreenCaptureCallback(screenshotCallback)
+        }
+        super.onStop()
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -43,8 +73,10 @@ class MainActivity : FlutterFragmentActivity() {
                     return@setMethodCallHandler
                 }
                 if (enabled) {
+                    isChatScreenActive = true
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 } else {
+                    isChatScreenActive = false
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
                 result.success(null)

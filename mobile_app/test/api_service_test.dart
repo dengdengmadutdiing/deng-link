@@ -1625,4 +1625,71 @@ void main() {
       await api.dispose();
     },
   );
+
+  test(
+    'caches chat lock settings and reports multipart upload progress',
+    () async {
+      final progress = <double>[];
+      final client = MockClient((request) async {
+        if (request.url.path == '/login') {
+          return http.Response(
+            jsonEncode({
+              'token': 'chat-cache-token',
+              'user': {'id': 42, 'full_name': 'Test User'},
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/messages/7/settings') {
+          return http.Response(
+            jsonEncode({
+              'settings': {'read_receipts': true, 'typing_indicator': true},
+              'has_chat_lock': false,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/messages/media') {
+          expect(
+            request.headers['content-type'],
+            startsWith('multipart/form-data'),
+          );
+          return http.Response(
+            jsonEncode({
+              'id': 81,
+              'sender_id': 42,
+              'recipient_id': 7,
+              'media_url': 'https://media.example.test/clip.mp4',
+            }),
+            201,
+          );
+        }
+        return http.Response('Not found', 404);
+      });
+      final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+      await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+      await api.getChatSettings(7);
+      await api.sendMediaMessage(
+        7,
+        fileName: 'clip.mp4',
+        fileSize: 4,
+        bytes: Uint8List.fromList([1, 2, 3, 4]),
+        onUploadProgress: progress.add,
+      );
+
+      expect(progress, isNotEmpty);
+      expect(progress.last, 1);
+      final restoredApi = ApiService(
+        baseUrl: 'http://127.0.0.1:8000',
+        client: MockClient((_) async => http.Response('Offline', 503)),
+      );
+      await restoredApi.restoreSession();
+      expect(restoredApi.cachedChatSettingsFor(7), {
+        'settings': {'read_receipts': true, 'typing_indicator': true},
+        'has_chat_lock': false,
+      });
+      await api.dispose();
+      await restoredApi.dispose();
+    },
+  );
 }

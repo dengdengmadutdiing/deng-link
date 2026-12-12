@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
 import 'app_version.dart';
@@ -434,7 +435,19 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
         backgroundColor: brightness == Brightness.light
             ? const Color(0xFFF0F2F5)
             : const Color(0xFF101318),
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
         foregroundColor: appBarForeground,
+        systemOverlayStyle: SystemUiOverlayStyle(
+          statusBarColor: brightness == Brightness.light
+              ? const Color(0xFFF0F2F5)
+              : const Color(0xFF101318),
+          statusBarIconBrightness: brightness == Brightness.light
+              ? Brightness.dark
+              : Brightness.light,
+          statusBarBrightness: brightness,
+        ),
         titleTextStyle: TextStyle(
           color: appBarForeground,
           fontSize: 20,

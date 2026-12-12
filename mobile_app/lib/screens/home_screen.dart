@@ -78,6 +78,8 @@ class _HomeScreenState extends State<HomeScreen> {
   int _savedLinksRevision = 0;
   int _unreadNotifications = 0;
   int _notificationsRequest = 0;
+  Timer? _liveRefreshTimer;
+  bool _pollingLiveData = false;
   late bool _isConnected;
   String? _unreadMessagesError;
   String? _notificationsError;
@@ -88,6 +90,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _selectedPostType = 'post';
   String? _selectedMood;
   bool _isPosting = false;
+  double? _postUploadProgress;
   bool _isLoadingFeed = false;
   bool _isLoadingFriends = false;
   String? _feedError;
@@ -144,11 +147,16 @@ class _HomeScreenState extends State<HomeScreen> {
       unawaited(_loadActiveLiveBroadcasts());
       unawaited(_refreshUnreadMessages());
       unawaited(_loadNotifications());
+      _liveRefreshTimer = Timer.periodic(
+        const Duration(seconds: 10),
+        (_) => unawaited(_pollLiveData()),
+      );
     }
   }
 
   @override
   void dispose() {
+    _liveRefreshTimer?.cancel();
     _eventSubscription.cancel();
     _postController.dispose();
     _headlineController.dispose();
@@ -457,7 +465,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _loadFriends() async {
+  Future<void> _loadFriends({bool background = false}) async {
     try {
       final result = await Future.wait([
         widget.api.getFriends(),
@@ -474,6 +482,10 @@ class _HomeScreenState extends State<HomeScreen> {
       });
     } catch (error) {
       if (!mounted) return;
+      if (background) {
+        debugPrint('Background connection refresh failed: $error');
+        return;
+      }
       setState(() {
         _isLoadingFriends = false;
         _friendsError = error is ApiException ? error.message : '$error';
@@ -644,7 +656,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _loadInitialContent() async {
+  Future<void> _loadInitialContent({bool background = false}) async {
     try {
       final cached = await Future.wait([
         widget.api.getCachedPosts(postType: 'post'),
@@ -691,10 +703,29 @@ class _HomeScreenState extends State<HomeScreen> {
       });
     } catch (error) {
       if (!mounted) return;
+      if (background) {
+        debugPrint('Background feed refresh failed: $error');
+        return;
+      }
       setState(() {
         _isLoadingFeed = false;
         _feedError = error is ApiException ? error.message : error.toString();
       });
+    }
+  }
+
+  Future<void> _pollLiveData() async {
+    if (!mounted || _pollingLiveData || !widget.api.isAuthenticated) return;
+    _pollingLiveData = true;
+    try {
+      await Future.wait([
+        _loadInitialContent(background: true),
+        _loadFriends(background: true),
+      ]);
+    } on Object catch (error) {
+      debugPrint('Background live-data polling failed: $error');
+    } finally {
+      _pollingLiveData = false;
     }
   }
 
@@ -776,7 +807,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _publishPost() async {
+  Future<void> _publishPost({VoidCallback? onProgressChanged}) async {
     if (_isPosting) return;
     final content = _postController.text.trim();
     final postType = _selectedPostType;
@@ -787,7 +818,10 @@ class _HomeScreenState extends State<HomeScreen> {
       _showMessage('Write something or add a photo/video first.');
       return;
     }
-    setState(() => _isPosting = true);
+    setState(() {
+      _isPosting = true;
+      _postUploadProgress = null;
+    });
     try {
       final createdPost = await widget.api.createPost(
         content: content,
@@ -802,6 +836,11 @@ class _HomeScreenState extends State<HomeScreen> {
         mediaStream: _selectedMediaStream,
         mediaSize: _selectedMediaSize,
         mediaName: _selectedMediaName,
+        onUploadProgress: (progress) {
+          if (!mounted) return;
+          setState(() => _postUploadProgress = progress);
+          onProgressChanged?.call();
+        },
       );
       if (!mounted) return;
       setState(() {
@@ -841,7 +880,13 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       }
     } finally {
-      if (mounted) setState(() => _isPosting = false);
+      if (mounted) {
+        setState(() {
+          _isPosting = false;
+          _postUploadProgress = null;
+        });
+        onProgressChanged?.call();
+      }
     }
   }
 
@@ -1673,6 +1718,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       selectedMedia: _selectedMedia,
                       mood: _selectedMood,
                       isPosting: _isPosting,
+                      uploadProgress: _postUploadProgress,
                       onPostTypeChanged: (value) {
                         setState(() => _selectedPostType = value);
                         setSheetState(() {});
@@ -1730,7 +1776,11 @@ class _HomeScreenState extends State<HomeScreen> {
                         setSheetState(() {});
                       },
                       onPost: () {
-                        final request = _publishPost();
+                        final request = _publishPost(
+                          onProgressChanged: () {
+                            if (sheetContext.mounted) setSheetState(() {});
+                          },
+                        );
                         setSheetState(() {});
                         unawaited(
                           request.whenComplete(() {
@@ -3381,6 +3431,7 @@ class _ComposerCard extends StatelessWidget {
     required this.selectedMedia,
     required this.mood,
     required this.isPosting,
+    required this.uploadProgress,
     required this.onPostTypeChanged,
     required this.onPickMedia,
     required this.onPickTaggedPeople,
@@ -3404,6 +3455,7 @@ class _ComposerCard extends StatelessWidget {
   final Uint8List? selectedMedia;
   final String? mood;
   final bool isPosting;
+  final double? uploadProgress;
   final ValueChanged<String> onPostTypeChanged;
   final VoidCallback onPickMedia;
   final VoidCallback onPickTaggedPeople;
@@ -3548,6 +3600,17 @@ class _ComposerCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 8),
+            if (uploadProgress != null) ...[
+              LinearProgressIndicator(value: uploadProgress),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: Text(
+                  'Uploading ${(uploadProgress! * 100).round()}%',
+                  style: Theme.of(context).textTheme.labelSmall,
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
             Row(
               children: [
                 Expanded(

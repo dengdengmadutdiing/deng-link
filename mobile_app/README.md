@@ -37,13 +37,15 @@ code for local testing. Phone OTP delivery can be integrated with
 WebRTC uses the configured `STUN_URL` or public Google STUN defaults. For
 reliable connections across restrictive networks, configure all of
 `TURN_URL`, `TURN_USERNAME`, and `TURN_CREDENTIAL`; credentials are returned
-only to authenticated app clients. Optional S3-compatible media storage uses
-`S3_BUCKET` and `S3_ENDPOINT`, with `CDN_BASE_URL` for public media URLs.
-AWS-compatible credentials should be supplied through the deployment's normal
-credential provider rather than committed to the project.
-Post and Link Clips videos can be up to 250 MB; set `MEDIA_DIR` to a writable,
-persistent volume when deploying the backend. The backend falls back to local
-media directories and streams saved videos with HTTP byte-range support.
+only to authenticated app clients. Cloudinary is the preferred media storage:
+set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and
+`CLOUDINARY_API_SECRET` to upload images, audio, and videos as permanent HTTPS
+URLs. Without Cloudinary credentials, Cloudflare R2 can be configured with
+`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`,
+and an HTTPS `R2_PUBLIC_URL`; existing S3-compatible `S3_BUCKET`,
+`S3_ENDPOINT`, and `CDN_BASE_URL` settings remain supported. Set `MEDIA_DIR`
+to a writable persistent volume for local storage or fallback with R2.
+Uploaded media supports byte-range responses and uploads up to 150 MB.
 
 Annual Blue Tick pricing, the founder revenue share, and HTTPS checkout links
 are managed in Settings > Developer Controls > Blue Tick Subscription Pricing.
@@ -91,8 +93,8 @@ live audio/video is peer-to-peer WebRTC with host-to-viewer room signaling. The
 studio also records locally and publishes the replay when the broadcast ends.
 If camera or recording permissions are unavailable, the studio remains usable
 and saves a text update.
-Video posts and Link Clips start with sound enabled and provide a Mute/Unmute
-control.
+Video posts and Link Clips use the standard `video_player` path, start with
+sound enabled, and provide a Mute/Unmute control.
 
 ## Deng Link spaces
 

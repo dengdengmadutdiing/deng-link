@@ -50,10 +50,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
   final TextEditingController _searchController = TextEditingController();
   List<Map<String, dynamic>> _conversations = [];
   List<Map<String, dynamic>> _activeUsers = [];
-  bool _loading = true;
   bool _refreshing = false;
   bool _loadingActiveUsers = true;
   bool _hasLoadedConversations = false;
+  Timer? _fallbackRefreshTimer;
   String? _conversationError;
   String? _activeUsersError;
 
@@ -63,17 +63,21 @@ class _MessengerScreenState extends State<MessengerScreen> {
     _conversations = widget.api.cachedConversations
         .map((conversation) => Map<String, dynamic>.of(conversation))
         .toList();
-    _loading = _conversations.isEmpty;
     _refreshing = true;
     _eventSubscription = widget.api.events.listen(_handleEvent);
     unawaited(_loadCachedConversations());
     unawaited(_loadConversations());
     unawaited(_loadActiveUsers());
+    _fallbackRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      unawaited(_loadConversations());
+      unawaited(_loadActiveUsers());
+    });
   }
 
   @override
   void dispose() {
     _eventSubscription.cancel();
+    _fallbackRefreshTimer?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -104,12 +108,16 @@ class _MessengerScreenState extends State<MessengerScreen> {
           _conversations[conversationIndex] = {
             ..._conversations[conversationIndex],
             'is_online': event['is_online'] == true,
+            if (event['last_active_at'] != null)
+              'last_active_at': event['last_active_at'],
           };
         }
         if (activeIndex >= 0) {
           _activeUsers[activeIndex] = {
             ..._activeUsers[activeIndex],
             'is_online': event['is_online'] == true,
+            if (event['last_active_at'] != null)
+              'last_active_at': event['last_active_at'],
           };
         }
       });
@@ -146,7 +154,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
     setState(() {
       _conversations = conversations;
       _conversationError = null;
-      _loading = false;
       _refreshing = false;
       _hasLoadedConversations = true;
     });
@@ -199,7 +206,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
       if (!mounted || _hasLoadedConversations) return;
       setState(() {
         if (_conversations.isEmpty) _conversations = conversations;
-        if (conversations.isNotEmpty) _loading = false;
       });
     } on Object catch (error) {
       debugPrint('Could not load cached conversations: $error');
@@ -340,9 +346,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Widget _buildConversationList() {
-    if (_loading && !_hasLoadedConversations) {
-      return const Center(child: CircularProgressIndicator());
-    }
     return Column(
       children: [
         _buildOnlineConnectionsStrip(),
@@ -430,6 +433,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
           onRetry: _loadConversations,
         );
       }
+      if (_refreshing && _conversations.isEmpty) {
+        return const SizedBox.shrink();
+      }
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(28),
@@ -474,9 +480,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Widget _buildActiveNowList() {
-    if (_loadingActiveUsers) {
-      return const Center(child: CircularProgressIndicator());
-    }
     if (_filteredActiveUsers.isEmpty) {
       return Center(
         child: Padding(
@@ -484,8 +487,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text(
-                'No connections online right now',
+              Text(
+                _loadingActiveUsers
+                    ? 'Checking who is online...'
+                    : 'No connections online right now',
                 textAlign: TextAlign.center,
               ),
               if (_activeUsersError != null) ...[
@@ -621,10 +626,13 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _loading = true;
   bool _isLocked = true;
   bool _sending = false;
+  double? _uploadProgress;
   bool _startingCall = false;
   bool _recording = false;
   bool _otherTyping = false;
   bool _sentTypingState = false;
+  bool _friendIsOnline = false;
+  String? _friendLastActive;
   int? _timerSeconds;
   Map<String, dynamic> _chatSettings = {
     'read_receipts': true,
@@ -648,6 +656,19 @@ class _ChatScreenState extends State<ChatScreen> {
   void initState() {
     super.initState();
     _messages.addAll(widget.api.cachedMessagesFor(_friendId));
+    _friendIsOnline = widget.friend['is_online'] == true;
+    _friendLastActive =
+        widget.friend['last_active_at']?.toString() ??
+        widget.friend['last_seen_at']?.toString();
+    final cachedSettings = widget.api.cachedChatSettingsFor(_friendId);
+    if (cachedSettings != null) {
+      final settings = cachedSettings['settings'];
+      if (settings is Map<String, dynamic>) {
+        _chatSettings = Map<String, dynamic>.of(settings);
+      }
+      _isLocked = cachedSettings['has_chat_lock'] == true;
+      _loading = false;
+    }
     _eventSubscription = widget.api.events.listen(_handleEvent);
     if (!kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.android ||
@@ -674,7 +695,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (_sentTypingState) unawaited(_sendTypingState(false));
     _messageScrollController.dispose();
     _recordingSubscription?.cancel();
-    _recorder.dispose();
+    unawaited(_disposeRecorder());
     _messageController.dispose();
     _messageFocusNode.dispose();
     super.dispose();
@@ -688,16 +709,37 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  Future<void> _disposeRecorder() async {
+    try {
+      if (_recording) await _recorder.stop();
+      await _recordingSubscription?.cancel();
+      await _recorder.dispose();
+    } on Object catch (error) {
+      debugPrint('Could not fully release the voice-note recorder: $error');
+    }
+  }
+
   Future<void> _prepareConversation() async {
-    setState(() {
-      _isLocked = true;
-      _loading = true;
-      _loadError = null;
-    });
+    final cachedSettings = widget.api.cachedChatSettingsFor(_friendId);
+    final cachedUnlocked =
+        cachedSettings != null && cachedSettings['has_chat_lock'] != true;
+    if (mounted) {
+      setState(() {
+        _isLocked = !cachedUnlocked;
+        _loading = !cachedUnlocked;
+        _loadError = null;
+      });
+    }
     try {
       final response = await widget.api.getChatSettings(_friendId);
       final settings = response['settings'] as Map<String, dynamic>;
       var isUnlocked = response['has_chat_lock'] != true;
+      if (!isUnlocked && mounted) {
+        setState(() {
+          _isLocked = true;
+          _loading = true;
+        });
+      }
       if (!isUnlocked && settings['biometric_unlock'] == true) {
         try {
           isUnlocked = await _localAuthentication.authenticate(
@@ -724,6 +766,7 @@ class _ChatScreenState extends State<ChatScreen> {
       setState(() {
         _chatSettings = settings;
         _isLocked = !isUnlocked;
+        _loading = false;
       });
       if (!isUnlocked) return;
       await _loadMessages();
@@ -731,7 +774,11 @@ class _ChatScreenState extends State<ChatScreen> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _loadError = error is ApiException ? error.message : '$error';
+        _loadError = _messages.isEmpty
+            ? error is ApiException
+                  ? error.message
+                  : '$error'
+            : null;
       });
     }
   }
@@ -796,6 +843,17 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _handleEvent(Map<String, dynamic> event) {
+    if (event['type'] == 'presence' &&
+        int.tryParse('${event['user_id']}') == _friendId &&
+        mounted) {
+      setState(() {
+        _friendIsOnline = event['is_online'] == true;
+        if (event['last_active_at'] is String) {
+          _friendLastActive = event['last_active_at'] as String;
+        }
+      });
+      return;
+    }
     if (event['type'] == 'typing') {
       if (int.tryParse('${event['sender_id']}') != _friendId ||
           _chatSettings['typing_indicator'] != true ||
@@ -1202,6 +1260,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (content.isEmpty || _sending) return;
     setState(() {
       _sending = true;
+      _uploadProgress = null;
       _error = null;
     });
     try {
@@ -1215,7 +1274,12 @@ class _ChatScreenState extends State<ChatScreen> {
         );
       }
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          _uploadProgress = null;
+        });
+      }
     }
   }
 
@@ -1269,6 +1333,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (source == null || !mounted) return;
     setState(() {
       _sending = true;
+      _uploadProgress = null;
       _error = null;
     });
     try {
@@ -1340,7 +1405,12 @@ class _ChatScreenState extends State<ChatScreen> {
         );
       }
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          _uploadProgress = null;
+        });
+      }
     }
   }
 
@@ -1350,12 +1420,7 @@ class _ChatScreenState extends State<ChatScreen> {
     Stream<List<int>>? mediaStream,
     Uint8List? bytes,
   }) async {
-    final extension = fileName.split('.').last.toLowerCase();
-    final maxSize = {'jpg', 'jpeg', 'png', 'webp', 'gif'}.contains(extension)
-        ? 5 * 1024 * 1024
-        : {'mp4', 'm4v', 'mov', 'webm'}.contains(extension)
-        ? 50 * 1024 * 1024
-        : 100 * 1024 * 1024;
+    final maxSize = 150 * 1024 * 1024;
     if (fileSize > maxSize) {
       throw ApiException(
         'This attachment exceeds the ${maxSize ~/ (1024 * 1024)} MB limit.',
@@ -1368,6 +1433,9 @@ class _ChatScreenState extends State<ChatScreen> {
       fileSize: fileSize,
       mediaStream: mediaStream,
       content: fileName,
+      onUploadProgress: (progress) {
+        if (mounted) setState(() => _uploadProgress = progress);
+      },
     );
     _upsertMessage(message);
   }
@@ -1582,6 +1650,16 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  String _lastActiveLabel() {
+    final timestamp = DateTime.tryParse(_friendLastActive ?? '');
+    if (timestamp == null) return 'Last active recently';
+    final elapsed = DateTime.now().difference(timestamp.toLocal());
+    if (elapsed.inMinutes < 1) return 'Last active just now';
+    if (elapsed.inHours < 1) return 'Last active ${elapsed.inMinutes}m ago';
+    if (elapsed.inDays < 1) return 'Last active ${elapsed.inHours}h ago';
+    return 'Last active ${elapsed.inDays}d ago';
+  }
+
   @override
   Widget build(BuildContext context) {
     final friendName = '${widget.friend['full_name'] ?? 'Deng Link member'}';
@@ -1596,51 +1674,48 @@ class _ChatScreenState extends State<ChatScreen> {
         appBar: AppBar(
           title: Row(
             children: [
-              InkWell(
-                customBorder: const CircleBorder(),
-                onTap: widget.onOpenProfile == null
-                    ? null
-                    : () => widget.onOpenProfile!(widget.friend),
-                child: _OnlineAvatar(
-                  user: widget.friend,
-                  baseUrl: widget.api.baseUrl,
-                ),
-              ),
-              const SizedBox(width: 10),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    InkWell(
-                      onTap: widget.onOpenProfile == null
-                          ? null
-                          : () => widget.onOpenProfile!(widget.friend),
-                      child: Text(
-                        friendName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: _openChatSettings,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: [
+                        _OnlineAvatar(
+                          user: widget.friend,
+                          baseUrl: widget.api.baseUrl,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                friendName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              Text(
+                                _otherTyping
+                                    ? 'Typing...'
+                                    : _friendIsOnline
+                                    ? 'Online'
+                                    : _lastActiveLabel(),
+                                style: Theme.of(context).textTheme.labelSmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
-                    Text(
-                      _otherTyping
-                          ? 'Typing...'
-                          : widget.friend['is_online'] == true
-                          ? 'Online'
-                          : 'Link Chat',
-                      style: Theme.of(context).textTheme.labelSmall,
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ],
           ),
           actions: [
             if (widget.friend['is_verification_contact'] != true) ...[
-              IconButton(
-                tooltip: 'Chat settings',
-                onPressed: _openChatSettings,
-                icon: const Icon(Icons.settings_outlined),
-              ),
               IconButton(
                 tooltip: 'Audio call',
                 onPressed: _startingCall
@@ -1660,6 +1735,19 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
         body: Column(
           children: [
+            if (_uploadProgress != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Column(
+                  children: [
+                    LinearProgressIndicator(value: _uploadProgress),
+                    Text(
+                      'Uploading ${(_uploadProgress! * 100).round()}%',
+                      style: Theme.of(context).textTheme.labelSmall,
+                    ),
+                  ],
+                ),
+              ),
             Expanded(
               child: _isLocked
                   ? _loadError != null
@@ -2142,7 +2230,7 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
         '${widget.friend['full_name'] ?? 'Deng Link connection'}';
     return ResponsiveAppFrame(
       child: Scaffold(
-        appBar: AppBar(title: const Text('Chat Settings')),
+        appBar: AppBar(title: const Text('Chat Settings & Info')),
         body: _loading
             ? const Center(child: CircularProgressIndicator())
             : ListView(

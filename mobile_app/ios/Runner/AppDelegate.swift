@@ -42,7 +42,7 @@ import UIKit
     guard !(presenter is UIAlertController) else { return }
     let alert = UIAlertController(
       title: "Privacy Notice",
-      message: "Screenshots are restricted in Link Chat to protect user privacy and security.",
+      message: "Users on Deng Link are protected according to Deng Link policy on privacy and security.",
       preferredStyle: .alert
     )
     alert.addAction(UIAlertAction(title: "OK", style: .default))

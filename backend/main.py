@@ -5,8 +5,10 @@ import base64
 import hashlib
 import html
 import hmac
+import io
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -111,11 +113,11 @@ FOUNDER_IDENTIFIERS = tuple(
     )
 )
 FOUNDER_BOOTSTRAP_SECRET = os.getenv("FOUNDER_BOOTSTRAP_SECRET")
-MAX_UPLOAD_BYTES = 5 * 1024 * 1024
-MAX_PROFILE_IMAGE_UPLOAD_BYTES = 100 * 1024 * 1024
-MAX_POST_MEDIA_BYTES = 250 * 1024 * 1024
-MAX_MESSAGE_MEDIA_BYTES = 100 * 1024 * 1024
-MAX_MESSAGE_VIDEO_BYTES = 50 * 1024 * 1024
+MAX_UPLOAD_BYTES = 150 * 1024 * 1024
+MAX_PROFILE_IMAGE_UPLOAD_BYTES = 150 * 1024 * 1024
+MAX_POST_MEDIA_BYTES = 150 * 1024 * 1024
+MAX_MESSAGE_MEDIA_BYTES = 150 * 1024 * 1024
+MAX_MESSAGE_VIDEO_BYTES = 150 * 1024 * 1024
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm"}
 ALLOWED_AUDIO_EXTENSIONS = {".aac", ".m4a", ".mp3", ".ogg", ".opus", ".wav"}
@@ -1621,10 +1623,7 @@ def get_uploaded_media(filename: str, request: Request) -> Response:
     content_length = end - start + 1
     headers["Content-Length"] = str(content_length)
     headers["Content-Type"] = (
-        "video/mp4" if media_path.suffix.lower() in {".mp4", ".m4v"}
-        else "video/quicktime" if media_path.suffix.lower() == ".mov"
-        else "video/webm" if media_path.suffix.lower() == ".webm"
-        else "application/octet-stream"
+        mimetypes.guess_type(media_path.name)[0] or "application/octet-stream"
     )
 
     def stream_file():
@@ -2109,7 +2108,10 @@ def get_user_by_id(connection: pymysql.Connection, user_id: int) -> dict[str, An
                    phone_privacy, email_privacy,
                    dob, address, city, country,
                    residence, education,
-                   workplace, profile_photo, cover_photo, is_online,
+                   workplace, profile_photo, cover_photo,
+                   (COALESCE(is_online, FALSE) AND
+                    last_seen_at >= NOW() - INTERVAL 30 SECOND) AS is_online,
+                   last_seen_at AS last_active_at,
                    is_verified, verification_expires_at, is_suspended,
                    is_admin, is_founder, role,
                    last_name_changed_at, created_at,
@@ -2763,7 +2765,7 @@ async def _user_is_online(
         cursor.execute(
             """
             SELECT COALESCE(is_online, FALSE) AS is_online,
-                   last_seen_at >= NOW() - INTERVAL 45 SECOND AS recently_seen
+                   last_seen_at >= NOW() - INTERVAL 30 SECOND AS recently_seen
             FROM users WHERE id = %s
             """,
             (user_id,),
@@ -6358,12 +6360,20 @@ def logout_current_session(
 
 
 @app.post("/me/heartbeat")
-def heartbeat_current_user(
+async def heartbeat_current_user(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, bool]:
+    has_websocket = await connection_manager.has_connections(user_id)
+    previous_online = False
     try:
         with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT COALESCE(is_online, FALSE) FROM users WHERE id = %s",
+                (user_id,),
+            )
+            previous = cursor.fetchone()
+            previous_online = bool(previous and previous[0])
             cursor.execute(
                 """
                 SELECT COALESCE(show_online, TRUE)
@@ -6372,7 +6382,9 @@ def heartbeat_current_user(
                 (user_id,),
             )
             preference = cursor.fetchone()
-            is_online = preference is None or bool(preference[0])
+            is_online = has_websocket and (
+                preference is None or bool(preference[0])
+            )
             cursor.execute(
                 """
                 UPDATE users SET is_online = %s, last_seen_at = NOW()
@@ -6388,11 +6400,20 @@ def heartbeat_current_user(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to update online status",
         ) from exc
+    if previous_online != is_online:
+        event = {
+            "type": "presence",
+            "user_id": user_id,
+            "is_online": is_online,
+        }
+        if not is_online:
+            event["last_active_at"] = datetime.now(timezone.utc).isoformat()
+        await connection_manager.broadcast(event)
     return {"is_online": is_online}
 
 
 @app.post("/me/offline")
-def mark_current_user_offline(
+async def mark_current_user_offline(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, bool]:
@@ -6413,6 +6434,14 @@ def mark_current_user_offline(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Unable to update online status",
         ) from exc
+    await connection_manager.broadcast(
+        {
+            "type": "presence",
+            "user_id": user_id,
+            "is_online": False,
+            "last_active_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
     return {"is_online": False}
 
 
@@ -6632,20 +6661,185 @@ def validate_upload(
 
 
 def _s3_client():
-    if not os.getenv("S3_BUCKET"):
+    storage = _configured_object_storage()
+    if storage is None:
         return None
     try:
         import boto3
-        from botocore.exceptions import BotoCoreError, ClientError
     except ImportError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="S3_BUCKET is configured but boto3 is not installed",
+            detail="boto3 is required for configured object storage.",
         ) from exc
-    return boto3.client(
-        "s3",
-        endpoint_url=os.getenv("S3_ENDPOINT") or None,
+    if all(
+        os.getenv(name)
+        for name in (
+            "R2_ACCOUNT_ID",
+            "R2_ACCESS_KEY_ID",
+            "R2_SECRET_ACCESS_KEY",
+            "R2_BUCKET_NAME",
+            "R2_PUBLIC_URL",
+        )
+    ):
+        return boto3.client(
+            "s3",
+            endpoint_url=(
+                f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
+            ),
+            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+            region_name="auto",
+        )
+    return boto3.client("s3", endpoint_url=os.getenv("S3_ENDPOINT") or None)
+
+
+def _configured_cloudinary_storage() -> dict[str, str] | None:
+    names = (
+        "CLOUDINARY_CLOUD_NAME",
+        "CLOUDINARY_API_KEY",
+        "CLOUDINARY_API_SECRET",
     )
+    values = {name: os.getenv(name, "").strip() for name in names}
+    if not any(values.values()):
+        return None
+    if not all(values.values()):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Configure all three Cloudinary environment variables.",
+        )
+    return values
+
+
+def _store_cloudinary_upload(
+    filename: str,
+    file: Any,
+    size: int | None = None,
+) -> str:
+    credentials = _configured_cloudinary_storage()
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cloudinary storage is not configured.",
+        )
+    try:
+        import cloudinary
+        import cloudinary.uploader
+        from cloudinary.exceptions import Error as CloudinaryError
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="cloudinary is required for configured media storage.",
+        ) from exc
+
+    cloudinary.config(
+        cloud_name=credentials["CLOUDINARY_CLOUD_NAME"],
+        api_key=credentials["CLOUDINARY_API_KEY"],
+        api_secret=credentials["CLOUDINARY_API_SECRET"],
+        secure=True,
+    )
+    options = {
+        "public_id": Path(filename).stem,
+        "filename": filename,
+        "resource_type": "auto",
+        "overwrite": True,
+    }
+    try:
+        file.seek(0)
+        if size is not None and size > 100 * 1024 * 1024:
+            result = cloudinary.uploader.upload_large(
+                file,
+                chunk_size=20_000_000,
+                **options,
+            )
+        else:
+            result = cloudinary.uploader.upload(file, **options)
+    except CloudinaryError as exc:
+        logger.exception("Cloudinary media upload failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to store media in Cloudinary.",
+        ) from exc
+
+    secure_url = result.get("secure_url") if isinstance(result, dict) else None
+    parsed_url = urlsplit(secure_url or "")
+    if parsed_url.scheme != "https" or not parsed_url.netloc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cloudinary did not return a valid HTTPS media URL.",
+        )
+    return secure_url
+
+
+def _configured_object_storage() -> tuple[str, str] | None:
+    r2_names = (
+        "R2_ACCOUNT_ID",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "R2_BUCKET_NAME",
+        "R2_PUBLIC_URL",
+    )
+    r2_values = {name: os.getenv(name, "").strip() for name in r2_names}
+    if any(r2_values.values()):
+        if not all(r2_values.values()):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Configure all five R2 storage environment variables.",
+            )
+        public_url = urlsplit(r2_values["R2_PUBLIC_URL"])
+        if public_url.scheme != "https" or not public_url.netloc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="R2_PUBLIC_URL must be an HTTPS URL.",
+            )
+        return r2_values["R2_BUCKET_NAME"], r2_values["R2_PUBLIC_URL"].rstrip("/")
+
+    bucket = os.getenv("S3_BUCKET", "").strip()
+    public_url = os.getenv("CDN_BASE_URL", "").strip().rstrip("/")
+    if bucket and public_url:
+        return bucket, public_url
+    return None
+
+
+def _store_object_storage_file(
+    filename: str,
+    upload: UploadFile,
+    content_type: str,
+) -> str:
+    storage = _configured_object_storage()
+    if storage is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Object storage is not configured.",
+        )
+    bucket, public_url = storage
+    try:
+        from botocore.exceptions import BotoCoreError, ClientError
+        client = _s3_client()
+        if client is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Object storage client is unavailable.",
+            )
+        upload.file.seek(0)
+        client.upload_fileobj(
+            upload.file,
+            bucket,
+            filename,
+            ExtraArgs={"ContentType": content_type},
+        )
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="boto3 is required for configured object storage.",
+        ) from exc
+    except HTTPException:
+        raise
+    except (BotoCoreError, ClientError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to store media in object storage.",
+        ) from exc
+    return f"{public_url}/{filename}"
 
 
 def _store_uploaded_media(
@@ -6653,13 +6847,20 @@ def _store_uploaded_media(
     content: bytes,
     content_type: str,
 ) -> str:
-    bucket = os.getenv("S3_BUCKET")
-    cdn_base = os.getenv("CDN_BASE_URL", "").rstrip("/")
-    if bucket and cdn_base:
+    if _configured_cloudinary_storage() is not None:
+        return _store_cloudinary_upload(filename, io.BytesIO(content), len(content))
+    storage = _configured_object_storage()
+    if storage is not None:
+        bucket, public_url = storage
         try:
             from botocore.exceptions import BotoCoreError, ClientError
 
             client = _s3_client()
+            if client is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Object storage client is unavailable.",
+                )
             client.put_object(
                 Bucket=bucket,
                 Key=filename,
@@ -6669,16 +6870,28 @@ def _store_uploaded_media(
         except HTTPException:
             raise
         except ImportError as exc:
+            if os.getenv("MEDIA_DIR"):
+                logger.warning(
+                    "Object storage client unavailable; using MEDIA_DIR fallback: %s",
+                    exc,
+                )
+                return _store_local_media(filename, content)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="S3_BUCKET is configured but boto3 is not installed",
+                detail="boto3 is required for configured object storage.",
             ) from exc
         except (BotoCoreError, ClientError) as exc:
+            if os.getenv("MEDIA_DIR"):
+                logger.warning(
+                    "Object storage upload failed; using MEDIA_DIR fallback: %s",
+                    exc,
+                )
+                return _store_local_media(filename, content)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Unable to store media in object storage",
             ) from exc
-        return f"{cdn_base}/{filename}"
+        return f"{public_url}/{filename}"
 
     try:
         connection = connect_to_mysql()
@@ -6710,32 +6923,16 @@ def _store_uploaded_file_stream(
     size: int,
 ) -> str:
     global UPLOAD_DIR
-    bucket = os.getenv("S3_BUCKET")
-    cdn_base = os.getenv("CDN_BASE_URL", "").rstrip("/")
-    if bucket and cdn_base:
+    if _configured_cloudinary_storage() is not None:
+        return _store_cloudinary_upload(filename, upload.file, size)
+    if _configured_object_storage() is not None:
         try:
-            from botocore.exceptions import BotoCoreError, ClientError
-        except ImportError as exc:
-            logger.warning(
-                "Object storage client unavailable; saving attachment locally: %s",
-                exc,
-            )
-        else:
-            try:
-                upload.file.seek(0)
-                _s3_client().upload_fileobj(
-                    upload.file,
-                    bucket,
-                    filename,
-                    ExtraArgs={"ContentType": content_type},
-                )
-                return f"{cdn_base}/{filename}"
-            except (HTTPException, BotoCoreError, ClientError) as exc:
-                logger.warning(
-                    "Object storage upload failed; saving attachment locally: %s",
-                    exc,
-                )
-                upload.file.seek(0)
+            return _store_object_storage_file(filename, upload, content_type)
+        except HTTPException:
+            if not os.getenv("MEDIA_DIR"):
+                raise
+            logger.exception("Object storage upload failed; using MEDIA_DIR fallback.")
+            upload.file.seek(0)
 
     try:
         UPLOAD_DIR = _writable_upload_directory()
@@ -6801,7 +6998,7 @@ def _store_post_media_upload(upload: UploadFile, user_id: int) -> tuple[str, str
     if size > MAX_POST_MEDIA_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Video exceeds 250 MB",
+            detail="Video exceeds 150 MB",
         )
     if size == 0:
         raise HTTPException(
@@ -6811,30 +7008,20 @@ def _store_post_media_upload(upload: UploadFile, user_id: int) -> tuple[str, str
 
     global UPLOAD_DIR
     filename = f"post_{user_id}_{uuid4().hex}{suffix}"
-    bucket = os.getenv("S3_BUCKET")
-    cdn_base = os.getenv("CDN_BASE_URL", "").rstrip("/")
-    if bucket and cdn_base:
+    if _configured_cloudinary_storage() is not None:
+        return "video", _store_cloudinary_upload(filename, upload.file, size)
+    if _configured_object_storage() is not None:
         try:
-            from botocore.exceptions import BotoCoreError, ClientError
-        except ImportError as exc:
-            logging.getLogger(__name__).warning(
-                "Object storage client unavailable; saving video locally: %s", exc
+            return "video", _store_object_storage_file(
+                filename,
+                upload,
+                content_type,
             )
-        else:
-            try:
-                client = _s3_client()
-                client.upload_fileobj(
-                    upload.file,
-                    bucket,
-                    filename,
-                    ExtraArgs={"ContentType": content_type},
-                )
-                return "video", f"{cdn_base}/{filename}"
-            except (HTTPException, BotoCoreError, ClientError) as exc:
-                logging.getLogger(__name__).warning(
-                    "Object storage upload failed; saving video locally: %s", exc
-                )
-                upload.file.seek(0)
+        except HTTPException:
+            if not os.getenv("MEDIA_DIR"):
+                raise
+            logger.exception("Object storage upload failed; using MEDIA_DIR fallback.")
+            upload.file.seek(0)
     try:
         UPLOAD_DIR = _writable_upload_directory()
         media_path = (UPLOAD_DIR / filename).resolve()
@@ -7687,6 +7874,40 @@ def _sync_post_tags(
     return [tagged_id for tagged_id in tagged_user_ids if tagged_id not in previous_ids]
 
 
+def _cloudinary_asset_details(
+    media_url: str,
+    cloud_name: str,
+) -> tuple[str, str] | None:
+    parsed_url = urlsplit(media_url)
+    if (
+        parsed_url.scheme != "https"
+        or parsed_url.netloc.lower() != "res.cloudinary.com"
+    ):
+        return None
+    parts = [unquote(part) for part in parsed_url.path.split("/") if part]
+    if len(parts) < 5 or parts[0] != cloud_name:
+        return None
+    try:
+        upload_index = parts.index("upload")
+    except ValueError:
+        return None
+    if upload_index < 2:
+        return None
+    resource_type = parts[upload_index - 1]
+    if resource_type not in {"image", "video", "raw"}:
+        return None
+    public_id_parts = parts[upload_index + 1 :]
+    if public_id_parts and re.fullmatch(r"v\d+", public_id_parts[0]):
+        public_id_parts = public_id_parts[1:]
+    public_id = "/".join(public_id_parts)
+    if not public_id:
+        return None
+    suffix = Path(public_id).suffix
+    if suffix:
+        public_id = public_id[: -len(suffix)]
+    return public_id, resource_type
+
+
 def _delete_uploaded_media(media_url: str | None) -> None:
     if not media_url:
         return
@@ -7717,27 +7938,64 @@ def _delete_uploaded_media(media_url: str | None) -> None:
         finally:
             connection.close()
         return
-    cdn_base = os.getenv("CDN_BASE_URL", "").rstrip("/")
+    cloudinary_storage = _configured_cloudinary_storage()
+    if cloudinary_storage is not None:
+        asset = _cloudinary_asset_details(
+            media_url,
+            cloudinary_storage["CLOUDINARY_CLOUD_NAME"],
+        )
+        if asset is not None:
+            public_id, resource_type = asset
+            try:
+                import cloudinary
+                import cloudinary.uploader
+                from cloudinary.exceptions import Error as CloudinaryError
+            except ImportError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="cloudinary is required for configured media storage.",
+                ) from exc
+            cloudinary.config(
+                cloud_name=cloudinary_storage["CLOUDINARY_CLOUD_NAME"],
+                api_key=cloudinary_storage["CLOUDINARY_API_KEY"],
+                api_secret=cloudinary_storage["CLOUDINARY_API_SECRET"],
+                secure=True,
+            )
+            try:
+                cloudinary.uploader.destroy(
+                    public_id,
+                    resource_type=resource_type,
+                    invalidate=True,
+                )
+            except CloudinaryError as exc:
+                logger.exception("Cloudinary media deletion failed")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Unable to remove media from Cloudinary.",
+                ) from exc
+            return
+    storage = _configured_object_storage()
+    public_base = storage[1] if storage is not None else ""
     is_local_media = media_url.startswith("/uploads/")
     if is_local_media:
         filename = Path(media_url).name
-    elif cdn_base and media_url.startswith(f"{cdn_base}/"):
+    elif public_base and media_url.startswith(f"{public_base}/"):
         filename = Path(unquote(urlsplit(media_url).path)).name
     else:
         return
     if not filename:
         return
-    if not is_local_media and os.getenv("S3_BUCKET"):
+    if not is_local_media and storage is not None:
         try:
             from botocore.exceptions import BotoCoreError, ClientError
         except ImportError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="S3_BUCKET is configured but botocore is not installed",
+                detail="boto3 is required for configured object storage.",
             ) from exc
         client = _s3_client()
         try:
-            client.delete_object(Bucket=os.environ["S3_BUCKET"], Key=filename)
+            client.delete_object(Bucket=storage[0], Key=filename)
         except (BotoCoreError, ClientError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -7915,7 +8173,7 @@ def _validate_post_media(upload: UploadFile) -> tuple[str, str, bytes]:
     if len(content) > MAX_POST_MEDIA_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Video exceeds 250 MB",
+            detail="Video exceeds 150 MB",
         )
     if not content:
         raise HTTPException(
@@ -7973,7 +8231,7 @@ def _validate_message_media(
         if attachment_size > MAX_MESSAGE_VIDEO_BYTES:
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail="Video attachments cannot exceed 50 MB",
+                detail="Video attachments cannot exceed 150 MB",
             )
         video_types = {
             ".mp4": "video/mp4",
@@ -7993,7 +8251,7 @@ def _validate_message_media(
         if attachment_size > MAX_MESSAGE_MEDIA_BYTES:
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail="Audio attachments cannot exceed 100 MB",
+                detail="Audio attachments cannot exceed 150 MB",
             )
         return (
             "audio",
@@ -8011,7 +8269,7 @@ def _validate_message_media(
     if attachment_size > MAX_MESSAGE_MEDIA_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Documents cannot exceed 100 MB",
+            detail="Documents cannot exceed 150 MB",
         )
     return "file", MESSAGE_FILE_CONTENT_TYPES[suffix], None, attachment_size
 
@@ -10676,7 +10934,10 @@ def get_users(
     connection: pymysql.Connection = Depends(get_db),
 ):
     query = """
-        SELECT u.id, u.full_name, u.phone_or_email, u.profile_photo, u.is_online,
+        SELECT u.id, u.full_name, u.phone_or_email, u.profile_photo,
+               (COALESCE(u.is_online, FALSE) AND
+                u.last_seen_at >= NOW() - INTERVAL 30 SECOND) AS is_online,
+               u.last_seen_at AS last_active_at,
                f.id AS request_id, f.status AS friendship_status,
                CASE WHEN f.requester_id = %s THEN 'sent' ELSE 'received' END
                    AS request_direction
@@ -10721,13 +10982,14 @@ def get_active_users(
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT u.id, u.full_name, u.profile_photo, TRUE AS is_online
+            SELECT u.id, u.full_name, u.profile_photo, TRUE AS is_online,
+                   u.last_seen_at AS last_active_at
             FROM users u
             LEFT JOIN deng_link_user_preferences pref ON pref.user_id = u.id
             WHERE u.id != %s AND u.is_suspended = FALSE
               AND u.is_online = TRUE
               AND COALESCE(pref.show_online, TRUE) = TRUE
-              AND u.last_seen_at >= NOW() - INTERVAL 45 SECOND
+              AND u.last_seen_at >= NOW() - INTERVAL 30 SECOND
               AND NOT EXISTS (
                   SELECT 1 FROM deng_link_user_blocks blocked
                   WHERE (blocked.blocker_id = %s AND blocked.blocked_id = u.id)
@@ -10752,7 +11014,10 @@ def get_friends(
         cursor.execute(
             """
             SELECT u.id, u.full_name, u.phone_or_email, u.profile_photo,
-                   u.is_online, f.id AS friendship_id
+                   (COALESCE(u.is_online, FALSE) AND
+                    u.last_seen_at >= NOW() - INTERVAL 30 SECOND) AS is_online,
+                   u.last_seen_at AS last_active_at,
+                   f.id AS friendship_id
             FROM deng_link_friendships f
             JOIN users u ON u.id = CASE
                 WHEN f.requester_id = %s THEN f.addressee_id
@@ -11080,7 +11345,9 @@ async def get_conversations(
                peers.peer_id AS peer_id,
                COALESCE(u.full_name, 'Deng Link member') AS full_name,
                u.phone_or_email, u.profile_photo,
-               COALESCE(u.is_online, FALSE) AS is_online,
+               (COALESCE(u.is_online, FALSE) AND
+                u.last_seen_at >= NOW() - INTERVAL 30 SECOND) AS is_online,
+               u.last_seen_at AS last_active_at,
                m.id AS last_message_id,
                EXISTS (
                    SELECT 1 FROM deng_link_verification_instruction_messages vi
@@ -11141,7 +11408,9 @@ async def get_conversations(
                peers.peer_id AS peer_id,
                COALESCE(u.full_name, 'Deng Link member') AS full_name,
                u.phone_or_email, u.profile_photo,
-               COALESCE(u.is_online, FALSE) AS is_online,
+               (COALESCE(u.is_online, FALSE) AND
+                u.last_seen_at >= NOW() - INTERVAL 30 SECOND) AS is_online,
+               u.last_seen_at AS last_active_at,
                m.id AS last_message_id,
                EXISTS (
                    SELECT 1 FROM deng_link_verification_instruction_messages vi
@@ -11524,7 +11793,10 @@ def get_friend_requests(
         cursor.execute(
             """
             SELECT f.id AS request_id, u.id AS user_id, u.full_name,
-                   u.phone_or_email, u.profile_photo, u.is_online, f.created_at
+                   u.phone_or_email, u.profile_photo,
+                   (COALESCE(u.is_online, FALSE) AND
+                    u.last_seen_at >= NOW() - INTERVAL 30 SECOND) AS is_online,
+                   u.last_seen_at AS last_active_at, f.created_at
             FROM deng_link_friendships f
             JOIN users u ON u.id = f.requester_id
             WHERE f.addressee_id = %s AND f.status = 'pending'
@@ -12424,7 +12696,13 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
             {"type": "presence", "user_id": user_id, "is_online": online}
         )
         while True:
-            event = await websocket.receive_json()
+            try:
+                event = await asyncio.wait_for(
+                    websocket.receive_json(),
+                    timeout=30,
+                )
+            except asyncio.TimeoutError:
+                break
             if not isinstance(event, dict):
                 await websocket.send_json({"type": "error", "detail": "Unsupported event type"})
                 continue
@@ -12737,5 +13015,10 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                     )
                 set_online_status(user_id, False)
                 await connection_manager.broadcast(
-                    {"type": "presence", "user_id": user_id, "is_online": False}
+                    {
+                        "type": "presence",
+                        "user_id": user_id,
+                        "is_online": False,
+                        "last_active_at": datetime.now(timezone.utc).isoformat(),
+                    }
                 )
