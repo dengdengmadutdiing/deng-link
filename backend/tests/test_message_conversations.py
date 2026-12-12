@@ -119,8 +119,35 @@ def test_r2_media_upload_uses_configured_public_https_url(monkeypatch):
     }
 
 
+@pytest.mark.parametrize(
+    ("filename", "content_type", "content", "secure_url"),
+    [
+        (
+            "IMG_1234.jpeg",
+            "image/jpeg",
+            b"\xff\xd8\xffimage-data",
+            "https://res.cloudinary.com/test-cloud/image/upload/v1/IMG_1234.jpg",
+        ),
+        (
+            "video.mp4",
+            "video/mp4",
+            b"mp4-data",
+            "https://res.cloudinary.com/test-cloud/video/upload/v1/video.mp4",
+        ),
+        (
+            "video.mov",
+            "video/quicktime",
+            b"mov-data",
+            "https://res.cloudinary.com/test-cloud/video/upload/v1/video.mov",
+        ),
+    ],
+)
 def test_cloudinary_media_upload_uses_auto_resource_type_and_secure_url(
     monkeypatch,
+    filename,
+    content_type,
+    content,
+    secure_url,
 ):
     import cloudinary
     import cloudinary.uploader
@@ -150,14 +177,14 @@ def test_cloudinary_media_upload_uses_auto_resource_type_and_secure_url(
     def upload(file, **options):
         uploaded["content"] = file.read()
         uploaded["options"] = options
-        return {"secure_url": "https://res.cloudinary.com/test-cloud/video/upload/v1/test.mp4"}
+        return {"secure_url": secure_url}
 
     monkeypatch.setattr(cloudinary, "config", configure)
     monkeypatch.setattr(cloudinary.uploader, "upload", upload)
 
-    url = main._store_uploaded_media("test.mp4", b"video-data", "video/mp4")
+    url = main._store_uploaded_media(filename, content, content_type)
 
-    assert url == "https://res.cloudinary.com/test-cloud/video/upload/v1/test.mp4"
+    assert url == secure_url
     assert configured == {
         "cloud_name": "test-cloud",
         "api_key": "test-key",
@@ -165,10 +192,10 @@ def test_cloudinary_media_upload_uses_auto_resource_type_and_secure_url(
         "secure": True,
     }
     assert uploaded == {
-        "content": b"video-data",
+        "content": content,
         "options": {
-            "filename": "test.mp4",
-            "public_id": "test",
+            "filename": filename,
+            "public_id": filename.rsplit(".", 1)[0],
             "resource_type": "auto",
             "overwrite": True,
         },
@@ -215,6 +242,28 @@ def test_cloudinary_stream_uses_chunked_upload_for_large_files(monkeypatch):
             "overwrite": True,
         },
     }
+
+
+def test_cloudinary_upload_failure_returns_provider_detail(monkeypatch):
+    import cloudinary
+    import cloudinary.uploader
+    from cloudinary.exceptions import Error as CloudinaryError
+
+    monkeypatch.setenv("CLOUDINARY_CLOUD_NAME", "test-cloud")
+    monkeypatch.setenv("CLOUDINARY_API_KEY", "test-key")
+    monkeypatch.setenv("CLOUDINARY_API_SECRET", "test-secret")
+    monkeypatch.setattr(cloudinary, "config", lambda **_: None)
+
+    def fail_upload(*_, **__):
+        raise CloudinaryError("invalid upload credentials")
+
+    monkeypatch.setattr(cloudinary.uploader, "upload", fail_upload)
+
+    with pytest.raises(main.HTTPException) as error:
+        main._store_uploaded_media("photo.jpeg", b"image-data", "image/jpeg")
+
+    assert error.value.status_code == 503
+    assert "invalid upload credentials" in error.value.detail
 
 
 def test_partial_cloudinary_configuration_fails_without_local_fallback(monkeypatch):
@@ -736,6 +785,52 @@ def test_active_users_query_uses_30_second_online_window():
     }
     assert "u.is_online = TRUE" in connection.fake_cursor.query
     assert "INTERVAL 30 SECOND" in connection.fake_cursor.query
+
+
+@pytest.mark.parametrize("raise_database_error", [False, True])
+def test_active_live_broadcasts_returns_empty_list_when_unavailable(
+    raise_database_error,
+):
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def execute(self, *_):
+            if raise_database_error:
+                raise pymysql.err.ProgrammingError(
+                    1146,
+                    "Table 'deng_link_live_broadcasts' doesn't exist",
+                )
+
+        def fetchall(self):
+            return []
+
+    class Connection:
+        def __init__(self):
+            self.rollbacks = 0
+
+        def cursor(self, *_):
+            return Cursor()
+
+        def rollback(self):
+            self.rollbacks += 1
+
+    connection = Connection()
+    previous_overrides = main.app.dependency_overrides.copy()
+    main.app.dependency_overrides[main.current_user_id] = lambda: 1
+    main.app.dependency_overrides[main.get_db] = lambda: connection
+    try:
+        response = TestClient(main.app).get("/live/active")
+    finally:
+        main.app.dependency_overrides.clear()
+        main.app.dependency_overrides.update(previous_overrides)
+
+    assert response.status_code == 200
+    assert response.json() == {"broadcasts": []}
+    assert connection.rollbacks == (1 if raise_database_error else 0)
 
 
 def test_json_profile_includes_friendship_status():

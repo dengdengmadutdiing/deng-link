@@ -1376,6 +1376,32 @@ def initialize_database() -> None:
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
+            cursor.execute("SHOW COLUMNS FROM `deng_link_live_broadcasts`")
+            live_broadcast_columns = {row[0] for row in cursor.fetchall()}
+            for column_name, definition in (
+                ("host_id", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),
+                ("title", "VARCHAR(255) NOT NULL DEFAULT ''"),
+                (
+                    "status",
+                    "ENUM('live', 'ended') NOT NULL DEFAULT 'live'",
+                ),
+                (
+                    "replay_post_id",
+                    "BIGINT UNSIGNED NULL",
+                ),
+                (
+                    "started_at",
+                    "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                ),
+                ("ended_at", "TIMESTAMP NULL"),
+            ):
+                if column_name not in live_broadcast_columns:
+                    add_column_if_missing(
+                        cursor,
+                        "deng_link_live_broadcasts",
+                        column_name,
+                        definition,
+                    )
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS deng_link_live_comments (
@@ -1389,6 +1415,24 @@ def initialize_database() -> None:
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
+            cursor.execute("SHOW COLUMNS FROM `deng_link_live_comments`")
+            live_comment_columns = {row[0] for row in cursor.fetchall()}
+            for column_name, definition in (
+                ("broadcast_id", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),
+                ("author_id", "BIGINT UNSIGNED NOT NULL DEFAULT 0"),
+                ("content", "VARCHAR(2000) NOT NULL DEFAULT ''"),
+                (
+                    "created_at",
+                    "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                ),
+            ):
+                if column_name not in live_comment_columns:
+                    add_column_if_missing(
+                        cursor,
+                        "deng_link_live_comments",
+                        column_name,
+                        definition,
+                    )
             cursor.execute(
                 """
                 SELECT COUNT(*) FROM information_schema.COLUMNS
@@ -6757,7 +6801,7 @@ def _store_cloudinary_upload(
         logger.exception("Cloudinary media upload failed")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Unable to store media in Cloudinary.",
+            detail=f"Cloudinary upload failed: {exc}",
         ) from exc
 
     secure_url = result.get("secure_url") if isinstance(result, dict) else None
@@ -8278,22 +8322,30 @@ def _live_comment_records(
     connection: pymysql.Connection,
     broadcast_id: int,
 ) -> list[dict[str, Any]]:
-    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
-        cursor.execute(
-            """
-            SELECT c.id, c.broadcast_id, c.author_id AS user_id,
-                   u.full_name AS author_name,
-                   u.profile_photo AS author_profile_photo,
-                   c.content, c.created_at
-            FROM deng_link_live_comments c
-            JOIN users u ON u.id = c.author_id
-            WHERE c.broadcast_id = %s
-            ORDER BY c.created_at DESC, c.id DESC
-            LIMIT 200
-            """,
-            (broadcast_id,),
-        )
-        comments = list(reversed(cursor.fetchall()))
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT c.id, c.broadcast_id, c.author_id AS user_id,
+                       u.full_name AS author_name,
+                       u.profile_photo AS author_profile_photo,
+                       c.content, c.created_at
+                FROM deng_link_live_comments c
+                JOIN users u ON u.id = c.author_id
+                WHERE c.broadcast_id = %s
+                ORDER BY c.created_at DESC, c.id DESC
+                LIMIT 200
+                """,
+                (broadcast_id,),
+            )
+            comments = list(reversed(cursor.fetchall()))
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to load live comments")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load live comments",
+        ) from exc
     for comment in comments:
         comment["created_at"] = comment["created_at"].isoformat()
     return comments
@@ -8362,20 +8414,25 @@ async def get_active_live_broadcasts(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ):
-    with connection.cursor(pymysql.cursors.DictCursor) as cursor:
-        cursor.execute(
-            """
-            SELECT b.id, b.host_id, u.full_name AS host_name,
-                   u.profile_photo AS host_profile_photo, b.title,
-                   b.started_at
-            FROM deng_link_live_broadcasts b
-            JOIN users u ON u.id = b.host_id
-            WHERE b.status = 'live'
-            ORDER BY b.started_at DESC
-            LIMIT 100
-            """
-        )
-        broadcasts = cursor.fetchall()
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT b.id, b.host_id, u.full_name AS host_name,
+                       u.profile_photo AS host_profile_photo, b.title,
+                       b.started_at
+                FROM deng_link_live_broadcasts b
+                JOIN users u ON u.id = b.host_id
+                WHERE b.status = 'live'
+                ORDER BY b.started_at DESC
+                LIMIT 100
+                """
+            )
+            broadcasts = cursor.fetchall()
+    except pymysql.MySQLError:
+        connection.rollback()
+        logger.exception("Unable to load active live broadcasts")
+        return {"broadcasts": []}
     for broadcast in broadcasts:
         broadcast["started_at"] = broadcast["started_at"].isoformat()
         broadcast["viewer_count"] = await connection_manager.viewer_count(
@@ -8452,16 +8509,24 @@ def get_live_comments(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ):
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT id FROM deng_link_live_broadcasts WHERE id = %s",
-            (broadcast_id,),
-        )
-        if cursor.fetchone() is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Live broadcast not found",
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM deng_link_live_broadcasts WHERE id = %s",
+                (broadcast_id,),
             )
+            if cursor.fetchone() is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Live broadcast not found",
+                )
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to check live broadcast comments")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load live comments",
+        ) from exc
     return {"comments": _live_comment_records(connection, broadcast_id)}
 
 

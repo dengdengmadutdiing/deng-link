@@ -414,12 +414,7 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       }
     } catch (error) {
-      if (mounted) {
-        _showMessage(
-          'Could not load active live broadcasts: '
-          '${error is ApiException ? error.message : error}',
-        );
-      }
+      debugPrint('Could not load active live broadcasts: $error');
     }
   }
 
@@ -823,25 +818,32 @@ class _HomeScreenState extends State<HomeScreen> {
       _postUploadProgress = null;
     });
     try {
-      final createdPost = await widget.api.createPost(
-        content: content,
-        headline: _headlineController.text.trim(),
-        postType: postType,
-        mood: _selectedMood,
-        taggedUserIds: _selectedTaggedPeople
-            .map((person) => int.tryParse('${person['id']}'))
-            .whereType<int>()
-            .toList(),
-        mediaBytes: _selectedMedia,
-        mediaStream: _selectedMediaStream,
-        mediaSize: _selectedMediaSize,
-        mediaName: _selectedMediaName,
-        onUploadProgress: (progress) {
-          if (!mounted) return;
-          setState(() => _postUploadProgress = progress);
-          onProgressChanged?.call();
-        },
-      );
+      final createdPost = await widget.api
+          .createPost(
+            content: content,
+            headline: _headlineController.text.trim(),
+            postType: postType,
+            mood: _selectedMood,
+            taggedUserIds: _selectedTaggedPeople
+                .map((person) => int.tryParse('${person['id']}'))
+                .whereType<int>()
+                .toList(),
+            mediaBytes: _selectedMedia,
+            mediaStream: _selectedMediaStream,
+            mediaSize: _selectedMediaSize,
+            mediaName: _selectedMediaName,
+            onUploadProgress: (progress) {
+              if (!mounted) return;
+              setState(() => _postUploadProgress = progress);
+              onProgressChanged?.call();
+            },
+          )
+          .timeout(
+            const Duration(seconds: 20),
+            onTimeout: () => throw const ApiException(
+              'Publishing timed out. Check your connection and try again.',
+            ),
+          );
       if (!mounted) return;
       setState(() {
         _upsertPost(createdPost);
@@ -1686,109 +1688,105 @@ class _HomeScreenState extends State<HomeScreen> {
     final createdPost = await Navigator.of(context).push<Map<String, dynamic>>(
       MaterialPageRoute(
         builder: (sheetContext) => StatefulBuilder(
-          builder: (context, setSheetState) => Padding(
-            padding: EdgeInsets.only(
-              bottom: MediaQuery.viewInsetsOf(context).bottom,
+          builder: (context, setSheetState) => Scaffold(
+            resizeToAvoidBottomInset: true,
+            appBar: AppBar(
+              title: Text(switch (_selectedPostType) {
+                'story' => 'Share a Daily Moment',
+                'reel' => 'Share a Link Clip',
+                'event' => 'Create an Event',
+                _ => 'Create Post',
+              }),
             ),
-            child: Scaffold(
-              appBar: AppBar(
-                title: Text(switch (_selectedPostType) {
-                  'story' => 'Share a Daily Moment',
-                  'reel' => 'Share a Link Clip',
-                  'event' => 'Create an Event',
-                  _ => 'Create Post',
-                }),
-              ),
-              body: SafeArea(
-                child: SingleChildScrollView(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 20),
-                    child: _ComposerCard(
-                      name:
-                          widget.profile['full_name']?.toString() ??
-                          'Deng Link member',
-                      profilePhoto: widget.profile['profile_photo']?.toString(),
-                      baseUrl: widget.api.baseUrl,
-                      controller: _postController,
-                      headlineController: _headlineController,
-                      tagCandidates: _friends,
-                      taggedPeople: _selectedTaggedPeople,
-                      postType: _selectedPostType,
-                      selectedMediaName: _selectedMediaName,
-                      selectedMedia: _selectedMedia,
-                      mood: _selectedMood,
-                      isPosting: _isPosting,
-                      uploadProgress: _postUploadProgress,
-                      onPostTypeChanged: (value) {
-                        setState(() => _selectedPostType = value);
-                        setSheetState(() {});
-                      },
-                      onPickMedia: () {
-                        unawaited(
-                          _choosePostMedia().whenComplete(() {
-                            if (mounted) setSheetState(() {});
-                          }),
-                        );
-                      },
-                      onPickTaggedPeople: () async {
-                        final selected = await _pickTaggedPeople(
-                          _selectedTaggedPeople,
-                        );
-                        if (!mounted) return;
-                        setState(() => _selectedTaggedPeople = selected);
-                        setSheetState(() {});
-                      },
-                      onTagAdded: (person) {
-                        setState(() {
-                          if (!_selectedTaggedPeople.any(
-                            (item) => item['id'] == person['id'],
-                          )) {
-                            _selectedTaggedPeople = [
-                              ..._selectedTaggedPeople,
-                              person,
-                            ];
-                          }
-                        });
-                        setSheetState(() {});
-                      },
-                      onTagRemoved: (person) {
-                        setState(
-                          () => _selectedTaggedPeople.removeWhere(
-                            (item) => item['id'] == person['id'],
-                          ),
-                        );
-                        setSheetState(() {});
-                      },
-                      onLiveVideo: () {
-                        Navigator.of(sheetContext).pop();
-                        _launchLiveBroadcast();
-                      },
-                      onFeeling: () {
-                        unawaited(_addFeelingInSheet(setSheetState));
-                      },
-                      onClearMedia: () {
-                        setState(() {
-                          _selectedMedia = null;
-                          _selectedMediaStream = null;
-                          _selectedMediaSize = null;
-                          _selectedMediaName = null;
-                        });
-                        setSheetState(() {});
-                      },
-                      onPost: () {
-                        final request = _publishPost(
-                          onProgressChanged: () {
-                            if (sheetContext.mounted) setSheetState(() {});
-                          },
-                        );
-                        setSheetState(() {});
-                        unawaited(
-                          request.whenComplete(() {
-                            if (sheetContext.mounted) setSheetState(() {});
-                          }),
-                        );
-                      },
-                    ),
+            body: SafeArea(
+              child: SingleChildScrollView(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 20),
+                  child: _ComposerCard(
+                    name:
+                        widget.profile['full_name']?.toString() ??
+                        'Deng Link member',
+                    profilePhoto: widget.profile['profile_photo']?.toString(),
+                    baseUrl: widget.api.baseUrl,
+                    controller: _postController,
+                    headlineController: _headlineController,
+                    tagCandidates: _friends,
+                    taggedPeople: _selectedTaggedPeople,
+                    postType: _selectedPostType,
+                    selectedMediaName: _selectedMediaName,
+                    selectedMedia: _selectedMedia,
+                    mood: _selectedMood,
+                    isPosting: _isPosting,
+                    uploadProgress: _postUploadProgress,
+                    onPostTypeChanged: (value) {
+                      setState(() => _selectedPostType = value);
+                      setSheetState(() {});
+                    },
+                    onPickMedia: () {
+                      unawaited(
+                        _choosePostMedia().whenComplete(() {
+                          if (mounted) setSheetState(() {});
+                        }),
+                      );
+                    },
+                    onPickTaggedPeople: () async {
+                      final selected = await _pickTaggedPeople(
+                        _selectedTaggedPeople,
+                      );
+                      if (!mounted) return;
+                      setState(() => _selectedTaggedPeople = selected);
+                      setSheetState(() {});
+                    },
+                    onTagAdded: (person) {
+                      setState(() {
+                        if (!_selectedTaggedPeople.any(
+                          (item) => item['id'] == person['id'],
+                        )) {
+                          _selectedTaggedPeople = [
+                            ..._selectedTaggedPeople,
+                            person,
+                          ];
+                        }
+                      });
+                      setSheetState(() {});
+                    },
+                    onTagRemoved: (person) {
+                      setState(
+                        () => _selectedTaggedPeople.removeWhere(
+                          (item) => item['id'] == person['id'],
+                        ),
+                      );
+                      setSheetState(() {});
+                    },
+                    onLiveVideo: () {
+                      Navigator.of(sheetContext).pop();
+                      _launchLiveBroadcast();
+                    },
+                    onFeeling: () {
+                      unawaited(_addFeelingInSheet(setSheetState));
+                    },
+                    onClearMedia: () {
+                      setState(() {
+                        _selectedMedia = null;
+                        _selectedMediaStream = null;
+                        _selectedMediaSize = null;
+                        _selectedMediaName = null;
+                      });
+                      setSheetState(() {});
+                    },
+                    onPost: () {
+                      final request = _publishPost(
+                        onProgressChanged: () {
+                          if (sheetContext.mounted) setSheetState(() {});
+                        },
+                      );
+                      setSheetState(() {});
+                      unawaited(
+                        request.whenComplete(() {
+                          if (sheetContext.mounted) setSheetState(() {});
+                        }),
+                      );
+                    },
                   ),
                 ),
               ),
@@ -3397,6 +3395,7 @@ class _ComposerLauncherCard extends StatelessWidget {
                     icon: Icons.photo_library_outlined,
                     label: 'Photo/Video',
                     color: const Color(0xFF42B72A),
+                    suppressSplash: true,
                     onTap: onPickMedia,
                   ),
                 ),
@@ -3586,6 +3585,7 @@ class _ComposerCard extends StatelessWidget {
                     icon: Icons.photo_library_outlined,
                     label: 'Photo/Video',
                     color: const Color(0xFF42B72A),
+                    suppressSplash: true,
                     onTap: isPosting ? null : onPickMedia,
                   ),
                 ),
@@ -3835,12 +3835,14 @@ class _ComposerAction extends StatelessWidget {
     required this.label,
     required this.color,
     required this.onTap,
+    this.suppressSplash = false,
   });
 
   final IconData icon;
   final String label;
   final Color color;
   final VoidCallback? onTap;
+  final bool suppressSplash;
 
   @override
   Widget build(BuildContext context) {
@@ -3855,6 +3857,8 @@ class _ComposerAction extends StatelessWidget {
       ),
       style: TextButton.styleFrom(
         padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 8),
+        overlayColor: suppressSplash ? Colors.transparent : null,
+        splashFactory: suppressSplash ? NoSplash.splashFactory : null,
       ),
     );
   }

@@ -33,6 +33,16 @@
   <title>Deng Link</title>
   <link rel="manifest" href="manifest.json">
   <style>
+    input[type="file"] {
+      opacity: 0 !important;
+      width: 1px !important;
+      height: 1px !important;
+      position: fixed !important;
+      top: -9999px !important;
+      left: -9999px !important;
+      pointer-events: none !important;
+    }
+
     .hide-apk-download .apk-download {
       display: none !important;
     }

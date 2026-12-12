@@ -147,6 +147,9 @@ class _CallScreenState extends State<CallScreen> {
             : false,
       });
       if (!mounted || _ended) {
+        for (final track in stream.getTracks()) {
+          track.stop();
+        }
         await stream.dispose();
         return;
       }
@@ -167,7 +170,10 @@ class _CallScreenState extends State<CallScreen> {
         'sdpSemantics': 'unified-plan',
       });
       if (!mounted || _ended) {
-        await connection.close();
+        for (final track in stream.getTracks()) {
+          track.stop();
+        }
+        await _closeAndDisposePeerConnection(connection);
         if (identical(_localStream, stream)) {
           _localStream = null;
           await stream.dispose();
@@ -618,16 +624,17 @@ class _CallScreenState extends State<CallScreen> {
     if (_closing) return;
     _closing = true;
     final messenger = ScaffoldMessenger.maybeOf(context);
-    final endRequest = _ended
-        ? null
-        : widget.api.endCall(
-            widget.callId,
-            action: widget.isIncoming && !_connected ? 'reject' : 'hangup',
-          );
+    final shouldSendEndRequest = !_ended;
     _ended = true;
     _callStatusPollingTimer?.cancel();
     await _releaseMedia(disposeRenderers: true);
     await _disposeRingbackPlayer();
+    final endRequest = shouldSendEndRequest
+        ? widget.api.endCall(
+            widget.callId,
+            action: widget.isIncoming && !_connected ? 'reject' : 'hangup',
+          )
+        : null;
     if (mounted) Navigator.pop(context);
     if (endRequest != null) {
       unawaited(() async {
@@ -648,10 +655,8 @@ class _CallScreenState extends State<CallScreen> {
   Future<void> _releaseMedia({bool disposeRenderers = false}) async {
     _callStatusPollingTimer?.cancel();
     _durationTimer?.cancel();
-    if (!_ringbackDisposed) await _ringbackPlayer.stop();
     final connection = _peerConnection;
     _peerConnection = null;
-    await connection?.close();
     final localStream = _localStream;
     _localStream = null;
     final remoteStream = _remoteStream;
@@ -669,8 +674,14 @@ class _CallScreenState extends State<CallScreen> {
     for (final track in remoteStream?.getTracks() ?? <MediaStreamTrack>[]) {
       track.stop();
     }
-    await localStream?.dispose();
-    await remoteStream?.dispose();
+    final cleanup = <Future<void>>[];
+    if (connection != null) {
+      cleanup.add(_closeAndDisposePeerConnection(connection));
+    }
+    if (localStream != null) cleanup.add(_disposeMediaStream(localStream));
+    if (remoteStream != null) cleanup.add(_disposeMediaStream(remoteStream));
+    if (!_ringbackDisposed) cleanup.add(_stopRingbackPlayer());
+    await Future.wait(cleanup);
     if (disposeRenderers) {
       if (_localRendererInitialized) {
         _localRendererInitialized = false;
@@ -680,6 +691,37 @@ class _CallScreenState extends State<CallScreen> {
         _remoteRendererInitialized = false;
         await _remoteRenderer.dispose();
       }
+    }
+  }
+
+  Future<void> _closeAndDisposePeerConnection(
+    RTCPeerConnection connection,
+  ) async {
+    try {
+      await connection.close();
+    } on Object catch (error) {
+      debugPrint('Could not close the call peer connection: $error');
+    }
+    try {
+      await connection.dispose();
+    } on Object catch (error) {
+      debugPrint('Could not dispose the call peer connection: $error');
+    }
+  }
+
+  Future<void> _disposeMediaStream(MediaStream stream) async {
+    try {
+      await stream.dispose();
+    } on Object catch (error) {
+      debugPrint('Could not dispose call media stream: $error');
+    }
+  }
+
+  Future<void> _stopRingbackPlayer() async {
+    try {
+      await _ringbackPlayer.stop();
+    } on Object catch (error) {
+      debugPrint('Could not stop the call tone: $error');
     }
   }
 

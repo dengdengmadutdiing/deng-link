@@ -64,19 +64,13 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     _eventSubscription.cancel();
     _durationTimer?.cancel();
     _commentController.dispose();
-    for (final connection in _viewerConnections.values) {
-      unawaited(connection.close());
+    for (final connection in _viewerConnections.values.toList()) {
+      unawaited(_closeAndDisposePeerConnection(connection));
     }
     _viewerConnections.clear();
     _pendingViewerCandidates.clear();
     _viewerRemoteDescriptions.clear();
-    final stream = _localStream;
-    if (stream != null) {
-      for (final track in stream.getTracks()) {
-        track.stop();
-      }
-      unawaited(stream.dispose());
-    }
+    unawaited(_stopLocalMedia());
     if (_rendererReady) unawaited(_renderer.dispose());
     if (_recordingActive && _recorder != null) {
       unawaited(_recorder!.stop());
@@ -95,6 +89,9 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
         'video': {'facingMode': 'user'},
       });
       if (!mounted) {
+        for (final track in stream.getTracks()) {
+          track.stop();
+        }
         await stream.dispose();
         return;
       }
@@ -153,7 +150,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
         'sdpSemantics': 'unified-plan',
       });
       if (!mounted || !_isLive || _viewerConnections.containsKey(viewerId)) {
-        await connection.close();
+        await _closeAndDisposePeerConnection(connection);
         return;
       }
       _viewerConnections[viewerId] = connection;
@@ -269,7 +266,24 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     final connection = _viewerConnections.remove(viewerId);
     _pendingViewerCandidates.remove(viewerId);
     _viewerRemoteDescriptions.remove(viewerId);
-    await connection?.close();
+    if (connection != null) {
+      await _closeAndDisposePeerConnection(connection);
+    }
+  }
+
+  Future<void> _closeAndDisposePeerConnection(
+    RTCPeerConnection connection,
+  ) async {
+    try {
+      await connection.close();
+    } on Object catch (error) {
+      debugPrint('Could not close a live peer connection: $error');
+    }
+    try {
+      await connection.dispose();
+    } on Object catch (error) {
+      debugPrint('Could not dispose a live peer connection: $error');
+    }
   }
 
   Future<void> _closeViewerConnections() async {
@@ -390,12 +404,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
       final count = int.tryParse('${active.first['viewer_count']}');
       if (count != null) setState(() => _viewerCount = count);
     } catch (error) {
-      if (mounted) {
-        _showMessage(
-          'Could not refresh live viewer count: '
-          '${error is ApiException ? error.message : error}',
-        );
-      }
+      debugPrint('Could not refresh live viewer count: $error');
     }
   }
 
@@ -464,7 +473,11 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     for (final track in stream.getTracks()) {
       track.stop();
     }
-    await stream.dispose();
+    try {
+      await stream.dispose();
+    } on Object catch (error) {
+      debugPrint('Could not dispose the live media stream: $error');
+    }
   }
 
   Future<void> _endBroadcast() async {
@@ -478,9 +491,13 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
 
     String? replayWarning;
     Uint8List? replay;
+    final mediaCleanup = Future.wait([
+      _closeViewerConnections(),
+      _stopLocalMedia(),
+    ]).timeout(const Duration(seconds: 2));
     final replayRequest = _finishRecording();
     try {
-      await _stopLocalMedia().timeout(const Duration(seconds: 2));
+      await mediaCleanup;
     } catch (error) {
       replayWarning = 'The camera or microphone could not be released: $error';
     }
@@ -507,7 +524,6 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
           'The broadcast ended on this device, but the server could not be updated: $error';
     }
 
-    unawaited(_closeViewerConnections());
     if (!mounted) return;
     setState(() {
       _isEnding = false;

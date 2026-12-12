@@ -24,6 +24,7 @@ class _LiveViewerScreenState extends State<LiveViewerScreen> {
   final List<RTCIceCandidate> _pendingCandidates = [];
   late final StreamSubscription<Map<String, dynamic>> _eventSubscription;
   RTCPeerConnection? _peerConnection;
+  MediaStream? _remoteStream;
   bool _rendererReady = false;
   bool _joined = false;
   bool _remoteDescriptionSet = false;
@@ -54,9 +55,41 @@ class _LiveViewerScreenState extends State<LiveViewerScreen> {
       }
     }
     final connection = _peerConnection;
-    if (connection != null) unawaited(connection.close());
+    final stream = _remoteStream;
+    _remoteStream = null;
+    if (_rendererReady) _renderer.srcObject = null;
+    for (final track in stream?.getTracks() ?? <MediaStreamTrack>[]) {
+      track.stop();
+    }
+    if (stream != null) unawaited(_disposeRemoteStream(stream));
+    if (connection != null) {
+      unawaited(_closeAndDisposePeerConnection(connection));
+    }
     if (_rendererReady) unawaited(_renderer.dispose());
     super.dispose();
+  }
+
+  Future<void> _closeAndDisposePeerConnection(
+    RTCPeerConnection connection,
+  ) async {
+    try {
+      await connection.close();
+    } on Object catch (error) {
+      debugPrint('Could not close the live viewer connection: $error');
+    }
+    try {
+      await connection.dispose();
+    } on Object catch (error) {
+      debugPrint('Could not dispose the live viewer connection: $error');
+    }
+  }
+
+  Future<void> _disposeRemoteStream(MediaStream stream) async {
+    try {
+      await stream.dispose();
+    } on Object catch (error) {
+      debugPrint('Could not dispose the live viewer media stream: $error');
+    }
   }
 
   Future<void> _joinBroadcast() async {
@@ -73,13 +106,15 @@ class _LiveViewerScreenState extends State<LiveViewerScreen> {
         'sdpSemantics': 'unified-plan',
       });
       if (!mounted) {
-        await connection.close();
+        await _closeAndDisposePeerConnection(connection);
         return;
       }
       _peerConnection = connection;
       connection.onTrack = (event) {
         if (event.streams.isNotEmpty && mounted) {
-          setState(() => _renderer.srcObject = event.streams.first);
+          final stream = event.streams.first;
+          _remoteStream = stream;
+          setState(() => _renderer.srcObject = stream);
         }
       };
       connection.onConnectionState = (state) {
