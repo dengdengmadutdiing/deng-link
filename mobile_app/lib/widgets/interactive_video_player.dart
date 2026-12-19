@@ -21,16 +21,16 @@ class InteractiveVideoPlayer extends StatefulWidget {
   State<InteractiveVideoPlayer> createState() => _InteractiveVideoPlayerState();
 }
 
-void _handleVideoValue() {
-  final controller = _controller;
-  if (controller != null && controller.value.isCompleted) {
-    clearBrowserMediaSession();
-  }
-}
-
 class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     with RouteAware {
   VideoPlayerController? _controller;
+
+  void _handleVideoValue() {
+    final c = _controller;
+    if (c != null && c.value.isCompleted) {
+      clearBrowserMediaSession();
+    }
+  }
   String? _error;
   final Key _visibilityKey = UniqueKey();
   ModalRoute<dynamic>? _route;
