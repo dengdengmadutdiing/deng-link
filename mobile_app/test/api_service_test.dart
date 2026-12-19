@@ -251,6 +251,25 @@ void main() {
     await restoredApi.dispose();
   });
 
+  test('returns a cached duration for newly sent voice notes', () async {
+    final audioBytes = Uint8List(44 + 44100 * 2 * 3);
+    final client = MockClient((request) async {
+      if (request.url.path == '/messages/voice') {
+        expect(request.method, 'POST');
+        return http.Response(
+          jsonEncode({'id': 88, 'message_type': 'voice'}),
+          201,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    final message = await api.sendVoiceMessage(7, audioBytes);
+
+    expect(message['duration_seconds'], 3);
+    await api.dispose();
+  });
+
   test('loads active users from the active-users endpoint', () async {
     final user = {
       'id': 51,

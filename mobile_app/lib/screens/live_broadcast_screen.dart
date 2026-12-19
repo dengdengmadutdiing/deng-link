@@ -7,6 +7,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../services/api_service.dart';
 import '../services/live_recording_storage.dart';
 import '../widgets/responsive_app_frame.dart';
+import '../utils/media_session.dart';
 
 class LiveBroadcastScreen extends StatefulWidget {
   const LiveBroadcastScreen({
@@ -483,6 +484,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   Future<void> _endBroadcast() async {
     final broadcastId = _broadcastId;
     if (broadcastId == null || _isEnding) return;
+    clearBrowserMediaSession();
     _durationTimer?.cancel();
     setState(() {
       _isEnding = true;

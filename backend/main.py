@@ -6789,10 +6789,10 @@ def _store_cloudinary_upload(
     }
     try:
         file.seek(0)
-        if size is not None and size > 100 * 1024 * 1024:
+        if size is not None and size > 6_000_000:
             result = cloudinary.uploader.upload_large(
                 file,
-                chunk_size=20_000_000,
+                chunk_size=6_000_000,
                 **options,
             )
         else:
@@ -10615,6 +10615,17 @@ def _database_bool(value: Any) -> bool:
 def _serialize_message(message: dict[str, Any]) -> dict[str, Any]:
     for field in ("created_at", "delivered_at", "read_at", "expires_at"):
         message[field] = _serialize_message_timestamp(message.get(field))
+    media_size = message.get("media_size")
+    if (
+        message.get("message_type") == "voice"
+        and message.get("duration_seconds") is None
+        and isinstance(media_size, int)
+        and media_size > 44
+    ):
+        message["duration_seconds"] = max(
+            0,
+            round((media_size - 44) / (44_100 * 2)),
+        )
     metadata = message.get("call_metadata")
     if isinstance(metadata, str):
         try:
@@ -12615,10 +12626,19 @@ async def send_voice_message(
             cursor.execute(
                 """
                 INSERT INTO deng_link_messages
-                    (sender_id, recipient_id, media_url, message_type, expires_at)
-                VALUES (%s, %s, %s, 'voice', TIMESTAMPADD(SECOND, %s, NOW()))
+                    (sender_id, recipient_id, media_url, message_type,
+                     media_type, media_size, expires_at)
+                VALUES (%s, %s, %s, 'voice', %s, %s,
+                        TIMESTAMPADD(SECOND, %s, NOW()))
                 """,
-                (user_id, to_user_id, media_url, duration),
+                (
+                    user_id,
+                    to_user_id,
+                    media_url,
+                    audio.content_type or "audio/wav",
+                    len(content),
+                    duration,
+                ),
             )
             message_id = cursor.lastrowid
             _insert_notification(

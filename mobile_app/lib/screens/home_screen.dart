@@ -839,7 +839,9 @@ class _HomeScreenState extends State<HomeScreen> {
             },
           )
           .timeout(
-            const Duration(seconds: 20),
+            _selectedMedia != null || _selectedMediaStream != null
+                ? const Duration(seconds: 180)
+                : const Duration(seconds: 25),
             onTimeout: () => throw const ApiException(
               'Publishing timed out. Check your connection and try again.',
             ),
@@ -3605,7 +3607,8 @@ class _ComposerCard extends StatelessWidget {
               Align(
                 alignment: AlignmentDirectional.centerStart,
                 child: Text(
-                  'Uploading ${(uploadProgress! * 100).round()}%',
+                  'Uploading media to cloud... please wait '
+                  '(${(uploadProgress! * 100).round()}%)',
                   style: Theme.of(context).textTheme.labelSmall,
                 ),
               ),
@@ -4049,6 +4052,8 @@ class _StoryTile extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
+        splashFactory: NoSplash.splashFactory,
+        overlayColor: const WidgetStatePropertyAll(Colors.transparent),
         child: Container(
           width: 112,
           decoration: BoxDecoration(
@@ -4494,7 +4499,7 @@ String _timeAgo(dynamic value) {
   if (elapsed.inMinutes < 60) return '${elapsed.inMinutes}m';
   if (elapsed.inHours < 24) return '${elapsed.inHours}h';
   if (elapsed.inDays < 7) return '${elapsed.inDays}d';
-  return '${createdAt.month}/${createdAt.day}/${createdAt.year}';
+  return '${createdAt.day}/${createdAt.month}/${createdAt.year}';
 }
 
 bool _postWithinEditWindow(Map<String, dynamic> post) {

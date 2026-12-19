@@ -15,9 +15,14 @@ import 'widgets/feed_video_route_observer.dart';
 import 'utils/apk_download_visibility.dart';
 
 void main() {
-  VisibilityDetectorController.instance.updateInterval = const Duration(
-    milliseconds: 100,
-  );
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    VisibilityDetectorController.instance.updateInterval = const Duration(
+      milliseconds: 100,
+    );
+  } on Object catch (error) {
+    debugPrint('Could not configure visibility detection: $error');
+  }
   runApp(const DengLinkApp());
 }
 

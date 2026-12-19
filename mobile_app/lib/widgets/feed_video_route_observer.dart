@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:video_player/video_player.dart';
 
+import '../utils/media_session.dart';
+
 final RouteObserver<ModalRoute<dynamic>> feedVideoRouteObserver =
     RouteObserver<ModalRoute<dynamic>>();
 
@@ -27,6 +29,7 @@ class FeedVideoPlayback {
     if (!controller.value.isInitialized || !controller.value.isPlaying) return;
     try {
       await controller.pause();
+      clearBrowserMediaSession();
     } on Object catch (error) {
       debugPrint('Could not pause feed video: $error');
     }

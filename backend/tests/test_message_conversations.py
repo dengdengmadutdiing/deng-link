@@ -235,13 +235,25 @@ def test_cloudinary_stream_uses_chunked_upload_for_large_files(monkeypatch):
     assert calls == {
         "content": b"large video",
         "options": {
-            "chunk_size": 20_000_000,
+            "chunk_size": 6_000_000,
             "filename": "clip.mp4",
             "public_id": "clip",
             "resource_type": "auto",
             "overwrite": True,
         },
     }
+
+
+def test_voice_message_duration_is_serialized_from_cached_media_size():
+    message = {
+        "id": 8,
+        "message_type": "voice",
+        "media_size": 44 + 44100 * 2 * 3,
+    }
+
+    main._serialize_message(message)
+
+    assert message["duration_seconds"] == 3
 
 
 def test_cloudinary_upload_failure_returns_provider_detail(monkeypatch):

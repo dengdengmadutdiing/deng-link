@@ -1333,6 +1333,9 @@ class ApiService {
     String? mediaName,
     void Function(double progress)? onUploadProgress,
   }) async {
+    final timeout = mediaBytes != null || mediaStream != null
+        ? const Duration(seconds: 180)
+        : const Duration(seconds: 25);
     final request = http.MultipartRequest('POST', Uri.parse('$baseUrl/posts'))
       ..headers.addAll(_authorizedHeaders());
     request.fields['post_type'] = postType;
@@ -1385,8 +1388,10 @@ class ApiService {
     final streamedResponse = await _sendMultipart(
       request,
       onProgress: onUploadProgress,
+      timeout: timeout,
     );
-    final response = await http.Response.fromStream(streamedResponse);
+    final response = await http.Response.fromStream(streamedResponse)
+        .timeout(timeout);
     final decoded = _decodeResponse(response);
     if (decoded is! Map<String, dynamic>) {
       throw const ApiException('The server returned an invalid post.');
@@ -1407,6 +1412,9 @@ class ApiService {
     bool removeMedia = false,
     void Function(double progress)? onUploadProgress,
   }) async {
+    final timeout = mediaBytes != null || mediaStream != null
+        ? const Duration(seconds: 180)
+        : const Duration(seconds: 25);
     final request = http.MultipartRequest(
       'PUT',
       Uri.parse('$baseUrl/posts/$postId'),
@@ -1445,8 +1453,12 @@ class ApiService {
       );
     }
     final response = await http.Response.fromStream(
-      await _sendMultipart(request, onProgress: onUploadProgress),
-    );
+      await _sendMultipart(
+        request,
+        onProgress: onUploadProgress,
+        timeout: timeout,
+      ),
+    ).timeout(timeout);
     return _mapFromResponse(response);
   }
 
@@ -2312,8 +2324,17 @@ class ApiService {
               contentType: MediaType('audio', 'wav'),
             ),
           );
-    final streamedResponse = await _client.send(request);
-    return _mapFromResponse(await http.Response.fromStream(streamedResponse));
+    final streamedResponse = await _client
+        .send(request)
+        .timeout(const Duration(seconds: 180));
+    final message = _mapFromResponse(
+      await http.Response.fromStream(streamedResponse)
+          .timeout(const Duration(seconds: 180)),
+    );
+    final durationSeconds = ((audioBytes.lengthInBytes - 44) / (44100 * 2))
+        .round()
+        .clamp(0, 3600);
+    return {...message, 'duration_seconds': durationSeconds};
   }
 
   Future<Map<String, dynamic>> sendMediaMessage(
@@ -2357,15 +2378,20 @@ class ApiService {
     final streamedResponse = await _sendMultipart(
       request,
       onProgress: onUploadProgress,
+      timeout: const Duration(seconds: 180),
     );
-    return _mapFromResponse(await http.Response.fromStream(streamedResponse));
+    return _mapFromResponse(
+      await http.Response.fromStream(streamedResponse)
+          .timeout(const Duration(seconds: 180)),
+    );
   }
 
   Future<http.StreamedResponse> _sendMultipart(
     http.MultipartRequest request, {
     void Function(double progress)? onProgress,
+    Duration timeout = const Duration(seconds: 25),
   }) async {
-    if (onProgress == null) return _client.send(request);
+    if (onProgress == null) return _client.send(request).timeout(timeout);
 
     final body = request.finalize();
     final totalBytes = request.contentLength;
@@ -2388,8 +2414,8 @@ class ApiService {
           ),
         )
         .pipe(progressRequest.sink);
-    final response = await _client.send(progressRequest);
-    await transfer;
+    final response = await _client.send(progressRequest).timeout(timeout);
+    await transfer.timeout(timeout);
     return response;
   }
 

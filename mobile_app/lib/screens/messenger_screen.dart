@@ -18,6 +18,7 @@ import '../widgets/deng_link_avatar.dart';
 import '../widgets/interactive_video_player.dart';
 import '../widgets/input_language_picker.dart';
 import '../widgets/responsive_app_frame.dart';
+import '../utils/media_session.dart';
 import 'call_screen.dart';
 
 enum _ChatAttachmentSource {
@@ -1815,6 +1816,10 @@ class _ChatScreenState extends State<ChatScreen> {
                         onPressed: _sending || _recording
                             ? null
                             : _pickAttachment,
+                        style: IconButton.styleFrom(
+                          overlayColor: Colors.transparent,
+                          splashFactory: NoSplash.splashFactory,
+                        ),
                         icon: const Icon(Icons.attach_file),
                       ),
                       IconButton(
@@ -2551,6 +2556,9 @@ class _MessageBubble extends StatelessWidget {
                                       '${message['media_url']}',
                                     ),
                                     isMine: isMine,
+                                    durationSeconds: int.tryParse(
+                                      '${message['duration_seconds'] ?? ''}',
+                                    ),
                                   )
                                 : sticker != null
                                 ? _StickerMessageCard(
@@ -2851,7 +2859,7 @@ String _messageTimeAgo(DateTime createdAt) {
   if (elapsed.inHours < 24) return '${elapsed.inHours}h';
   if (elapsed.inDays < 7) return '${elapsed.inDays}d';
   final local = createdAt.toLocal();
-  return '${local.month}/${local.day}/${local.year}';
+  return '${local.day}/${local.month}/${local.year}';
 }
 
 class _StickerMessageCard extends StatelessWidget {
@@ -2943,10 +2951,15 @@ List<double> _waveformSamples(Uint8List pcmBytes) {
 }
 
 class _VoiceNotePlayer extends StatefulWidget {
-  const _VoiceNotePlayer({required this.url, required this.isMine});
+  const _VoiceNotePlayer({
+    required this.url,
+    required this.isMine,
+    this.durationSeconds,
+  });
 
   final String url;
   final bool isMine;
+  final int? durationSeconds;
 
   @override
   State<_VoiceNotePlayer> createState() => _VoiceNotePlayerState();
@@ -2954,11 +2967,26 @@ class _VoiceNotePlayer extends StatefulWidget {
 
 class _VoiceNotePlayerState extends State<_VoiceNotePlayer> {
   final AudioPlayer _player = AudioPlayer();
+  StreamSubscription<PlayerState>? _playerStateSubscription;
   bool _loading = false;
+  bool _wasPlaying = false;
   String? _error;
 
   @override
+  void initState() {
+    super.initState();
+    _playerStateSubscription = _player.playerStateStream.listen((state) {
+      if (state.processingState == ProcessingState.completed ||
+          (_wasPlaying && !state.playing)) {
+        clearBrowserMediaSession();
+      }
+      _wasPlaying = state.playing;
+    });
+  }
+
+  @override
   void dispose() {
+    unawaited(_playerStateSubscription?.cancel());
     _player.dispose();
     super.dispose();
   }
@@ -2971,17 +2999,33 @@ class _VoiceNotePlayerState extends State<_VoiceNotePlayer> {
     try {
       if (_player.playing) {
         await _player.pause();
+        clearBrowserMediaSession();
       } else {
-        if (_player.audioSource == null) await _player.setUrl(widget.url);
+        if (_player.audioSource == null) {
+          final source = kIsWeb
+              ? AudioSource.uri(Uri.parse(widget.url))
+              : LockCachingAudioSource(Uri.parse(widget.url));
+          await _player
+              .setAudioSource(source)
+              .timeout(const Duration(seconds: 20));
+        }
         if (_player.processingState == ProcessingState.completed) {
           await _player.seek(Duration.zero);
         }
-        await _player.play();
+        unawaited(_playAudio());
       }
     } catch (error) {
       if (mounted) setState(() => _error = '$error');
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _playAudio() async {
+    try {
+      await _player.play();
+    } on Object catch (error) {
+      if (mounted) setState(() => _error = '$error');
     }
   }
 
@@ -2993,6 +3037,10 @@ class _VoiceNotePlayerState extends State<_VoiceNotePlayer> {
         IconButton(
           visualDensity: VisualDensity.compact,
           onPressed: _loading ? null : _togglePlayback,
+          style: IconButton.styleFrom(
+            overlayColor: Colors.transparent,
+            splashFactory: NoSplash.splashFactory,
+          ),
           icon: _loading
               ? const SizedBox.square(
                   dimension: 18,
@@ -3002,12 +3050,29 @@ class _VoiceNotePlayerState extends State<_VoiceNotePlayer> {
           color: widget.isMine ? Colors.white : null,
         ),
         Text(
-          _error == null ? 'Voice note' : 'Could not play audio',
+          _error == null
+              ? _voiceDurationLabel(widget.durationSeconds)
+              : 'Could not play audio',
           style: TextStyle(color: widget.isMine ? Colors.white : null),
         ),
       ],
     );
   }
+}
+
+String _voiceDurationLabel(int? seconds) {
+  if (seconds == null || seconds < 0) return 'Voice note';
+  final duration = Duration(seconds: seconds);
+  final hours = duration.inHours;
+  final minutes = duration.inMinutes.remainder(60);
+  final remainingSeconds = duration.inSeconds.remainder(60);
+  final time = hours > 0
+      ? '${hours.toString().padLeft(2, '0')}:'
+            '${minutes.toString().padLeft(2, '0')}:'
+            '${remainingSeconds.toString().padLeft(2, '0')}'
+      : '${duration.inMinutes.toString().padLeft(2, '0')}:'
+            '${remainingSeconds.toString().padLeft(2, '0')}';
+  return 'Voice note · $time';
 }
 
 class _OnlineAvatar extends StatelessWidget {

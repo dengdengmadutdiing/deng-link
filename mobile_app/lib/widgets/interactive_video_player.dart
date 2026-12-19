@@ -5,6 +5,7 @@ import 'package:video_player/video_player.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
 import 'feed_video_route_observer.dart';
+import '../utils/media_session.dart';
 
 class InteractiveVideoPlayer extends StatefulWidget {
   const InteractiveVideoPlayer({
@@ -18,6 +19,13 @@ class InteractiveVideoPlayer extends StatefulWidget {
 
   @override
   State<InteractiveVideoPlayer> createState() => _InteractiveVideoPlayerState();
+}
+
+void _handleVideoValue() {
+  final controller = _controller;
+  if (controller != null && controller.value.isCompleted) {
+    clearBrowserMediaSession();
+  }
 }
 
 class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
@@ -57,6 +65,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
       _controller = null;
       _error = null;
       if (previous != null) {
+        previous.removeListener(_handleVideoValue);
         FeedVideoPlayback.unregister(previous);
         unawaited(previous.dispose());
       }
@@ -67,6 +76,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
   Future<void> _initialize() async {
     final controller = VideoPlayerController.networkUrl(Uri.parse(widget.url));
     _controller = controller;
+    controller.addListener(_handleVideoValue);
     FeedVideoPlayback.register(controller);
     try {
       await controller.initialize();
@@ -82,6 +92,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     try {
       if (controller.value.isPlaying) {
         await controller.pause();
+        clearBrowserMediaSession();
       } else {
         await controller.play();
       }
@@ -131,6 +142,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     feedVideoRouteObserver.unsubscribe(this);
     final controller = _controller;
     if (controller != null) {
+      controller.removeListener(_handleVideoValue);
       FeedVideoPlayback.unregister(controller);
       unawaited(controller.dispose());
     }

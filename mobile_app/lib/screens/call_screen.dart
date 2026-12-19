@@ -8,6 +8,7 @@ import 'package:just_audio/just_audio.dart';
 import '../services/api_service.dart';
 import '../widgets/deng_link_avatar.dart';
 import '../widgets/responsive_app_frame.dart';
+import '../utils/media_session.dart';
 
 class CallScreen extends StatefulWidget {
   const CallScreen({
@@ -653,6 +654,7 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   Future<void> _releaseMedia({bool disposeRenderers = false}) async {
+    clearBrowserMediaSession();
     _callStatusPollingTimer?.cancel();
     _durationTimer?.cancel();
     final connection = _peerConnection;
