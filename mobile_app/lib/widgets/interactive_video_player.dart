@@ -30,6 +30,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
   final Key _visibilityKey = UniqueKey();
   ModalRoute<dynamic>? _route;
   bool _isVisible = false;
+  bool _readyForAutoPlay = false;
   VideoPlayerController? _autoPlayInProgress;
 
   @override
@@ -76,6 +77,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
       final previous = _controller;
       _controller = null;
       _error = null;
+      _readyForAutoPlay = false;
       if (previous != null) {
         previous.removeListener(_handleVideoValue);
         FeedVideoPlayback.unregister(previous);
@@ -94,6 +96,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
       await controller.initialize();
       if (widget.autoPlayMuted) await controller.setVolume(0);
       if (!mounted || !identical(controller, _controller)) return;
+      _readyForAutoPlay = true;
       setState(() {});
       if (widget.autoPlayMuted && _isVisible) {
         await _autoPlayIfVisible();
@@ -109,6 +112,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     final controller = _controller;
     if (!widget.autoPlayMuted ||
         !_isVisible ||
+        !_readyForAutoPlay ||
         controller == null ||
         !controller.value.isInitialized ||
         controller.value.isPlaying ||

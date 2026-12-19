@@ -40,12 +40,14 @@ jobs:
       - name: Build release APK
         run: >-
           flutter build apk --release
+          --split-per-abi
+          --target-platform android-arm64
           --build-name "$RELEASE_VERSION"
           --build-number "$RELEASE_BUILD_NUMBER"
           --dart-define=APP_VERSION="$RELEASE_VERSION"
 
       - name: Rename release APK
-        run: cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/DengLink.apk
+        run: cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk build/app/outputs/flutter-apk/DengLink.apk
 
       - name: Publish APK to GitHub Release
         uses: softprops/action-gh-release@v2

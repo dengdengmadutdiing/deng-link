@@ -3995,13 +3995,23 @@ class _StoriesStrip extends StatelessWidget {
                   Positioned(
                     left: 36,
                     bottom: 43,
-                    child: CircleAvatar(
-                      radius: 19,
-                      backgroundColor: Theme.of(context).colorScheme.surface,
-                      child: const CircleAvatar(
-                        radius: 15,
-                        backgroundColor: Color(0xFF0D47A1),
-                        child: Icon(Icons.add, color: Colors.white, size: 20),
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onCreateStory,
+                      child: const SizedBox(
+                        width: 38,
+                        height: 38,
+                        child: Center(
+                          child: CircleAvatar(
+                            radius: 15,
+                            backgroundColor: Color(0xFF0D47A1),
+                            child: Icon(
+                              Icons.add,
+                              color: Colors.white,
+                              size: 20,
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),
