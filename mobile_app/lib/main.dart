@@ -57,7 +57,13 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (kIsWeb) hideIosStandaloneApkDownload();
+    if (kIsWeb) {
+      try {
+        hideIosStandaloneApkDownload();
+      } on Object catch (error) {
+        debugPrint('Could not update the web APK download visibility: $error');
+      }
+    }
     _startHealthPings();
     unawaited(_restoreSession());
     unawaited(_checkAppVersion());

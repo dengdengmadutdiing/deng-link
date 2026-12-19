@@ -22,18 +22,21 @@ class InteractiveVideoPlayer extends StatefulWidget {
 }
 
 class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
-    with RouteAware {
+    with RouteAware, AutomaticKeepAliveClientMixin<InteractiveVideoPlayer> {
   VideoPlayerController? _controller;
-
-  void _handleVideoValue() {
-    final c = _controller;
-    if (c != null && c.value.isCompleted) {
-      clearBrowserMediaSession();
-    }
-  }
   String? _error;
   final Key _visibilityKey = UniqueKey();
   ModalRoute<dynamic>? _route;
+
+  @override
+  bool get wantKeepAlive => true;
+
+  void _handleVideoValue() {
+    final controller = _controller;
+    if (controller != null && controller.value.isCompleted) {
+      clearBrowserMediaSession();
+    }
+  }
 
   @override
   void didChangeDependencies() {
@@ -151,17 +154,30 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
+    final poster = _cloudinaryPosterUrl(widget.url);
     late final Widget content;
     if (_error != null) {
-      content = Container(
-        height: widget.height,
-        color: Colors.black87,
-        alignment: Alignment.center,
-        padding: const EdgeInsets.all(16),
-        child: Text(
-          _error!,
-          textAlign: TextAlign.center,
-          style: const TextStyle(color: Colors.white),
+      content = ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: SizedBox(
+          height: widget.height,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _posterBackground(poster),
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text(
+                    _error!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       );
     } else {
@@ -169,9 +185,20 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
       if (controller == null || !controller.value.isInitialized) {
         content = Container(
           height: widget.height,
-          color: Colors.black87,
-          alignment: Alignment.center,
-          child: const CircularProgressIndicator(color: Colors.white),
+          decoration: BoxDecoration(
+            color: Colors.black87,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _posterBackground(poster),
+              const Center(
+                child: CircularProgressIndicator(color: Colors.white),
+              ),
+            ],
+          ),
         );
       } else {
         content = ClipRRect(
@@ -198,6 +225,28 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     );
   }
 
+  Widget _posterBackground(String? poster) {
+    if (poster == null) return const SizedBox.shrink();
+    return Image.network(
+      poster,
+      fit: BoxFit.cover,
+      errorBuilder: (context, error, stackTrace) => const SizedBox.shrink(),
+    );
+  }
+
+  String? _cloudinaryPosterUrl(String videoUrl) {
+    final uri = Uri.tryParse(videoUrl);
+    if (uri == null ||
+        !uri.host.endsWith('cloudinary.com') ||
+        !uri.path.contains('/video/upload/')) {
+      return null;
+    }
+    final path = uri.path
+        .replaceFirst('/video/upload/', '/video/upload/so_0/')
+        .replaceFirst(RegExp(r'\.[^./]+$'), '.jpg');
+    return uri.replace(path: path).toString();
+  }
+
   Widget _buildControls(
     VideoPlayerController controller, {
     bool fullscreen = false,
@@ -207,6 +256,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
       builder: (context, value, _) => Stack(
         fit: StackFit.expand,
         children: [
+          _posterBackground(_cloudinaryPosterUrl(widget.url)),
           FittedBox(
             fit: fullscreen ? BoxFit.contain : BoxFit.cover,
             child: SizedBox(

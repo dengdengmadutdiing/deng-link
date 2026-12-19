@@ -1333,7 +1333,8 @@ class ApiService {
     String? mediaName,
     void Function(double progress)? onUploadProgress,
   }) async {
-    final timeout = mediaBytes != null || mediaStream != null
+    final hasMedia = mediaBytes != null || mediaStream != null;
+    final timeout = hasMedia
         ? const Duration(seconds: 180)
         : const Duration(seconds: 25);
     final request = http.MultipartRequest('POST', Uri.parse('$baseUrl/posts'))
@@ -1385,9 +1386,14 @@ class ApiService {
         ),
       );
     }
+    if (hasMedia) onUploadProgress?.call(0.05);
     final streamedResponse = await _sendMultipart(
       request,
-      onProgress: onUploadProgress,
+      onProgress: hasMedia && onUploadProgress != null
+          ? (progress) => onUploadProgress(
+              0.05 + progress.clamp(0, 1).toDouble() * 0.87,
+            )
+          : null,
       timeout: timeout,
     );
     final response = await http.Response.fromStream(streamedResponse)
@@ -1396,6 +1402,7 @@ class ApiService {
     if (decoded is! Map<String, dynamic>) {
       throw const ApiException('The server returned an invalid post.');
     }
+    if (hasMedia) onUploadProgress?.call(1);
     return decoded;
   }
 

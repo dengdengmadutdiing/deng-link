@@ -1040,6 +1040,75 @@ void main() {
     await api.dispose();
   });
 
+  testWidgets('opens cached chat at the newest message when offline', (
+    WidgetTester tester,
+  ) async {
+    final settings = {
+      'settings': {
+        'read_receipts': true,
+        'typing_indicator': true,
+        'pin_messages': true,
+        'auto_save_photos': false,
+        'restricted': false,
+        'biometric_unlock': false,
+        'pinned_message_ids': <int>[],
+      },
+      'has_chat_lock': false,
+    };
+    final messages = List<Map<String, dynamic>>.generate(
+      40,
+      (index) => {
+        'id': index + 1,
+        'sender_id': 10,
+        'recipient_id': 11,
+        'message_type': 'text',
+        'content': 'Cached chat message $index',
+        'created_at': '2026-12-19T10:00:00Z',
+      },
+    );
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'cached-chat-token',
+            'user': {'id': 10, 'full_name': 'Member'},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/messages/11/settings') {
+        return http.Response(jsonEncode(settings), 200);
+      }
+      if (request.url.path == '/messages/11') {
+        return http.Response('Offline', 503);
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'member@example.test', password: 'pass');
+    await api.getChatSettings(11);
+    await api.cacheMessagesFor(11, messages);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ChatScreen(
+          api: api,
+          currentUserId: 10,
+          friend: const {'id': 11, 'full_name': 'Friend'},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final listView = tester.widget<ListView>(find.byType(ListView));
+    final position = listView.controller!.position;
+    expect(position.pixels, closeTo(position.maxScrollExtent, 1));
+    expect(find.text('Cached chat message 39'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.dispose();
+  });
+
   testWidgets('About stacks the wordmark and opens the Service Desk form', (
     WidgetTester tester,
   ) async {

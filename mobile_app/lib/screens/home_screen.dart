@@ -807,6 +807,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final content = _postController.text.trim();
     final postType = _selectedPostType;
     final uploadedFromStream = _selectedMediaStream != null;
+    final hasMedia = _selectedMedia != null || uploadedFromStream;
     if (content.isEmpty &&
         _selectedMedia == null &&
         _selectedMediaStream == null) {
@@ -832,11 +833,13 @@ class _HomeScreenState extends State<HomeScreen> {
             mediaStream: _selectedMediaStream,
             mediaSize: _selectedMediaSize,
             mediaName: _selectedMediaName,
-            onUploadProgress: (progress) {
-              if (!mounted) return;
-              setState(() => _postUploadProgress = progress);
-              onProgressChanged?.call();
-            },
+            onUploadProgress: hasMedia
+                ? (progress) {
+                    if (!mounted) return;
+                    setState(() => _postUploadProgress = progress);
+                    onProgressChanged?.call();
+                  }
+                : null,
           )
           .timeout(
             _selectedMedia != null || _selectedMediaStream != null
@@ -3603,7 +3606,12 @@ class _ComposerCard extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             if (uploadProgress != null) ...[
-              LinearProgressIndicator(value: uploadProgress),
+              TweenAnimationBuilder<double>(
+                tween: Tween<double>(end: uploadProgress),
+                duration: const Duration(milliseconds: 220),
+                builder: (context, value, _) =>
+                    LinearProgressIndicator(value: value),
+              ),
               Align(
                 alignment: AlignmentDirectional.centerStart,
                 child: Text(
@@ -3849,7 +3857,7 @@ class _ComposerAction extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return TextButton.icon(
+    final button = TextButton.icon(
       onPressed: onTap,
       icon: Icon(icon, color: color, size: 20),
       label: Text(
@@ -3863,6 +3871,14 @@ class _ComposerAction extends StatelessWidget {
         overlayColor: suppressSplash ? Colors.transparent : null,
         splashFactory: suppressSplash ? NoSplash.splashFactory : null,
       ),
+    );
+    if (!suppressSplash) return button;
+    return Theme(
+      data: Theme.of(context).copyWith(
+        highlightColor: Colors.transparent,
+        hoverColor: Colors.transparent,
+      ),
+      child: button,
     );
   }
 }
@@ -4054,6 +4070,8 @@ class _StoryTile extends StatelessWidget {
         onTap: onTap,
         splashFactory: NoSplash.splashFactory,
         overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+        highlightColor: Colors.transparent,
+        hoverColor: Colors.transparent,
         child: Container(
           width: 112,
           decoration: BoxDecoration(

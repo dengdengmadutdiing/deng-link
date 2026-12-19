@@ -254,6 +254,15 @@ void main() {
   test('returns a cached duration for newly sent voice notes', () async {
     final audioBytes = Uint8List(44 + 44100 * 2 * 3);
     final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'voice-cache-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
       if (request.url.path == '/messages/voice') {
         expect(request.method, 'POST');
         return http.Response(
@@ -264,6 +273,7 @@ void main() {
       return http.Response('Not found', 404);
     });
     final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
     final message = await api.sendVoiceMessage(7, audioBytes);
 
     expect(message['duration_seconds'], 3);

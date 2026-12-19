@@ -66,7 +66,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
         .toList();
     _refreshing = true;
     _eventSubscription = widget.api.events.listen(_handleEvent);
-    unawaited(_loadCachedConversations());
     unawaited(_loadConversations());
     unawaited(_loadActiveUsers());
     _fallbackRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
@@ -129,6 +128,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _loadConversations() async {
+    if (!_hasLoadedConversations) await _loadCachedConversations();
+    if (!mounted) return;
     if (mounted) setState(() => _refreshing = true);
     List<Map<String, dynamic>> conversations = [];
     try {
@@ -840,6 +841,7 @@ class _ChatScreenState extends State<ChatScreen> {
         _loading = false;
         _loadError = error is ApiException ? error.message : '$error';
       });
+      if (_messages.isNotEmpty) _scrollToLatest(animate: false);
     }
   }
 
@@ -1819,6 +1821,8 @@ class _ChatScreenState extends State<ChatScreen> {
                         style: IconButton.styleFrom(
                           overlayColor: Colors.transparent,
                           splashFactory: NoSplash.splashFactory,
+                          highlightColor: Colors.transparent,
+                          hoverColor: Colors.transparent,
                         ),
                         icon: const Icon(Icons.attach_file),
                       ),
@@ -3004,6 +3008,9 @@ class _VoiceNotePlayerState extends State<_VoiceNotePlayer> {
         if (_player.audioSource == null) {
           final source = kIsWeb
               ? AudioSource.uri(Uri.parse(widget.url))
+              // just_audio's disk cache remains experimental but allows notes
+              // already played online to remain available offline.
+              // ignore: experimental_member_use
               : LockCachingAudioSource(Uri.parse(widget.url));
           await _player
               .setAudioSource(source)
