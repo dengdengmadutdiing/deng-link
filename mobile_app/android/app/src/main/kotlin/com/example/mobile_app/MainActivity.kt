@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -18,6 +19,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val updaterChannel = "deng_link/apk_updater"
     private val chatPrivacyChannel = "deng_link/chat_privacy"
     private var isChatScreenActive = false
+    private var screenCaptureCallbackRegistered = false
     private val screenshotCallback = Activity.ScreenCaptureCallback {
         if (isChatScreenActive) {
             runOnUiThread {
@@ -34,14 +36,29 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            registerScreenCaptureCallback(mainExecutor, screenshotCallback)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            !screenCaptureCallbackRegistered
+        ) {
+            try {
+                registerScreenCaptureCallback(mainExecutor, screenshotCallback)
+                screenCaptureCallbackRegistered = true
+            } catch (error: SecurityException) {
+                Log.w("DengLink", "Screenshot detection is unavailable.", error)
+            }
         }
     }
 
     override fun onStop() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            unregisterScreenCaptureCallback(screenshotCallback)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            screenCaptureCallbackRegistered
+        ) {
+            try {
+                unregisterScreenCaptureCallback(screenshotCallback)
+            } catch (error: SecurityException) {
+                Log.w("DengLink", "Could not unregister screenshot detection.", error)
+            } finally {
+                screenCaptureCallbackRegistered = false
+            }
         }
         super.onStop()
     }

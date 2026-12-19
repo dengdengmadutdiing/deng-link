@@ -588,37 +588,16 @@ class _CallScreenState extends State<CallScreen> {
 
   Future<void> _toggleSpeaker() async {
     final enabled = !_speaker;
-    try {
-      if (kIsWeb) {
-        final outputs = await Helper.audiooutputs;
-        if (outputs.isEmpty) {
-          throw const ApiException(
-            'This browser does not expose an audio output device.',
-          );
-        }
-        final target = enabled
-            ? outputs.firstWhere(
-                (device) =>
-                    device.label.toLowerCase().contains('speaker') ||
-                    device.label.toLowerCase().contains('built-in'),
-                orElse: () => outputs.first,
-              )
-            : outputs.firstWhere(
-                (device) => device.deviceId == 'default',
-                orElse: () => outputs.first,
-              );
-        if (!await _remoteRenderer.audioOutput(target.deviceId)) {
-          throw const ApiException(
-            'This browser does not support selecting an audio output.',
-          );
-        }
-      } else {
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS)) {
+      try {
         await Helper.setSpeakerphoneOn(enabled);
+      } catch (error) {
+        debugPrint('Could not update call audio output: $error');
       }
-      if (mounted) setState(() => _speaker = enabled);
-    } catch (error) {
-      _showError('Could not change audio output: $error');
     }
+    if (mounted) setState(() => _speaker = enabled);
   }
 
   Future<void> _closeCall() async {

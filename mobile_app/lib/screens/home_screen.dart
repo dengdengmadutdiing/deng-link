@@ -116,10 +116,10 @@ class _HomeScreenState extends State<HomeScreen> {
         .cachedPostsFor(postType: 'story')
         .map(_withAuthorVerification)
         .toList();
-    _reels = widget.api
-        .cachedPostsFor(clipsOnly: true)
-        .map(_withAuthorVerification)
-        .toList();
+    _reels = _clipsWithFeedVideos(
+      widget.api.cachedPostsFor(clipsOnly: true),
+      _posts,
+    );
     _friends = widget.api.cachedFriends;
     final cachedNotifications = widget.api.cachedNotifications;
     final notifications = cachedNotifications?['notifications'];
@@ -671,7 +671,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               );
           _stories = cached[1].map(_withAuthorVerification).toList();
-          _reels = cached[2].map(_withAuthorVerification).toList();
+          _reels = _clipsWithFeedVideos(cached[2], [
+            ...cached[0],
+            ...cached[3],
+          ]);
           _isLoadingFeed = false;
         });
       }
@@ -692,7 +695,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   '${second['created_at']}'.compareTo('${first['created_at']}'),
             );
         _stories = results[1].map(_withAuthorVerification).toList();
-        _reels = results[2].map(_withAuthorVerification).toList();
+        _reels = _clipsWithFeedVideos(results[2], [
+          ...results[0],
+          ...results[3],
+        ]);
         _isLoadingFeed = false;
         _feedError = null;
       });
@@ -732,6 +738,30 @@ class _HomeScreenState extends State<HomeScreen> {
     };
   }
 
+  bool _isVideoPost(Map<String, dynamic> post) {
+    final mediaType = post['media_type']?.toString().toLowerCase();
+    return mediaType == 'video' || mediaType?.startsWith('video/') == true;
+  }
+
+  List<Map<String, dynamic>> _clipsWithFeedVideos(
+    Iterable<Map<String, dynamic>> clips,
+    Iterable<Map<String, dynamic>> feedPosts,
+  ) {
+    final postsById = <String, Map<String, dynamic>>{};
+    var unkeyedIndex = 0;
+    for (final post in [...feedPosts.where(_isVideoPost), ...clips]) {
+      final id = post['id']?.toString();
+      final key = id ?? 'unkeyed-${unkeyedIndex++}';
+      postsById[key] = _withAuthorVerification(post);
+    }
+    final posts = postsById.values.toList()
+      ..sort(
+        (first, second) =>
+            '${second['created_at']}'.compareTo('${first['created_at']}'),
+      );
+    return posts;
+  }
+
   Map<String, dynamic> _withAuthorVerification(Map<String, dynamic> post) {
     final authorId = int.tryParse('${post['author_id']}');
     final currentUserId = int.tryParse('${widget.profile['id']}');
@@ -751,6 +781,9 @@ class _HomeScreenState extends State<HomeScreen> {
       posts[index] = {...posts[index], ...post};
     } else {
       posts.insert(0, post);
+    }
+    if (postType != 'reel' && _isVideoPost(post)) {
+      _reels = _clipsWithFeedVideos(_reels, [post]);
     }
   }
 
@@ -4505,7 +4538,11 @@ class _InlinePostVideo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InteractiveVideoPlayer(url: url, height: height);
+    return InteractiveVideoPlayer(
+      url: url,
+      height: height,
+      autoPlayMuted: true,
+    );
   }
 }
 

@@ -11,11 +11,13 @@ class InteractiveVideoPlayer extends StatefulWidget {
   const InteractiveVideoPlayer({
     required this.url,
     required this.height,
+    this.autoPlayMuted = false,
     super.key,
   });
 
   final String url;
   final double height;
+  final bool autoPlayMuted;
 
   @override
   State<InteractiveVideoPlayer> createState() => _InteractiveVideoPlayerState();
@@ -27,6 +29,8 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
   String? _error;
   final Key _visibilityKey = UniqueKey();
   ModalRoute<dynamic>? _route;
+  bool _isVisible = false;
+  VideoPlayerController? _autoPlayInProgress;
 
   @override
   bool get wantKeepAlive => true;
@@ -52,6 +56,11 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
   void didPushNext() {
     final controller = _controller;
     if (controller != null) unawaited(FeedVideoPlayback.pause(controller));
+  }
+
+  @override
+  void didPopNext() {
+    if (_isVisible) unawaited(_autoPlayIfVisible());
   }
 
   @override
@@ -83,10 +92,38 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     FeedVideoPlayback.register(controller);
     try {
       await controller.initialize();
-      if (mounted && identical(controller, _controller)) setState(() {});
+      if (widget.autoPlayMuted) await controller.setVolume(0);
+      if (!mounted || !identical(controller, _controller)) return;
+      setState(() {});
+      if (widget.autoPlayMuted && _isVisible) {
+        await _autoPlayIfVisible();
+      }
     } catch (error) {
       if (mounted && identical(controller, _controller)) {
         setState(() => _error = 'Unable to load this video: $error');
+      }
+    }
+  }
+
+  Future<void> _autoPlayIfVisible() async {
+    final controller = _controller;
+    if (!widget.autoPlayMuted ||
+        !_isVisible ||
+        controller == null ||
+        !controller.value.isInitialized ||
+        controller.value.isPlaying ||
+        identical(_autoPlayInProgress, controller)) {
+      return;
+    }
+    _autoPlayInProgress = controller;
+    try {
+      await controller.play();
+      if (controller.value.volume == 0) clearBrowserMediaSession();
+    } catch (error) {
+      debugPrint('Muted feed video autoplay failed: $error');
+    } finally {
+      if (identical(_autoPlayInProgress, controller)) {
+        _autoPlayInProgress = null;
       }
     }
   }
@@ -98,6 +135,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
         clearBrowserMediaSession();
       } else {
         await controller.play();
+        if (controller.value.volume == 0) clearBrowserMediaSession();
       }
     } catch (error) {
       if (mounted) setState(() => _error = 'Unable to play this video: $error');
@@ -106,7 +144,9 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
 
   Future<void> _toggleMute(VideoPlayerController controller) async {
     try {
-      await controller.setVolume(controller.value.volume == 0 ? 1 : 0);
+      final mute = controller.value.volume != 0;
+      await controller.setVolume(mute ? 0 : 1);
+      if (mute) clearBrowserMediaSession();
     } catch (error) {
       if (mounted) {
         setState(() => _error = 'Unable to change video volume: $error');
@@ -214,11 +254,16 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     return VisibilityDetector(
       key: _visibilityKey,
       onVisibilityChanged: (visibility) {
-        if (visibility.visibleFraction < 0.5) {
+        final visible = visibility.visibleFraction >= 0.5;
+        if (_isVisible == visible) return;
+        _isVisible = visible;
+        if (!visible) {
           final controller = _controller;
           if (controller != null) {
             unawaited(FeedVideoPlayback.pause(controller));
           }
+        } else {
+          unawaited(_autoPlayIfVisible());
         }
       },
       child: content,
@@ -280,6 +325,23 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
             ),
           ),
           Positioned(
+            top: 8,
+            right: 8,
+            child: IconButton.filledTonal(
+              tooltip: value.volume == 0 ? 'Unmute video' : 'Mute video',
+              onPressed: () => unawaited(_toggleMute(controller)),
+              icon: Icon(
+                value.volume == 0
+                    ? Icons.volume_off_rounded
+                    : Icons.volume_up_rounded,
+              ),
+              style: IconButton.styleFrom(
+                backgroundColor: Colors.black54,
+                foregroundColor: Colors.white,
+              ),
+            ),
+          ),
+          Positioned(
             left: 10,
             right: 10,
             bottom: 4,
@@ -305,18 +367,6 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
                         value.isPlaying
                             ? Icons.pause_rounded
                             : Icons.play_arrow_rounded,
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: value.volume == 0
-                          ? 'Unmute video'
-                          : 'Mute video',
-                      onPressed: () => unawaited(_toggleMute(controller)),
-                      color: Colors.white,
-                      icon: Icon(
-                        value.volume == 0
-                            ? Icons.volume_off_rounded
-                            : Icons.volume_up_rounded,
                       ),
                     ),
                     const Spacer(),
