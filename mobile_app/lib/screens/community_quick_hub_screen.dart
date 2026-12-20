@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../services/api_service.dart';
+import '../utils/date_format.dart';
 
 class CommunityQuickHubScreen extends StatelessWidget {
   const CommunityQuickHubScreen({
@@ -900,8 +901,7 @@ String _errorMessage(Object error) =>
 String _formatDate(Object? value) {
   final date = DateTime.tryParse('$value')?.toLocal();
   if (date == null) return 'Time unavailable';
-  return '${date.year}-${date.month.toString().padLeft(2, '0')}-'
-      '${date.day.toString().padLeft(2, '0')} '
+  return '${formatDateDmy(date)} '
       '${date.hour.toString().padLeft(2, '0')}:'
       '${date.minute.toString().padLeft(2, '0')}';
 }

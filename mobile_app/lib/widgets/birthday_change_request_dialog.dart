@@ -3,6 +3,8 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
+import '../utils/date_format.dart';
+
 class BirthdayChangeDraft {
   const BirthdayChangeDraft({
     required this.birthday,
@@ -110,10 +112,7 @@ class _BirthdayChangeRequestDialogState
 
   @override
   Widget build(BuildContext context) {
-    final date =
-        '${_birthday.year.toString().padLeft(4, '0')}-'
-        '${_birthday.month.toString().padLeft(2, '0')}-'
-        '${_birthday.day.toString().padLeft(2, '0')}';
+    final date = formatDateDmy(_birthday);
     return AlertDialog(
       title: const Text('Request Birthday Change'),
       content: SingleChildScrollView(

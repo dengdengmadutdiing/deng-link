@@ -58,7 +58,13 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (kIsWeb) clearBrowserMediaSession();
+    if (kIsWeb) {
+      try {
+        clearBrowserMediaSession();
+      } on Object catch (error) {
+        debugPrint('Could not clear the browser media session: $error');
+      }
+    }
     if (kIsWeb) {
       try {
         hideIosStandaloneApkDownload();

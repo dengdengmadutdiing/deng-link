@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../services/api_service.dart';
+import '../utils/date_format.dart';
 import '../widgets/birthday_change_request_dialog.dart';
 import '../widgets/deng_link_avatar.dart';
 import '../widgets/responsive_app_frame.dart';
@@ -736,6 +737,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   Widget build(BuildContext context) {
     final name = '${widget.profile['full_name'] ?? 'Deng Link member'}';
+    final birthday = formatDateDmyValue(widget.profile['dob']);
     final coverPhoto = widget.profile['cover_photo']?.toString();
     final profilePhoto = widget.profile['profile_photo']?.toString();
     final friends = _friends.take(9).toList();
@@ -1067,9 +1069,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             ),
                             _AboutLine(
                               icon: Icons.cake_outlined,
-                              label: widget.profile['dob'] == null
-                                  ? null
-                                  : 'Born ${widget.profile['dob']}',
+                              label: birthday == null ? null : 'Born $birthday',
                               emptyLabel: widget.isOwnProfile
                                   ? 'Add your date of birth'
                                   : 'Not shared',
@@ -1405,6 +1405,7 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final birthday = DateTime.tryParse('${widget.profile['dob'] ?? ''}');
     return SafeArea(
       child: Padding(
         padding: EdgeInsets.fromLTRB(
@@ -1464,7 +1465,9 @@ class _EditProfileSheetState extends State<_EditProfileSheet> {
                 leading: const Icon(Icons.cake_outlined),
                 title: const Text('Request Birthday Change'),
                 subtitle: Text(
-                  'Current birthday: ${widget.profile['dob'] ?? 'Not set'}',
+                  birthday == null
+                      ? 'Current birthday: Not set'
+                      : 'Current birthday: ${formatDateDmy(birthday)}',
                 ),
                 onTap: _saving ? null : _requestBirthdayChange,
               ),

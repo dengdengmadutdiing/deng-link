@@ -10,6 +10,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:record/record.dart';
+import 'package:screen_protector/screen_protector.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/api_service.dart';
@@ -36,6 +37,7 @@ class _ChatPrivacyProtection {
     'deng_link/chat_privacy',
   );
   static int _activeScreens = 0;
+  static Future<void> _pendingTransition = Future<void>.value();
 
   static bool get _isSupportedPlatform =>
       !kIsWeb &&
@@ -45,29 +47,39 @@ class _ChatPrivacyProtection {
   static Future<void> enter() async {
     if (!_isSupportedPlatform) return;
     _activeScreens++;
-    if (_activeScreens == 1) await _setEnabled(true);
+    if (_activeScreens == 1) await _queueTransition(true);
   }
 
   static Future<void> leave() async {
     if (!_isSupportedPlatform || _activeScreens == 0) return;
     _activeScreens--;
-    if (_activeScreens == 0) await _setEnabled(false);
+    if (_activeScreens == 0) await _queueTransition(false);
+  }
+
+  static Future<void> _queueTransition(bool enabled) {
+    final transition = _pendingTransition.then((_) => _setEnabled(enabled));
+    _pendingTransition = transition;
+    return transition;
   }
 
   static Future<void> _setEnabled(bool enabled) async {
     try {
       if (enabled) {
+        await ScreenProtector.preventScreenshotOn();
       } else {
+        await ScreenProtector.preventScreenshotOff();
       }
     } on Object catch (error) {
       debugPrint('Could not update ScreenProtector for Link Chat: $error');
     }
     try {
-      await _channel.invokeMethod<void>('setEnabled', enabled);
+      await _channel.invokeMethod<void>(enabled ? 'enable' : 'disable');
     } on PlatformException catch (error) {
       debugPrint('Could not update Link Chat screenshot protection: $error');
     } on MissingPluginException catch (error) {
       debugPrint('Link Chat screenshot protection is unavailable: $error');
+    } on Object catch (error) {
+      debugPrint('Could not update Link Chat screenshot protection: $error');
     }
   }
 }

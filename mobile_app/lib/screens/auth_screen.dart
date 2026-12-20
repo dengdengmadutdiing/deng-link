@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../l10n/deng_link_strings.dart';
 import '../services/api_service.dart';
+import '../utils/date_format.dart';
 import '../widgets/deng_link_brand.dart';
 import '../widgets/responsive_app_frame.dart';
 
@@ -985,9 +986,7 @@ class _SignUpSheetState extends State<SignUpSheet> {
                     label: Text(
                       _dateOfBirth == null
                           ? 'Date of Birth'
-                          : 'Date of Birth: ${_dateOfBirth!.year.toString().padLeft(4, '0')}-'
-                                '${_dateOfBirth!.month.toString().padLeft(2, '0')}-'
-                                '${_dateOfBirth!.day.toString().padLeft(2, '0')}',
+                          : 'Date of Birth: ${formatDateDmy(_dateOfBirth!)}',
                     ),
                     style: OutlinedButton.styleFrom(
                       alignment: Alignment.centerLeft,

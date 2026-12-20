@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../app_version.dart';
 import '../l10n/deng_link_strings.dart';
 import '../services/api_service.dart';
+import '../utils/date_format.dart';
 import '../widgets/birthday_change_request_dialog.dart';
 import '../widgets/deng_link_avatar.dart';
 import '../widgets/deng_link_brand.dart';
@@ -381,7 +382,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     _AccountFieldTile(
                       label: 'Birthday Change Request',
-                      value: widget.profile['dob'],
+                      value: formatDateDmyValue(widget.profile['dob']),
                       icon: Icons.cake_outlined,
                       onTap: _requestBirthdayChange,
                     ),

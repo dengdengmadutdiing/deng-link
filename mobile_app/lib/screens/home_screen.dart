@@ -22,6 +22,7 @@ import '../widgets/interactive_video_player.dart';
 import '../widgets/feed_video_route_observer.dart';
 import '../widgets/deng_link_avatar.dart';
 import '../widgets/input_language_picker.dart';
+import '../utils/date_format.dart';
 import '../widgets/emoji_sticker_picker.dart';
 import '../utils/media_session.dart';
 
@@ -4568,7 +4569,7 @@ String _timeAgo(dynamic value) {
   if (elapsed.inMinutes < 60) return '${elapsed.inMinutes}m';
   if (elapsed.inHours < 24) return '${elapsed.inHours}h';
   if (elapsed.inDays < 7) return '${elapsed.inDays}d';
-  return '${createdAt.day}/${createdAt.month}/${createdAt.year}';
+  return formatDateDmy(createdAt);
 }
 
 bool _postWithinEditWindow(Map<String, dynamic> post) {
@@ -5917,14 +5918,19 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
     switch (action) {
       case 'share':
         widget.onShare();
+        break;
       case 'save':
         widget.onSave();
+        break;
       case 'copy':
         widget.onCopyLink();
+        break;
       case 'delete':
         widget.onDelete();
+        break;
       case 'report':
         widget.onReport();
+        break;
     }
   }
 }

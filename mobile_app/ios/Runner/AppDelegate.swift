@@ -56,14 +56,16 @@ import UIKit
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
     privacyChannel.setMethodCallHandler { [weak self] call, result in
-      guard call.method == "setEnabled",
-            let enabled = call.arguments as? Bool
-      else {
+      switch call.method {
+      case "enable":
+        self?.isChatScreenActive = true
+        result(nil)
+      case "disable":
+        self?.isChatScreenActive = false
+        result(nil)
+      default:
         result(FlutterMethodNotImplemented)
-        return
       }
-      self?.isChatScreenActive = enabled
-      result(nil)
     }
   }
 }
