@@ -13,6 +13,7 @@ import 'l10n/deng_link_strings.dart';
 import 'widgets/responsive_app_frame.dart';
 import 'widgets/feed_video_route_observer.dart';
 import 'utils/apk_download_visibility.dart';
+import 'utils/media_session.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -57,6 +58,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (kIsWeb) clearBrowserMediaSession();
     if (kIsWeb) {
       try {
         hideIosStandaloneApkDownload();

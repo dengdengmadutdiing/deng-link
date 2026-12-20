@@ -34,6 +34,11 @@ class ApiService {
   static const _chatSettingsPreferencePrefix = 'deng_link_chat_settings_v1_';
   static const _feedPreferencePrefix = 'deng_link_feed_v1_';
   static const _friendsPreferencePrefix = 'deng_link_friends_v1_';
+  static const _friendRequestsPreferencePrefix =
+      'deng_link_friend_requests_v1_';
+  static const _connectionSuggestionsPreferencePrefix =
+      'deng_link_connection_suggestions_v1_';
+  static const _activeUsersPreferencePrefix = 'deng_link_active_users_v1_';
   static const _notificationsPreferencePrefix = 'deng_link_notifications_v1_';
   static const _profilePreferencePrefix = 'deng_link_profile_v1_';
   static const _updaterChannel = MethodChannel('deng_link/apk_updater');
@@ -54,6 +59,9 @@ class ApiService {
   final Map<String, List<Map<String, dynamic>>> _cachedFeeds = {};
   final Map<int, Map<String, dynamic>> _cachedProfiles = {};
   List<Map<String, dynamic>> _cachedFriends = [];
+  List<Map<String, dynamic>> _cachedFriendRequests = [];
+  List<Map<String, dynamic>> _cachedConnectionSuggestions = [];
+  List<Map<String, dynamic>> _cachedActiveUsers = [];
   Map<String, dynamic>? _cachedNotifications;
   List<Map<String, dynamic>> _cachedConversations = [];
   final Map<int, List<Map<String, dynamic>>> _cachedMessages = {};
@@ -82,6 +90,12 @@ class ApiService {
       _cachedAppVersion == null ? null : Map.of(_cachedAppVersion!);
   List<Map<String, dynamic>> get cachedFriends =>
       List<Map<String, dynamic>>.unmodifiable(_cachedFriends);
+  List<Map<String, dynamic>> get cachedFriendRequests =>
+      List<Map<String, dynamic>>.unmodifiable(_cachedFriendRequests);
+  List<Map<String, dynamic>> get cachedConnectionSuggestions =>
+      List<Map<String, dynamic>>.unmodifiable(_cachedConnectionSuggestions);
+  List<Map<String, dynamic>> get cachedActiveUsers =>
+      List<Map<String, dynamic>>.unmodifiable(_cachedActiveUsers);
   Map<String, dynamic>? get cachedNotifications => _cachedNotifications == null
       ? null
       : Map<String, dynamic>.of(_cachedNotifications!);
@@ -186,6 +200,9 @@ class ApiService {
     _cachedFeeds.clear();
     _cachedProfiles.clear();
     _cachedFriends = [];
+    _cachedFriendRequests = [];
+    _cachedConnectionSuggestions = [];
+    _cachedActiveUsers = [];
     _cachedNotifications = null;
     _hasCachedConversations = false;
     _token = null;
@@ -200,16 +217,22 @@ class ApiService {
       preferences.remove(_conversationPreferenceName),
     ];
     if (userId != null) {
+      final accountKeys = {
+        '$_friendsPreferencePrefix$userId',
+        '$_friendRequestsPreferencePrefix$userId',
+        '$_connectionSuggestionsPreferencePrefix$userId',
+        '$_activeUsersPreferencePrefix$userId',
+        '$_notificationsPreferencePrefix$userId',
+        '$_profilePreferencePrefix$userId',
+      };
       final accountPrefixes = [
         '$_messagePreferencePrefix${userId}_',
         '$_chatSettingsPreferencePrefix${userId}_',
         '$_feedPreferencePrefix$userId-',
-        '$_friendsPreferencePrefix$userId',
-        '$_notificationsPreferencePrefix$userId',
-        '$_profilePreferencePrefix$userId',
       ];
       for (final key in preferences.getKeys()) {
-        if (accountPrefixes.any((prefix) => key.startsWith(prefix))) {
+        if (accountKeys.contains(key) ||
+            accountPrefixes.any((prefix) => key.startsWith(prefix))) {
           removals.add(preferences.remove(key));
         }
       }
@@ -713,8 +736,23 @@ class ApiService {
     final previousUserId = _cachedUserProfile?['id'];
     if (previousUserId != null && previousUserId != profile['id']) {
       await preferences.remove(_conversationPreferenceName);
+      final previousUserCacheKeys = {
+        '$_friendsPreferencePrefix$previousUserId',
+        '$_friendRequestsPreferencePrefix$previousUserId',
+        '$_connectionSuggestionsPreferencePrefix$previousUserId',
+        '$_activeUsersPreferencePrefix$previousUserId',
+        '$_notificationsPreferencePrefix$previousUserId',
+        '$_profilePreferencePrefix$previousUserId',
+      };
+      final previousUserPrefixes = [
+        '$_messagePreferencePrefix${previousUserId}_',
+        '$_chatSettingsPreferencePrefix${previousUserId}_',
+        '$_feedPreferencePrefix$previousUserId-',
+      ];
       for (final key in preferences.getKeys().where(
-        (key) => key.startsWith('$_messagePreferencePrefix${previousUserId}_'),
+        (key) =>
+            previousUserCacheKeys.contains(key) ||
+            previousUserPrefixes.any((prefix) => key.startsWith(prefix)),
       )) {
         await preferences.remove(key);
       }
@@ -723,6 +761,9 @@ class ApiService {
       _cachedFeeds.clear();
       _cachedProfiles.clear();
       _cachedFriends = [];
+      _cachedFriendRequests = [];
+      _cachedConnectionSuggestions = [];
+      _cachedActiveUsers = [];
       _cachedNotifications = null;
       _hasCachedConversations = false;
     }
@@ -758,6 +799,18 @@ class ApiService {
     _cachedFriends = _decodeCachedList(
       preferences.getString('$_friendsPreferencePrefix$userId'),
       'friends',
+    );
+    _cachedFriendRequests = _decodeCachedList(
+      preferences.getString('$_friendRequestsPreferencePrefix$userId'),
+      'friend requests',
+    );
+    _cachedConnectionSuggestions = _decodeCachedList(
+      preferences.getString('$_connectionSuggestionsPreferencePrefix$userId'),
+      'connection suggestions',
+    );
+    _cachedActiveUsers = _decodeCachedList(
+      preferences.getString('$_activeUsersPreferencePrefix$userId'),
+      'active users',
     );
     final savedNotifications = preferences.getString(
       '$_notificationsPreferencePrefix$userId',
@@ -832,6 +885,24 @@ class ApiService {
     } on FormatException {
       debugPrint('Ignoring unreadable cached $label.');
       return [];
+    }
+  }
+
+  Future<void> _cacheAccountList(
+    String preferencePrefix,
+    String label,
+    List<Map<String, dynamic>> values,
+  ) async {
+    final userId = _cachedUserProfile?['id'];
+    if (userId == null) return;
+    try {
+      final saved = await (await SharedPreferences.getInstance()).setString(
+        '$preferencePrefix$userId',
+        jsonEncode(values),
+      );
+      if (!saved) debugPrint('Could not cache $label.');
+    } on Object catch (error) {
+      debugPrint('Could not cache $label: $error');
     }
   }
 
@@ -1746,13 +1817,22 @@ class ApiService {
   }
 
   Future<List<Map<String, dynamic>>> getConnectionSuggestions() async {
-    return _listFromResponse(
+    final suggestions = _listFromResponse(
       await _client.get(
         Uri.parse('$baseUrl/connections/suggestions'),
         headers: _authorizedHeaders(),
       ),
       'users',
     );
+    _cachedConnectionSuggestions = suggestions
+        .map(Map<String, dynamic>.of)
+        .toList();
+    await _cacheAccountList(
+      _connectionSuggestionsPreferencePrefix,
+      'connection suggestions',
+      suggestions,
+    );
+    return suggestions;
   }
 
   Future<List<Map<String, dynamic>>> getFriends() async {
@@ -1764,18 +1844,7 @@ class ApiService {
       'friends',
     );
     _cachedFriends = friends.map(Map<String, dynamic>.of).toList();
-    final userId = _cachedUserProfile?['id'];
-    if (userId != null) {
-      try {
-        final saved = await (await SharedPreferences.getInstance()).setString(
-          '$_friendsPreferencePrefix$userId',
-          jsonEncode(friends),
-        );
-        if (!saved) debugPrint('Could not cache connections.');
-      } on Object catch (error) {
-        debugPrint('Could not cache connections: $error');
-      }
-    }
+    await _cacheAccountList(_friendsPreferencePrefix, 'connections', friends);
     return friends;
   }
 
@@ -1801,13 +1870,20 @@ class ApiService {
   }
 
   Future<List<Map<String, dynamic>>> getActiveUsers() async {
-    return _listFromResponse(
+    final users = _listFromResponse(
       await _client.get(
         Uri.parse('$baseUrl/active-users'),
         headers: _authorizedHeaders(),
       ),
       'users',
     );
+    _cachedActiveUsers = users.map(Map<String, dynamic>.of).toList();
+    await _cacheAccountList(
+      _activeUsersPreferencePrefix,
+      'active users',
+      users,
+    );
+    return users;
   }
 
   Future<List<Map<String, dynamic>>> getConversations() async {
@@ -1873,13 +1949,20 @@ class ApiService {
   }
 
   Future<List<Map<String, dynamic>>> getFriendRequests() async {
-    return _listFromResponse(
+    final requests = _listFromResponse(
       await _client.get(
         Uri.parse('$baseUrl/connections/requests'),
         headers: _authorizedHeaders(),
       ),
       'requests',
     );
+    _cachedFriendRequests = requests.map(Map<String, dynamic>.of).toList();
+    await _cacheAccountList(
+      _friendRequestsPreferencePrefix,
+      'friend requests',
+      requests,
+    );
+    return requests;
   }
 
   Future<Map<String, dynamic>> sendFriendRequest(int userId) async {

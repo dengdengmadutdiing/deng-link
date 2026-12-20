@@ -94,7 +94,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     FeedVideoPlayback.register(controller);
     try {
       await controller.initialize();
-      if (widget.autoPlayMuted) await controller.setVolume(0);
+      if (widget.autoPlayMuted) await controller.setVolume(0.0);
       if (!mounted || !identical(controller, _controller)) return;
       _readyForAutoPlay = true;
       setState(() {});
@@ -122,7 +122,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     _autoPlayInProgress = controller;
     try {
       await controller.play();
-      if (controller.value.volume == 0) clearBrowserMediaSession();
+      clearBrowserMediaSession();
     } catch (error) {
       debugPrint('Muted feed video autoplay failed: $error');
     } finally {
@@ -139,7 +139,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
         clearBrowserMediaSession();
       } else {
         await controller.play();
-        if (controller.value.volume == 0) clearBrowserMediaSession();
+        clearBrowserMediaSession();
       }
     } catch (error) {
       if (mounted) setState(() => _error = 'Unable to play this video: $error');
@@ -150,7 +150,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     try {
       final mute = controller.value.volume != 0;
       await controller.setVolume(mute ? 0 : 1);
-      if (mute) clearBrowserMediaSession();
+      clearBrowserMediaSession();
     } catch (error) {
       if (mounted) {
         setState(() => _error = 'Unable to change video volume: $error');

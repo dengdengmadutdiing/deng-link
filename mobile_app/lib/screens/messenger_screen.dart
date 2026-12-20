@@ -10,15 +10,17 @@ import 'package:image_picker/image_picker.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:record/record.dart';
+import 'package:screen_protector/screen_protector.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/api_service.dart';
+import '../utils/call_tone.dart';
+import '../utils/media_session.dart';
 import '../widgets/emoji_sticker_picker.dart';
 import '../widgets/deng_link_avatar.dart';
 import '../widgets/interactive_video_player.dart';
 import '../widgets/input_language_picker.dart';
 import '../widgets/responsive_app_frame.dart';
-import '../utils/media_session.dart';
 import 'call_screen.dart';
 
 enum _ChatAttachmentSource {
@@ -28,6 +30,49 @@ enum _ChatAttachmentSource {
   cameraVideo,
   audio,
   document,
+}
+
+class _ChatPrivacyProtection {
+  static const MethodChannel _channel = MethodChannel(
+    'deng_link/chat_privacy',
+  );
+  static int _activeScreens = 0;
+
+  static bool get _isSupportedPlatform =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  static Future<void> enter() async {
+    if (!_isSupportedPlatform) return;
+    _activeScreens++;
+    if (_activeScreens == 1) await _setEnabled(true);
+  }
+
+  static Future<void> leave() async {
+    if (!_isSupportedPlatform || _activeScreens == 0) return;
+    _activeScreens--;
+    if (_activeScreens == 0) await _setEnabled(false);
+  }
+
+  static Future<void> _setEnabled(bool enabled) async {
+    try {
+      if (enabled) {
+        await ScreenProtector.preventScreenshotOn();
+      } else {
+        await ScreenProtector.preventScreenshotOff();
+      }
+    } on Object catch (error) {
+      debugPrint('Could not update ScreenProtector for Link Chat: $error');
+    }
+    try {
+      await _channel.invokeMethod<void>('setEnabled', enabled);
+    } on PlatformException catch (error) {
+      debugPrint('Could not update Link Chat screenshot protection: $error');
+    } on MissingPluginException catch (error) {
+      debugPrint('Link Chat screenshot protection is unavailable: $error');
+    }
+  }
 }
 
 class MessengerScreen extends StatefulWidget {
@@ -61,10 +106,15 @@ class _MessengerScreenState extends State<MessengerScreen> {
   @override
   void initState() {
     super.initState();
+    unawaited(_ChatPrivacyProtection.enter());
     _conversations = widget.api.cachedConversations
         .map((conversation) => Map<String, dynamic>.of(conversation))
         .toList();
-    _refreshing = true;
+    _activeUsers = widget.api.cachedActiveUsers
+        .map((user) => Map<String, dynamic>.of(user))
+        .toList();
+    _loadingActiveUsers = false;
+    _refreshing = false;
     _eventSubscription = widget.api.events.listen(_handleEvent);
     unawaited(_loadConversations());
     unawaited(_loadActiveUsers());
@@ -76,6 +126,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
   @override
   void dispose() {
+    unawaited(_ChatPrivacyProtection.leave());
     _eventSubscription.cancel();
     _fallbackRefreshTimer?.cancel();
     _searchController.dispose();
@@ -309,11 +360,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
           ),
           body: Column(
             children: [
-              if (_refreshing)
-                const LinearProgressIndicator(
-                  minHeight: 2,
-                  backgroundColor: Colors.transparent,
-                ),
               Padding(
                 padding: const EdgeInsets.all(14),
                 child: TextField(
@@ -611,10 +657,6 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
-  static const MethodChannel _chatPrivacyChannel = MethodChannel(
-    'deng_link/chat_privacy',
-  );
-
   final TextEditingController _messageController = TextEditingController();
   final FocusNode _messageFocusNode = FocusNode();
   final ScrollController _messageScrollController = ScrollController();
@@ -672,11 +714,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _loading = false;
     }
     _eventSubscription = widget.api.events.listen(_handleEvent);
-    if (!kIsWeb &&
-        (defaultTargetPlatform == TargetPlatform.android ||
-            defaultTargetPlatform == TargetPlatform.iOS)) {
-      unawaited(_setScreenshotProtection(true));
-    }
+    unawaited(_ChatPrivacyProtection.enter());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scrollToLatest(animate: false);
     });
@@ -686,11 +724,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void dispose() {
     _eventSubscription.cancel();
-    if (!kIsWeb &&
-        (defaultTargetPlatform == TargetPlatform.android ||
-            defaultTargetPlatform == TargetPlatform.iOS)) {
-      unawaited(_setScreenshotProtection(false));
-    }
+    unawaited(_ChatPrivacyProtection.leave());
     _expiryTimer?.cancel();
     _typingTimer?.cancel();
     _remoteTypingTimer?.cancel();
@@ -701,14 +735,6 @@ class _ChatScreenState extends State<ChatScreen> {
     _messageController.dispose();
     _messageFocusNode.dispose();
     super.dispose();
-  }
-
-  Future<void> _setScreenshotProtection(bool enabled) async {
-    try {
-      await _chatPrivacyChannel.invokeMethod<void>('setEnabled', enabled);
-    } on PlatformException catch (error) {
-      debugPrint('Could not update Link Chat screenshot protection: $error');
-    }
   }
 
   Future<void> _disposeRecorder() async {
@@ -1608,6 +1634,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _startCall({required bool video}) async {
     if (_startingCall) return;
+    CallTonePlayer.prepareFromUserGesture();
     setState(() => _startingCall = true);
     try {
       final call = await widget.api.startCall(_friendId, video: video);
@@ -1649,6 +1676,7 @@ class _ChatScreenState extends State<ChatScreen> {
         );
       }
     } finally {
+      await CallTonePlayer.cancelPrepared();
       if (mounted) setState(() => _startingCall = false);
     }
   }
@@ -2980,6 +3008,7 @@ class _VoiceNotePlayerState extends State<_VoiceNotePlayer> {
   void initState() {
     super.initState();
     _playerStateSubscription = _player.playerStateStream.listen((state) {
+      if (state.playing) clearBrowserMediaSession();
       if (state.processingState == ProcessingState.completed ||
           (_wasPlaying && !state.playing)) {
         clearBrowserMediaSession();
@@ -2991,6 +3020,7 @@ class _VoiceNotePlayerState extends State<_VoiceNotePlayer> {
   @override
   void dispose() {
     unawaited(_playerStateSubscription?.cancel());
+    clearBrowserMediaSession();
     _player.dispose();
     super.dispose();
   }

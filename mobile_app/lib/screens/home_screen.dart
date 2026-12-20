@@ -23,6 +23,7 @@ import '../widgets/feed_video_route_observer.dart';
 import '../widgets/deng_link_avatar.dart';
 import '../widgets/input_language_picker.dart';
 import '../widgets/emoji_sticker_picker.dart';
+import '../utils/media_session.dart';
 
 import '../widgets/responsive_app_frame.dart';
 
@@ -121,6 +122,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _posts,
     );
     _friends = widget.api.cachedFriends;
+    _friendRequests = widget.api.cachedFriendRequests;
+    _suggestedPeople = widget.api.cachedConnectionSuggestions;
     final cachedNotifications = widget.api.cachedNotifications;
     final notifications = cachedNotifications?['notifications'];
     if (notifications is List) {
@@ -140,9 +143,9 @@ class _HomeScreenState extends State<HomeScreen> {
     if (widget.api.isAuthenticated) {
       unawaited(widget.api.prefetchConversations());
       unawaited(_loadMutedPostIds());
-      _isLoadingFeed = _posts.isEmpty && _stories.isEmpty && _reels.isEmpty;
+      _isLoadingFeed = false;
       unawaited(_loadInitialContent());
-      _isLoadingFriends = _friends.isEmpty;
+      _isLoadingFriends = false;
       unawaited(_loadFriends());
       unawaited(_loadActiveLiveBroadcasts());
       unawaited(_refreshUnreadMessages());
@@ -3266,11 +3269,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               );
             }
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted && _selectedTab == 0) {
-                unawaited(_feedRefreshKey.currentState?.show());
-              }
-            });
           }
         },
         child: Padding(
@@ -4105,27 +4103,33 @@ class _StoryTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      elevation: 2,
-      borderRadius: BorderRadius.circular(16),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        splashFactory: NoSplash.splashFactory,
-        overlayColor: const WidgetStatePropertyAll(Colors.transparent),
-        highlightColor: Colors.transparent,
-        hoverColor: Colors.transparent,
-        child: Container(
-          width: 112,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(16),
-            image: image == null
-                ? null
-                : DecorationImage(image: image!, fit: BoxFit.cover),
-          ),
-          child: DecoratedBox(
-            decoration: BoxDecoration(gradient: background),
-            child: child,
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        width: 112,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          boxShadow: const [
+            BoxShadow(
+              color: Colors.black26,
+              blurRadius: 2,
+              offset: Offset(0, 1),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(16),
+          child: Container(
+            decoration: BoxDecoration(
+              image: image == null
+                  ? null
+                  : DecorationImage(image: image!, fit: BoxFit.cover),
+            ),
+            child: DecoratedBox(
+              decoration: BoxDecoration(gradient: background),
+              child: child,
+            ),
           ),
         ),
       ),
@@ -5472,7 +5476,7 @@ class _ReelPage extends StatefulWidget {
 class _ReelPageState extends State<_ReelPage> with RouteAware {
   VideoPlayerController? _controller;
   String? _videoError;
-  bool _isMuted = false;
+  bool _isMuted = true;
   bool _isVisible = false;
   double _visibleFraction = 0;
   int _visibilityGeneration = 0;
@@ -5516,11 +5520,12 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
     }
     if (controller.value.isPlaying) return;
     try {
-      await controller.setVolume(_isMuted ? 0 : 1);
+      await controller.setVolume(_isMuted ? 0.0 : 1.0);
       if (!mounted || generation != _visibilityGeneration || !_isVisible) {
         return;
       }
       await controller.play();
+      clearBrowserMediaSession();
     } catch (error) {
       if (mounted) setState(() => _videoError = '$error');
     }
@@ -5538,7 +5543,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
         unawaited(previousController.dispose());
       }
       _videoError = null;
-      _isMuted = false;
+      _isMuted = true;
       _initializeVideo();
     }
   }
@@ -5554,9 +5559,12 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
     try {
       await controller.initialize();
       await controller.setLooping(true);
-      await controller.setVolume(_isMuted ? 0 : 1);
+      await controller.setVolume(_isMuted ? 0.0 : 1.0);
       if (!mounted || !identical(controller, _controller)) return;
-      if (_isVisible) await controller.play();
+      if (_isVisible) {
+        await controller.play();
+        clearBrowserMediaSession();
+      }
       if (mounted) setState(() {});
     } catch (error) {
       if (mounted && identical(controller, _controller)) {
@@ -5571,9 +5579,11 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
     try {
       if (controller.value.isPlaying) {
         await controller.pause();
+        clearBrowserMediaSession();
       } else {
-        await controller.setVolume(_isMuted ? 0 : 1);
+        await controller.setVolume(_isMuted ? 0.0 : 1.0);
         await controller.play();
+        clearBrowserMediaSession();
       }
       if (mounted) setState(() {});
     } catch (error) {
@@ -5587,6 +5597,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
     final muted = !_isMuted;
     try {
       await controller.setVolume(muted ? 0.0 : 1.0);
+      clearBrowserMediaSession();
       if (mounted) setState(() => _isMuted = muted);
     } catch (error) {
       if (mounted) setState(() => _videoError = '$error');
@@ -5735,84 +5746,17 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
               top: 8,
               right: 12,
               child: SafeArea(
-                child: Material(
-                  color: Colors.black45,
-                  shape: const CircleBorder(),
-                  child: PopupMenuButton<String>(
-                    tooltip: 'Post options',
-                    icon: const Icon(Icons.more_vert, color: Colors.white),
-                    onSelected: (action) {
-                      switch (action) {
-                        case 'edit':
-                          widget.onEdit();
-                        case 'pin':
-                          widget.onTogglePin();
-                        case 'save':
-                          widget.onSave();
-                        case 'copy':
-                          widget.onCopyLink();
-                        case 'notifications':
-                          widget.onToggleNotifications();
-                        case 'delete':
-                          widget.onDelete();
-                        case 'hide':
-                          widget.onHide();
-                        case 'report':
-                          widget.onReport();
-                      }
-                    },
-                    itemBuilder: (context) => [
-                      if (isOwnPost && widget.canEdit)
-                        const PopupMenuItem(
-                          value: 'edit',
-                          child: Text('Edit Post'),
-                        ),
-                      if (isOwnPost)
-                        PopupMenuItem(
-                          value: 'pin',
-                          child: Text(
-                            post['is_pinned'] == true
-                                ? 'Unpin from Profile'
-                                : 'Pin to Profile',
-                          ),
-                        ),
-                      PopupMenuItem(
-                        value: 'save',
-                        child: Text(
-                          post['saved_by_me'] == true
-                              ? 'Unsave Post'
-                              : 'Save Post',
-                        ),
-                      ),
-                      const PopupMenuItem(
-                        value: 'copy',
-                        child: Text('Copy Link'),
-                      ),
-                      if (isOwnPost)
-                        PopupMenuItem(
-                          value: 'notifications',
-                          child: Text(
-                            widget.notificationsOff
-                                ? 'Turn On Notifications'
-                                : 'Turn Off Notifications',
-                          ),
-                        ),
-                      if (isOwnPost)
-                        const PopupMenuItem(
-                          value: 'delete',
-                          child: Text('Erase Post'),
-                        )
-                      else ...[
-                        const PopupMenuItem(
-                          value: 'hide',
-                          child: Text('Hide Post'),
-                        ),
-                        const PopupMenuItem(
-                          value: 'report',
-                          child: Text('Report Post'),
-                        ),
-                      ],
-                    ],
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => unawaited(_showOptions()),
+                  child: Container(
+                    width: 48,
+                    height: 48,
+                    decoration: const BoxDecoration(
+                      color: Colors.black45,
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(Icons.more_vert, color: Colors.white),
                   ),
                 ),
               ),
@@ -5918,6 +5862,70 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
         ),
       ),
     );
+  }
+
+  Future<void> _showOptions() async {
+    final isOwnPost =
+        int.tryParse('${widget.post['author_id']}') == widget.currentUserId;
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const ListTile(title: Text('Link Clip options')),
+            ListTile(
+              leading: const Icon(Icons.share_outlined),
+              title: const Text('Share Clip'),
+              onTap: () => Navigator.pop(context, 'share'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.bookmark_border),
+              title: Text(
+                widget.post['saved_by_me'] == true
+                    ? 'Remove from Saved'
+                    : 'Save / Bookmark',
+              ),
+              onTap: () => Navigator.pop(context, 'save'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.link),
+              title: const Text('Copy Link'),
+              onTap: () => Navigator.pop(context, 'copy'),
+            ),
+            if (isOwnPost)
+              ListTile(
+                leading: const Icon(Icons.delete_outline, color: Colors.red),
+                title: const Text(
+                  'Delete Clip',
+                  style: TextStyle(color: Colors.red),
+                ),
+                onTap: () => Navigator.pop(context, 'delete'),
+              )
+            else
+              ListTile(
+                leading: const Icon(Icons.flag_outlined),
+                title: const Text('Report Clip'),
+                onTap: () => Navigator.pop(context, 'report'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'share':
+        widget.onShare();
+      case 'save':
+        widget.onSave();
+      case 'copy':
+        widget.onCopyLink();
+      case 'delete':
+        widget.onDelete();
+      case 'report':
+        widget.onReport();
+    }
   }
 }
 

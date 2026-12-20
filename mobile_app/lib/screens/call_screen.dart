@@ -3,11 +3,11 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
-import 'package:just_audio/just_audio.dart';
 
 import '../services/api_service.dart';
 import '../widgets/deng_link_avatar.dart';
 import '../widgets/responsive_app_frame.dart';
+import '../utils/call_tone.dart';
 import '../utils/media_session.dart';
 
 class CallScreen extends StatefulWidget {
@@ -46,7 +46,7 @@ class CallScreen extends StatefulWidget {
 
 class _CallScreenState extends State<CallScreen> {
   late final StreamSubscription<Map<String, dynamic>> _subscription;
-  final AudioPlayer _ringbackPlayer = AudioPlayer();
+  final CallTonePlayer _callTonePlayer = CallTonePlayer();
   final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
   final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
   final List<RTCIceCandidate> _pendingCandidates = [];
@@ -70,11 +70,9 @@ class _CallScreenState extends State<CallScreen> {
   bool _cameraEnabled = true;
   bool _ended = false;
   bool _closing = false;
-  bool _ringbackDisposed = false;
-  int _lastSignalId = 0;
+  bool _callToneDisposed = false;
   int _toneGeneration = 0;
   String _callStatus = 'ringing';
-  String? _playingTone;
   String? _error;
   String? _terminalStatus;
 
@@ -88,13 +86,15 @@ class _CallScreenState extends State<CallScreen> {
       _error = widget.initialError;
       return;
     }
-    _lastSignalId = int.tryParse('${widget.initialSignal?['signal_id']}') ?? 0;
+    final initialSignalId = int.tryParse(
+      '${widget.initialSignal?['signal_id']}',
+    );
+    if (initialSignalId != null) _handledSignalIds.add(initialSignalId);
     widget.onSignalingReady?.call();
-    _signalPollingTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (!widget.api.isWebSocketConnected) {
-        unawaited(_pollCallSignals());
-      }
-    });
+    _signalPollingTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(_pollCallSignals()),
+    );
     if (!widget.isIncoming) {
       _callStatusPollingTimer = Timer.periodic(
         const Duration(seconds: 1),
@@ -118,13 +118,13 @@ class _CallScreenState extends State<CallScreen> {
 
   Future<void> _disposeCallResources() async {
     await _releaseMedia(disposeRenderers: true);
-    await _disposeRingbackPlayer();
+    await _disposeCallTone();
   }
 
-  Future<void> _disposeRingbackPlayer() async {
-    if (_ringbackDisposed) return;
-    _ringbackDisposed = true;
-    await _ringbackPlayer.dispose();
+  Future<void> _disposeCallTone() async {
+    if (_callToneDisposed) return;
+    _callToneDisposed = true;
+    await _callTonePlayer.dispose();
   }
 
   Future<void> _prepareCall() async {
@@ -162,8 +162,12 @@ class _CallScreenState extends State<CallScreen> {
       if (!kIsWeb &&
           (defaultTargetPlatform == TargetPlatform.android ||
               defaultTargetPlatform == TargetPlatform.iOS)) {
-        await Helper.setSpeakerphoneOn(true);
-        _speaker = true;
+        try {
+          await Helper.setSpeakerphoneOn(true);
+          _speaker = true;
+        } on Object catch (error) {
+          debugPrint('Could not enable speaker output for the call: $error');
+        }
       }
 
       final connection = await createPeerConnection({
@@ -232,24 +236,30 @@ class _CallScreenState extends State<CallScreen> {
   Future<void> _updateCallTone() async {
     final tone = !widget.isIncoming && !_connected && !_ended
         ? switch (_callStatus) {
-            'calling' => 'assets/audio/dialtone.wav',
-            'ringing' => 'assets/audio/ringback.wav',
+            'calling' => 'calling',
+            'ringing' => 'ringing',
             _ => null,
           }
         : null;
     final generation = ++_toneGeneration;
     try {
-      if (tone == _playingTone && _ringbackPlayer.playing) return;
-      if (!_ringbackDisposed) await _ringbackPlayer.stop();
-      _playingTone = null;
-      if (tone == null || _ringbackDisposed) return;
-      await _ringbackPlayer.setAsset(tone);
-      if (!mounted || generation != _toneGeneration || _ended || _connected) {
+      if (!_callToneDisposed) await _callTonePlayer.stop();
+      if (tone == null ||
+          _callToneDisposed ||
+          !mounted ||
+          generation != _toneGeneration ||
+          _ended ||
+          _connected) {
         return;
       }
-      await _ringbackPlayer.setLoopMode(LoopMode.one);
-      _playingTone = tone;
-      await _ringbackPlayer.play();
+      await _callTonePlayer.start(recipientOnline: tone == 'ringing');
+      if (!mounted ||
+          generation != _toneGeneration ||
+          _ended ||
+          _connected) {
+        await _callTonePlayer.stop();
+        return;
+      }
     } on Object catch (error) {
       debugPrint('Could not play call status tone: $error');
     }
@@ -276,14 +286,10 @@ class _CallScreenState extends State<CallScreen> {
           }
           break;
         case 'cancelled':
-          await _finishWithStatus('Call cancelled');
+          await _finishWithStatus('Call Declined');
           break;
         case 'no_answer':
-          await _finishWithStatus(
-            _callStatus == 'calling'
-                ? 'User is not online'
-                : 'Call not answered',
-          );
+          await _finishWithStatus('Call Not Answered');
           break;
       }
     } on Object catch (error) {
@@ -296,14 +302,14 @@ class _CallScreenState extends State<CallScreen> {
     _ended = true;
     _callStatusPollingTimer?.cancel();
     await _releaseMedia();
-    await _disposeRingbackPlayer();
+    await _disposeCallTone();
     if (mounted) {
       setState(() {
         _ended = true;
         _terminalStatus = message;
         _callStatus = switch (message) {
-          'Call cancelled' => 'cancelled',
-          'Call not answered' || 'User is not online' => 'no_answer',
+          'Call Declined' => 'cancelled',
+          'Call Not Answered' => 'no_answer',
           _ => 'ended',
         };
       });
@@ -315,18 +321,22 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   Future<void> _acceptOffer(Map<String, dynamic> signal) async {
-    final sdp = signal['sdp'];
-    if (sdp is! String || sdp.isEmpty) {
+    final offerSdp = signal['sdp'];
+    if (offerSdp is! String || offerSdp.isEmpty) {
       throw const ApiException('The incoming call did not include media data.');
     }
     await _peerConnection!.setRemoteDescription(
-      RTCSessionDescription(sdp, 'offer'),
+      RTCSessionDescription(offerSdp, 'offer'),
     );
     _remoteDescriptionSet = true;
     await _applyPendingCandidates();
     final answer = await _peerConnection!.createAnswer();
     await _peerConnection!.setLocalDescription(answer);
-    _sendSignal('answer', sdp: answer.sdp);
+    final answerSdp = answer.sdp;
+    if (answerSdp == null || answerSdp.isEmpty) {
+      throw const ApiException('The call answer did not include media data.');
+    }
+    await widget.api.answerCall(widget.callId, answerSdp);
   }
 
   Future<void> _handleSignal(Map<String, dynamic> event) async {
@@ -342,21 +352,19 @@ class _CallScreenState extends State<CallScreen> {
           action != 'hangup') {
         if (signalId != null) {
           if (!_handledSignalIds.add(signalId)) return;
-          if (signalId > _lastSignalId) _lastSignalId = signalId;
         }
         _deferredSignals.add(event);
         return;
       }
       if (signalId != null) {
         if (!_handledSignalIds.add(signalId)) return;
-        if (signalId > _lastSignalId) _lastSignalId = signalId;
       }
       if (event['action'] == 'unavailable') {
-        await _finishWithStatus('User is not online');
+        await _finishWithStatus('Call Not Answered');
         return;
       }
       if (event['action'] == 'reject' || event['action'] == 'busy') {
-        await _finishWithStatus('Call cancelled');
+        await _finishWithStatus('Call Declined');
         return;
       }
       if (event['action'] == 'hangup') {
@@ -423,7 +431,7 @@ class _CallScreenState extends State<CallScreen> {
     try {
       final signals = await widget.api.getCallSignals(
         widget.callId,
-        afterId: _lastSignalId,
+        afterId: 0,
       );
       for (final signal in signals) {
         await _handleSignal(signal);
@@ -517,7 +525,7 @@ class _CallScreenState extends State<CallScreen> {
 
   void _handleConnectionState(RTCPeerConnectionState state) {
     if (state.toString().toLowerCase().contains('connected')) {
-      if (!_ringbackDisposed) unawaited(_ringbackPlayer.stop());
+      if (!_callToneDisposed) unawaited(_callTonePlayer.stop());
       _callStatusPollingTimer?.cancel();
       _startCallTimer();
     } else if (state.toString().toLowerCase().contains('failed')) {
@@ -595,6 +603,7 @@ class _CallScreenState extends State<CallScreen> {
         await Helper.setSpeakerphoneOn(enabled);
       } catch (error) {
         debugPrint('Could not update call audio output: $error');
+        return;
       }
     }
     if (mounted) setState(() => _speaker = enabled);
@@ -608,7 +617,7 @@ class _CallScreenState extends State<CallScreen> {
     _ended = true;
     _callStatusPollingTimer?.cancel();
     await _releaseMedia(disposeRenderers: true);
-    await _disposeRingbackPlayer();
+    await _disposeCallTone();
     final endRequest = shouldSendEndRequest
         ? widget.api.endCall(
             widget.callId,
@@ -661,7 +670,7 @@ class _CallScreenState extends State<CallScreen> {
     }
     if (localStream != null) cleanup.add(_disposeMediaStream(localStream));
     if (remoteStream != null) cleanup.add(_disposeMediaStream(remoteStream));
-    if (!_ringbackDisposed) cleanup.add(_stopRingbackPlayer());
+    if (!_callToneDisposed) cleanup.add(_stopCallTone());
     await Future.wait(cleanup);
     if (disposeRenderers) {
       if (_localRendererInitialized) {
@@ -698,9 +707,9 @@ class _CallScreenState extends State<CallScreen> {
     }
   }
 
-  Future<void> _stopRingbackPlayer() async {
+  Future<void> _stopCallTone() async {
     try {
-      await _ringbackPlayer.stop();
+      await _callTonePlayer.stop();
     } on Object catch (error) {
       debugPrint('Could not stop the call tone: $error');
     }
