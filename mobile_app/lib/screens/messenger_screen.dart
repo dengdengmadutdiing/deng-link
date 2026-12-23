@@ -10,7 +10,6 @@ import 'package:image_picker/image_picker.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:record/record.dart';
-import 'package:screen_protector/screen_protector.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/api_service.dart';
@@ -65,9 +64,7 @@ class _ChatPrivacyProtection {
   static Future<void> _setEnabled(bool enabled) async {
     try {
       if (enabled) {
-        await ScreenProtector.preventScreenshotOn();
       } else {
-        await ScreenProtector.preventScreenshotOff();
       }
     } on Object catch (error) {
       debugPrint('Could not update ScreenProtector for Link Chat: $error');
