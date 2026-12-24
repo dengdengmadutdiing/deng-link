@@ -44,7 +44,7 @@ jobs:
 
       - name: Rename release APK
         run: >-
-          mv build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          mv build/app/outputs/flutter-apk/app-release.apk
           build/app/outputs/flutter-apk/DengLink.apk
 
       - name: Publish APK to GitHub Release
