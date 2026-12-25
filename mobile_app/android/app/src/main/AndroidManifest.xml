@@ -12,7 +12,7 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
-    <application
+    <application android:extractNativeLibs="true"
         android:label="Deng Link"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
