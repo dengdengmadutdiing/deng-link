@@ -2421,7 +2421,6 @@ class _SettingsDetailScreenState extends State<_SettingsDetailScreen> {
                 Navigator.pop(dialogContext);
                 try {
                   await widget.api.downloadAndInstallUpdate(info['apk_url']!);
-                  await widget.api.recordInstalledRelease(info);
                   if (mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('Update download started.')),

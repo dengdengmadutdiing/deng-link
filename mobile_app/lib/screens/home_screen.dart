@@ -81,10 +81,11 @@ class _HomeScreenState extends State<HomeScreen> {
   int _unreadNotifications = 0;
   int _notificationsRequest = 0;
   Timer? _liveRefreshTimer;
+  Timer? _incomingCallPollTimer;
   bool _pollingLiveData = false;
+  bool _pollingIncomingCalls = false;
   late bool _isConnected;
   String? _unreadMessagesError;
-  String? _notificationsError;
   Uint8List? _selectedMedia;
   Stream<List<int>>? _selectedMediaStream;
   int? _selectedMediaSize;
@@ -155,12 +156,18 @@ class _HomeScreenState extends State<HomeScreen> {
         const Duration(seconds: 10),
         (_) => unawaited(_pollLiveData()),
       );
+      _incomingCallPollTimer = Timer.periodic(
+        const Duration(milliseconds: 1500),
+        (_) => unawaited(_pollIncomingCalls()),
+      );
+      unawaited(_pollIncomingCalls());
     }
   }
 
   @override
   void dispose() {
     _liveRefreshTimer?.cancel();
+    _incomingCallPollTimer?.cancel();
     _eventSubscription.cancel();
     _postController.dispose();
     _headlineController.dispose();
@@ -350,9 +357,11 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _loadNotifications() async {
     final request = ++_notificationsRequest;
     try {
-      final response = await widget.api.getNotifications();
-      final notifications = response['notifications'];
-      if (notifications is! List || response['unread_count'] is! int) {
+      final timedResponse = await widget.api
+          .getNotifications()
+          .timeout(const Duration(seconds: 5));
+      final notifications = timedResponse['notifications'];
+      if (notifications is! List || timedResponse['unread_count'] is! int) {
         throw const ApiException(
           'The server returned an invalid notifications list.',
         );
@@ -366,16 +375,11 @@ class _HomeScreenState extends State<HomeScreen> {
               _isFeedNotification,
             ),
           );
-        _unreadNotifications = response['unread_count'] as int;
-        _notificationsError = null;
+        _unreadNotifications = timedResponse['unread_count'] as int;
       });
     } catch (error) {
       if (!mounted || request != _notificationsRequest) return;
-      setState(
-        () => _notificationsError = error is ApiException
-            ? error.message
-            : '$error',
-      );
+      debugPrint('Background notification refresh failed: $error');
     }
   }
 
@@ -386,12 +390,7 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() => _unreadNotifications = 0);
       unawaited(_loadNotifications());
     } catch (error) {
-      if (!mounted) return;
-      setState(
-        () => _notificationsError = error is ApiException
-            ? error.message
-            : '$error',
-      );
+      debugPrint('Could not mark notifications as read: $error');
     }
   }
 
@@ -474,7 +473,7 @@ class _HomeScreenState extends State<HomeScreen> {
         widget.api.getFriends(),
         widget.api.getFriendRequests(),
         widget.api.getConnectionSuggestions(),
-      ]);
+      ]).timeout(const Duration(seconds: 5));
       if (!mounted) return;
       setState(() {
         _friends = result[0];
@@ -485,7 +484,10 @@ class _HomeScreenState extends State<HomeScreen> {
       });
     } catch (error) {
       if (!mounted) return;
-      if (background) {
+      if (background ||
+          _friends.isNotEmpty ||
+          _friendRequests.isNotEmpty ||
+          _suggestedPeople.isNotEmpty) {
         debugPrint('Background connection refresh failed: $error');
         return;
       }
@@ -594,10 +596,13 @@ class _HomeScreenState extends State<HomeScreen> {
     final candidates = <Map<String, dynamic>>[];
     _incomingCallCandidates[callId] = candidates;
     final friend = _friends.cast<Map<String, dynamic>?>().firstWhere(
-      (item) => item?['id'] == otherUserId,
+      (item) => int.tryParse('${item?['id']}') == otherUserId,
       orElse: () => null,
     );
-    final name = friend?['full_name']?.toString() ?? 'Deng Link friend';
+    final name =
+        friend?['full_name']?.toString() ??
+        event['full_name']?.toString() ??
+        'Deng Link friend';
     final isVideo = event['call_type'] == 'video';
     if (!mounted) return;
     try {
@@ -625,6 +630,27 @@ class _HomeScreenState extends State<HomeScreen> {
     } finally {
       _pendingIncomingCallDialog = null;
       _incomingCallCandidates.remove(callId);
+    }
+  }
+
+  Future<void> _pollIncomingCalls() async {
+    if (_pollingIncomingCalls ||
+        !mounted ||
+        !widget.api.isAuthenticated) {
+      return;
+    }
+    _pollingIncomingCalls = true;
+    try {
+      final calls = await widget.api.getIncomingCalls().timeout(
+        const Duration(seconds: 5),
+      );
+      for (final call in calls) {
+        unawaited(_handleIncomingCall(call));
+      }
+    } on Object {
+      // Socket delivery remains active; the next poll retries silently.
+    } finally {
+      _pollingIncomingCalls = false;
     }
   }
 
@@ -660,7 +686,7 @@ class _HomeScreenState extends State<HomeScreen> {
         widget.api.getPosts(postType: 'story'),
         widget.api.getClips(),
         widget.api.getPosts(postType: 'event'),
-      ]);
+      ]).timeout(const Duration(seconds: 5));
       if (!mounted) return;
       setState(() {
         _posts =
@@ -681,8 +707,13 @@ class _HomeScreenState extends State<HomeScreen> {
       });
     } catch (error) {
       if (!mounted) return;
-      if (background) {
-        debugPrint('Background feed refresh failed: $error');
+      if (background ||
+          _posts.isNotEmpty ||
+          _stories.isNotEmpty ||
+          _reels.isNotEmpty) {
+        debugPrint(
+          'Background feed refresh failed; retaining cached content: $error',
+        );
         return;
       }
       setState(() {
@@ -2879,12 +2910,6 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildNotifications() {
-    if (_notificationsError != null && _notifications.isEmpty) {
-      return _FeedError(
-        message: _notificationsError!,
-        onRetry: _loadNotifications,
-      );
-    }
     if (_notifications.isEmpty) {
       return const _EmptyTab(
         icon: Icons.notifications_none,

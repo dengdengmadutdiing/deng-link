@@ -73,6 +73,8 @@ class _RefreshingHttpClient extends http.BaseClient {
 }
 
 class ApiService {
+  static const int updateDownloadStatusSuccessful = 8;
+  static const int updateDownloadStatusFailed = 16;
   static const _authTokenPreferenceKey = 'deng_link_auth_token_v1';
   static const _userProfilePreferenceKey = 'deng_link_user_profile_v1';
   static const _installedBuildVersionPreferenceKey =
@@ -130,11 +132,9 @@ class ApiService {
   StreamSubscription<dynamic>? _socketSubscription;
   Timer? _reconnectTimer;
   Timer? _heartbeatTimer;
-  Timer? _incomingCallPollingTimer;
   String? _socketUserId;
   int _reconnectAttempts = 0;
   bool _shouldReconnect = false;
-  bool _pollingIncomingCalls = false;
   Future<void>? _conversationPrefetchRequest;
   Future<String?>? _tokenRefreshRequest;
   final Set<String> _deliveredIncomingCallIds = {};
@@ -246,8 +246,6 @@ class ApiService {
   void _clearSessionMemory() {
     _shouldReconnect = false;
     _socketUserId = null;
-    _incomingCallPollingTimer?.cancel();
-    _incomingCallPollingTimer = null;
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
     _deliveredIncomingCallIds.clear();
@@ -522,7 +520,7 @@ class ApiService {
     return profile;
   }
 
-  Future<void> downloadAndInstallUpdate(String apkUrl) async {
+  Future<int> downloadAndInstallUpdate(String apkUrl) async {
     final uri = Uri.tryParse(apkUrl);
     if (uri == null ||
         uri.scheme != 'https' ||
@@ -536,11 +534,40 @@ class ApiService {
       );
     }
     try {
-      await _updaterChannel.invokeMethod<void>('downloadAndInstall', {
-        'url': uri.toString(),
-      });
+      final downloadId = await _updaterChannel.invokeMethod<int>(
+        'downloadAndInstall',
+        {'url': uri.toString()},
+      );
+      if (downloadId == null) {
+        throw const ApiException('The APK update download did not start.');
+      }
+      return downloadId;
     } on PlatformException catch (error) {
       throw ApiException(error.message ?? 'Could not start the app update.');
+    } on MissingPluginException {
+      throw const ApiException('The in-app updater is unavailable.');
+    }
+  }
+
+  Future<Map<String, int>> getUpdateDownloadProgress(int downloadId) async {
+    try {
+      final response = await _updaterChannel.invokeMapMethod<String, dynamic>(
+        'getDownloadProgress',
+        {'downloadId': downloadId},
+      );
+      final status = response?['status'];
+      final downloaded = response?['bytesDownloaded'];
+      final total = response?['totalBytes'];
+      if (status is! int || downloaded is! int || total is! int) {
+        throw const ApiException('The APK update progress is unavailable.');
+      }
+      return {
+        'status': status,
+        'bytesDownloaded': downloaded,
+        'totalBytes': total,
+      };
+    } on PlatformException catch (error) {
+      throw ApiException(error.message ?? 'Could not read update progress.');
     } on MissingPluginException {
       throw const ApiException('The in-app updater is unavailable.');
     }
@@ -1584,9 +1611,8 @@ class ApiService {
     final streamedResponse = await _sendMultipart(
       request,
       onProgress: hasMedia && onUploadProgress != null
-          ? (progress) => onUploadProgress(
-              0.05 + progress.clamp(0, 1).toDouble() * 0.87,
-            )
+          ? (progress) =>
+                onUploadProgress(0.05 + progress.clamp(0, 1).toDouble() * 0.87)
           : null,
       timeout: timeout,
     );
@@ -2733,6 +2759,15 @@ class ApiService {
     );
   }
 
+  Future<Map<String, dynamic>> acceptCall(String callId) async {
+    return _mapFromResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/calls/$callId/accept'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
   Future<Map<String, dynamic>> respondToCall(
     String callId, {
     required String action,
@@ -3378,7 +3413,6 @@ class ApiService {
     await _closeWebSocket();
     _socketUserId = '$userId';
     _shouldReconnect = true;
-    _startIncomingCallPolling();
     try {
       await _openWebSocket();
     } catch (_) {
@@ -3390,8 +3424,6 @@ class ApiService {
   Future<void> disconnectWebSocket() async {
     _shouldReconnect = false;
     _socketUserId = null;
-    _incomingCallPollingTimer?.cancel();
-    _incomingCallPollingTimer = null;
     await _closeWebSocket();
   }
 
@@ -3441,15 +3473,6 @@ class ApiService {
     _events.add({'type': 'connection', 'connected': true});
   }
 
-  void _startIncomingCallPolling() {
-    _incomingCallPollingTimer?.cancel();
-    _incomingCallPollingTimer = Timer.periodic(
-      const Duration(seconds: 2),
-      (_) => unawaited(_pollIncomingCalls()),
-    );
-    unawaited(_pollIncomingCalls());
-  }
-
   bool _queueIncomingCall(Map<String, dynamic> call) {
     final callId = call['call_id']?.toString();
     final senderId = int.tryParse('${call['sender_id']}');
@@ -3468,21 +3491,6 @@ class ApiService {
     _pendingIncomingCallEvents.add(event);
     _events.add(event);
     return true;
-  }
-
-  Future<void> _pollIncomingCalls() async {
-    if (!_shouldReconnect || _token == null || _pollingIncomingCalls) return;
-    _pollingIncomingCalls = true;
-    try {
-      final calls = await getIncomingCalls();
-      for (final call in calls) {
-        _queueIncomingCall(call);
-      }
-    } on Object catch (error) {
-      debugPrint('Incoming call refresh failed: $error');
-    } finally {
-      _pollingIncomingCalls = false;
-    }
   }
 
   void _markWebSocketDisconnected(WebSocketChannel channel) {
@@ -3522,8 +3530,7 @@ class ApiService {
       final decoded = jsonDecode(event as String);
       if (decoded is Map<String, dynamic>) {
         if (decoded['type'] == 'pong') return;
-        if (decoded['type'] == 'call_signal' &&
-            decoded['action'] == 'offer') {
+        if (decoded['type'] == 'call_signal' && decoded['action'] == 'offer') {
           _queueIncomingCall(decoded);
           return;
         }
@@ -3596,8 +3603,6 @@ class ApiService {
   Future<void> dispose() async {
     _shouldReconnect = false;
     _socketUserId = null;
-    _incomingCallPollingTimer?.cancel();
-    _incomingCallPollingTimer = null;
     await _closeWebSocket();
     await _events.close();
     _client.close();

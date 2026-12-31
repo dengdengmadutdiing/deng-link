@@ -20,6 +20,38 @@ class MainActivity : FlutterFragmentActivity() {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, updaterChannel)
             .setMethodCallHandler { call, result ->
+                if (call.method == "getDownloadProgress") {
+                    val downloadId = call.argument<Number>("downloadId")?.toLong()
+                    if (downloadId == null) {
+                        result.error("invalid_download_id", "A download ID is required.", null)
+                        return@setMethodCallHandler
+                    }
+                    val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                    manager.query(DownloadManager.Query().setFilterById(downloadId)).use { cursor ->
+                        if (!cursor.moveToFirst()) {
+                            result.error("download_not_found", "The update download was not found.", null)
+                            return@setMethodCallHandler
+                        }
+                        result.success(
+                            mapOf(
+                                "status" to cursor.getInt(
+                                    cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS),
+                                ),
+                                "bytesDownloaded" to cursor.getLong(
+                                    cursor.getColumnIndexOrThrow(
+                                        DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR,
+                                    ),
+                                ),
+                                "totalBytes" to cursor.getLong(
+                                    cursor.getColumnIndexOrThrow(
+                                        DownloadManager.COLUMN_TOTAL_SIZE_BYTES,
+                                    ),
+                                ),
+                            ),
+                        )
+                    }
+                    return@setMethodCallHandler
+                }
                 if (call.method != "downloadAndInstall") {
                     result.notImplemented()
                     return@setMethodCallHandler

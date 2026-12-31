@@ -64,6 +64,7 @@ class _CallScreenState extends State<CallScreen> {
   bool _localRendererInitialized = false;
   bool _remoteRendererInitialized = false;
   bool _remoteDescriptionSet = false;
+  bool _processingOffer = false;
   bool _connected = false;
   bool _accepted = false;
   bool _preparing = false;
@@ -205,9 +206,6 @@ class _CallScreenState extends State<CallScreen> {
 
       final initialSignal = widget.initialSignal;
       if (widget.isIncoming) {
-        if (initialSignal == null) {
-          throw const ApiException('The incoming call offer was lost.');
-        }
         for (final candidate
             in widget.initialCandidates
                 .map(_candidateFromSignal)
@@ -216,7 +214,12 @@ class _CallScreenState extends State<CallScreen> {
             _pendingCandidates.add(candidate);
           }
         }
-        await _acceptOffer(initialSignal);
+        final offer = initialSignal?['sdp'] is String
+            ? initialSignal
+            : await _waitForIncomingOffer();
+        if (offer != null && !_remoteDescriptionSet && !_ended) {
+          await _acceptOffer(offer);
+        }
       } else {
         await _createOffer();
       }
@@ -274,6 +277,12 @@ class _CallScreenState extends State<CallScreen> {
 
   Future<void> _acceptIncomingCall() async {
     if (!widget.isIncoming || _accepted || _ended || _preparing) return;
+    unawaited(
+      widget.api.acceptCall(widget.callId).catchError((Object error) {
+        debugPrint('Could not register call acceptance: $error');
+        return <String, dynamic>{};
+      }),
+    );
     setState(() => _accepted = true);
     unawaited(_updateCallTone());
     await _prepareCall();
@@ -294,16 +303,21 @@ class _CallScreenState extends State<CallScreen> {
           }
           break;
         case 'answered':
+        case 'accepted':
           if (_callStatus != status) {
             setState(() => _callStatus = status);
             unawaited(_updateCallTone());
           }
           break;
+        case 'declined':
         case 'cancelled':
           await _finishWithStatus('Call Declined');
           break;
         case 'no_answer':
           await _finishWithStatus('Call Not Answered');
+          break;
+        case 'ended':
+          await _finishWithStatus('Call ended');
           break;
       }
     } on Object catch (error) {
@@ -322,7 +336,7 @@ class _CallScreenState extends State<CallScreen> {
         _ended = true;
         _terminalStatus = message;
         _callStatus = switch (message) {
-          'Call Declined' => 'cancelled',
+          'Call Declined' => 'declined',
           'Call Not Answered' => 'no_answer',
           _ => 'ended',
         };
@@ -335,22 +349,73 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   Future<void> _acceptOffer(Map<String, dynamic> signal) async {
+    if (_processingOffer || _remoteDescriptionSet || _ended) return;
     final offerSdp = signal['sdp'];
     if (offerSdp is! String || offerSdp.isEmpty) {
       throw const ApiException('The incoming call did not include media data.');
     }
-    await _peerConnection!.setRemoteDescription(
-      RTCSessionDescription(offerSdp, 'offer'),
-    );
-    _remoteDescriptionSet = true;
-    await _applyPendingCandidates();
-    final answer = await _peerConnection!.createAnswer();
-    await _peerConnection!.setLocalDescription(answer);
-    final answerSdp = answer.sdp;
-    if (answerSdp == null || answerSdp.isEmpty) {
-      throw const ApiException('The call answer did not include media data.');
+    _processingOffer = true;
+    try {
+      await _peerConnection!.setRemoteDescription(
+        RTCSessionDescription(offerSdp, 'offer'),
+      );
+      _remoteDescriptionSet = true;
+      await _applyPendingCandidates();
+      final answer = await _peerConnection!.createAnswer();
+      await _peerConnection!.setLocalDescription(answer);
+      final answerSdp = answer.sdp;
+      if (answerSdp == null || answerSdp.isEmpty) {
+        throw const ApiException('The call answer did not include media data.');
+      }
+      await widget.api.answerCall(widget.callId, answerSdp);
+    } finally {
+      _processingOffer = false;
     }
-    await widget.api.answerCall(widget.callId, answerSdp);
+  }
+
+  Future<Map<String, dynamic>?> _waitForIncomingOffer() async {
+    final deadline = DateTime.now().add(const Duration(seconds: 15));
+    var afterSignalId = 0;
+    while (DateTime.now().isBefore(deadline) && mounted && !_ended) {
+      if (_remoteDescriptionSet) return null;
+      final deferredOfferIndex = _deferredSignals.indexWhere(
+        (signal) =>
+            signal['action'] == 'offer' &&
+            signal['sdp'] is String &&
+            (signal['sdp'] as String).isNotEmpty,
+      );
+      if (deferredOfferIndex >= 0) {
+        return _deferredSignals.removeAt(deferredOfferIndex);
+      }
+      try {
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) break;
+        final signals = await widget.api
+            .getCallSignals(widget.callId, afterId: afterSignalId)
+            .timeout(remaining);
+        for (final signal in signals) {
+          final signalId = int.tryParse('${signal['signal_id']}');
+          if (signalId != null && signalId > afterSignalId) {
+            afterSignalId = signalId;
+          }
+          if (signal['action'] == 'offer' &&
+              signal['sdp'] is String &&
+              (signal['sdp'] as String).isNotEmpty) {
+            return signal;
+          }
+          await _handleSignal(signal);
+        }
+      } on TimeoutException {
+        break;
+      }
+      if (!_remoteDescriptionSet && !_ended) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      }
+    }
+    if (_remoteDescriptionSet || _ended) return null;
+    throw const ApiException(
+      'The caller has not sent the call offer yet. Please try again.',
+    );
   }
 
   Future<void> _handleSignal(Map<String, dynamic> event) async {
@@ -396,6 +461,12 @@ class _CallScreenState extends State<CallScreen> {
         }
         return;
       }
+      if (event['action'] == 'offer') {
+        if (widget.isIncoming && _accepted && connection != null) {
+          await _acceptOffer(event);
+        }
+        return;
+      }
       if (connection == null) return;
       if (event['action'] == 'answer') {
         final sdp = event['sdp'];
@@ -433,8 +504,8 @@ class _CallScreenState extends State<CallScreen> {
 
   void _handleEvent(Map<String, dynamic> event) {
     if (event['type'] != 'call_signal' ||
-        event['call_id'] != widget.callId ||
-        event['sender_id'] != widget.otherUserId) {
+        event['call_id']?.toString() != widget.callId ||
+        int.tryParse('${event['sender_id']}') != widget.otherUserId) {
       return;
     }
     unawaited(_handleSignal(event));

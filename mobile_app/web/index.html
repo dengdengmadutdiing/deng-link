@@ -81,9 +81,12 @@
 
       const reloadGuardKey = 'deng-link-service-worker-reload-pending';
       let reloadPending = false;
+      let reloadGuardAvailable = true;
       try {
         reloadPending = sessionStorage.getItem(reloadGuardKey) === 'true';
-      } catch (_) {}
+      } catch (_) {
+        reloadGuardAvailable = false;
+      }
 
       const clearReloadGuard = () => {
         window.setTimeout(() => {
@@ -116,11 +119,14 @@
       };
 
       navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (reloadPending) return;
-        reloadPending = true;
+        if (reloadPending || !reloadGuardAvailable) return;
         try {
           sessionStorage.setItem(reloadGuardKey, 'true');
-        } catch (_) {}
+        } catch (_) {
+          reloadGuardAvailable = false;
+          return;
+        }
+        reloadPending = true;
         window.location.reload();
       });
 

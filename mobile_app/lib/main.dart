@@ -45,8 +45,6 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   Map<String, dynamic>? _profile;
   ThemeMode _themeMode = ThemeMode.light;
   String? _connectionError;
-  Map<String, String>? _availableUpdate;
-  bool _updateBannerShown = false;
   bool _isApplyingUpdate = false;
   String _language = 'English';
   bool _isRestoringSession = true;
@@ -241,73 +239,37 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   Future<void> _checkAppVersion() async {
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     try {
-      final appInfo = await _api.getAppVersion();
+      final appInfo = await _api
+          .getAppVersion()
+          .timeout(const Duration(seconds: 5));
+      if (!mounted) return;
       if (!await _api.isUpdateAvailable(appInfo, currentAppVersion)) {
         return;
       }
-      _availableUpdate = appInfo;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _showUpdateBanner();
-      });
-      WidgetsBinding.instance.scheduleFrame();
+      await _applyAvailableUpdate(appInfo);
     } catch (error) {
       debugPrint('Deng Link update check is unavailable: $error');
     }
   }
 
-  void _showUpdateBanner() {
-    final appInfo = _availableUpdate;
-    final context = _navigatorKey.currentContext;
-    final messenger = _messengerKey.currentState;
-    if (!mounted ||
-        _updateBannerShown ||
-        appInfo == null ||
-        context == null ||
-        messenger == null) {
-      return;
-    }
-    _updateBannerShown = true;
-    final colors = Theme.of(context).colorScheme;
-    messenger.showMaterialBanner(
-      MaterialBanner(
-        leading: Icon(Icons.system_update_alt, color: colors.primary),
-        content: const Text('New update ready — Tap to apply'),
-        backgroundColor: colors.surface,
-        elevation: 2,
-        actions: [
-          TextButton(
-            onPressed: () => messenger.hideCurrentMaterialBanner(),
-            child: const Text('Later'),
-          ),
-          FilledButton(
-            onPressed: _isApplyingUpdate
-                ? null
-                : () => unawaited(_applyAvailableUpdate(appInfo)),
-            child: const Text('Apply'),
-          ),
-        ],
-      ),
-    );
-  }
-
   Future<void> _applyAvailableUpdate(Map<String, String> appInfo) async {
-    if (_isApplyingUpdate) return;
+    if (!mounted || _isApplyingUpdate) return;
     setState(() => _isApplyingUpdate = true);
-    _messengerKey.currentState?.hideCurrentMaterialBanner();
     try {
-      await _api.downloadAndInstallUpdate(appInfo['apk_url']!);
-      await _api.recordInstalledRelease(appInfo);
-      _messengerKey.currentState?.showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Update download started. Follow Android’s installer prompt.',
-          ),
-        ),
+      final downloadId = await _api.downloadAndInstallUpdate(
+        appInfo['apk_url']!,
       );
+      while (mounted) {
+        final progress = await _api.getUpdateDownloadProgress(downloadId);
+        final status = progress['status']!;
+        if (status == ApiService.updateDownloadStatusFailed) {
+          throw const ApiException('The APK update download failed.');
+        }
+        if (status == ApiService.updateDownloadStatusSuccessful) return;
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
     } catch (error) {
-      _messengerKey.currentState?.showSnackBar(
-        SnackBar(content: Text('$error')),
-      );
+      debugPrint('Deng Link automatic update failed: $error');
     } finally {
       if (mounted) setState(() => _isApplyingUpdate = false);
     }
