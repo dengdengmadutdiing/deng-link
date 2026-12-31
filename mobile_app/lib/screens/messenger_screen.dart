@@ -31,10 +31,13 @@ enum _ChatAttachmentSource {
   document,
 }
 
+String _safeErrorMessage(Object error) {
+  if (error is ApiException) return error.message;
+  return 'Something went wrong. Please try again.';
+}
+
 class _ChatPrivacyProtection {
-  static const MethodChannel _channel = MethodChannel(
-    'deng_link/chat_privacy',
-  );
+  static const MethodChannel _channel = MethodChannel('deng_link/chat_privacy');
   static int _activeScreens = 0;
   static Future<void> _pendingTransition = Future<void>.value();
 
@@ -64,18 +67,17 @@ class _ChatPrivacyProtection {
   static Future<void> _setEnabled(bool enabled) async {
     try {
       if (enabled) {
-      } else {
-      }
-    } on Object catch (error) {
+      } else {}
+    } on Object {
       debugPrint('Could not update ScreenProtector for Link Chat: $error');
     }
     try {
       await _channel.invokeMethod<void>(enabled ? 'enable' : 'disable');
-    } on PlatformException catch (error) {
+    } on PlatformException catch (_) {
       debugPrint('Could not update Link Chat screenshot protection: $error');
-    } on MissingPluginException catch (error) {
+    } on MissingPluginException catch (_) {
       debugPrint('Link Chat screenshot protection is unavailable: $error');
-    } on Object catch (error) {
+    } on Object {
       debugPrint('Could not update Link Chat screenshot protection: $error');
     }
   }
@@ -188,9 +190,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
       if (!_hasLoadedConversations) await _loadCachedConversations();
       if (!mounted) return;
       try {
-        final conversations = await widget.api
-            .getConversations()
-            .timeout(const Duration(seconds: 5));
+        final conversations = await widget.api.getConversations().timeout(
+          const Duration(seconds: 25),
+        );
         if (!mounted) return;
         setState(() {
           _conversations = conversations;
@@ -198,8 +200,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
         });
       } on TimeoutException {
         debugPrint('Conversation refresh timed out; keeping cached messages.');
-      } on Object catch (error) {
-        debugPrint('Conversation refresh failed; keeping cached messages: $error');
+      } on Object {
+        debugPrint(
+          'Conversation refresh failed; keeping cached messages: $error',
+        );
       }
     } finally {
       _refreshingConversations = false;
@@ -214,7 +218,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
         if (_conversations.isEmpty) _conversations = conversations;
       });
       _hasLoadedConversations = true;
-    } on Object catch (error) {
+    } on Object {
       debugPrint('Could not load cached conversations: $error');
       _hasLoadedConversations = true;
     }
@@ -226,10 +230,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
     required String label,
   }) async {
     try {
-      return await request.timeout(const Duration(seconds: 5));
+      return await request.timeout(const Duration(seconds: 25));
     } on TimeoutException {
       debugPrint('$label refresh timed out; keeping cached data.');
-    } on Object catch (error) {
+    } on Object {
       debugPrint('$label refresh failed; keeping cached data: $error');
     }
     return fallback;
@@ -248,10 +252,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
       if (id == null) continue;
       merged.putIfAbsent(
         '$id',
-        () => {
-          ...friend,
-          'is_online': friend['is_online'] == true,
-        },
+        () => {...friend, 'is_online': friend['is_online'] == true},
       );
     }
     return merged.values.toList();
@@ -485,7 +486,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-              'No connections yet. Your online connections will appear here.',
+                'No connections yet. Your online connections will appear here.',
                 textAlign: TextAlign.center,
               ),
             ],
@@ -626,7 +627,9 @@ class _ChatScreenState extends State<ChatScreen> {
   Timer? _typingTimer;
   Timer? _remoteTypingTimer;
   Timer? _readReceiptRetryTimer;
+  Timer? _messageRefreshTimer;
   int _readReceiptRetryAttempt = 0;
+  bool _refreshingMessages = false;
   String? _error;
   String? _loadError;
 
@@ -656,6 +659,9 @@ class _ChatScreenState extends State<ChatScreen> {
       _scrollToLatest(animate: false);
     });
     unawaited(_prepareConversation());
+    _messageRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (!_isLocked) unawaited(_loadMessages(background: true));
+    });
   }
 
   @override
@@ -666,6 +672,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _typingTimer?.cancel();
     _remoteTypingTimer?.cancel();
     _readReceiptRetryTimer?.cancel();
+    _messageRefreshTimer?.cancel();
     if (_sentTypingState) unawaited(_sendTypingState(false));
     _messageScrollController.dispose();
     _recordingSubscription?.cancel();
@@ -680,7 +687,7 @@ class _ChatScreenState extends State<ChatScreen> {
       if (_recording) await _recorder.stop();
       await _recordingSubscription?.cancel();
       await _recorder.dispose();
-    } on Object catch (error) {
+    } on Object {
       debugPrint('Could not fully release the voice-note recorder: $error');
     }
   }
@@ -699,7 +706,7 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final response = await widget.api
           .getChatSettings(_friendId)
-          .timeout(const Duration(seconds: 5));
+          .timeout(const Duration(seconds: 25));
       final settings = response['settings'] as Map<String, dynamic>;
       var isUnlocked = response['has_chat_lock'] != true;
       if (!isUnlocked && mounted) {
@@ -717,7 +724,7 @@ class _ChatScreenState extends State<ChatScreen> {
               stickyAuth: true,
             ),
           );
-        } on Object catch (error) {
+        } on Object {
           debugPrint('Biometric Link Chat unlock failed: $error');
         }
       }
@@ -738,14 +745,14 @@ class _ChatScreenState extends State<ChatScreen> {
       });
       if (!isUnlocked) return;
       await _loadMessages();
-    } catch (error) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
         _loading = false;
         _loadError = _messages.isEmpty
             ? error is ApiException
                   ? error.message
-                  : '$error'
+                  : 'Could not load chat settings. Check your connection and try again.'
             : null;
       });
     }
@@ -780,18 +787,24 @@ class _ChatScreenState extends State<ChatScreen> {
     ).whenComplete(controller.dispose);
   }
 
-  Future<void> _loadMessages() async {
-    if (!mounted) return;
-    setState(() {
-      _loading = _messages.isEmpty;
-      _loadError = null;
-      _error = null;
-    });
+  Future<void> _loadMessages({bool background = false}) async {
+    if (!mounted || _refreshingMessages) return;
+    _refreshingMessages = true;
+    if (!background) {
+      setState(() {
+        _loading = _messages.isEmpty;
+        _loadError = null;
+        _error = null;
+      });
+    }
     try {
       final messages = await widget.api
           .getMessages(_friendId)
-          .timeout(const Duration(seconds: 5));
+          .timeout(const Duration(seconds: 25));
       if (!mounted) return;
+      final wasNearLatest =
+          !_messageScrollController.hasClients ||
+          _messageScrollController.position.extentAfter < 80;
       setState(() {
         _messages
           ..clear()
@@ -800,16 +813,27 @@ class _ChatScreenState extends State<ChatScreen> {
         _loading = false;
         _loadError = null;
       });
-      _scrollToLatest(animate: false);
+      if (!background || wasNearLatest) _scrollToLatest(animate: false);
       _scheduleExpiry();
-      await _markCurrentChatRead();
-    } catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _loadError = error is ApiException ? error.message : '$error';
-      });
-      if (_messages.isNotEmpty) _scrollToLatest(animate: false);
+      if (!background) await _markCurrentChatRead();
+    } catch (_) {
+      if (background) {
+        debugPrint(
+          'Background chat refresh failed; retaining cached messages.',
+        );
+      } else if (mounted) {
+        setState(() {
+          _loading = false;
+          _loadError = _messages.isEmpty
+              ? error is ApiException
+                    ? error.message
+                    : 'Could not load messages. Check your connection and try again.'
+              : null;
+        });
+        if (_messages.isNotEmpty) _scrollToLatest(animate: false);
+      }
+    } finally {
+      _refreshingMessages = false;
     }
   }
 
@@ -910,7 +934,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _readReceiptRetryAttempt = 0;
       _readReceiptRetryTimer?.cancel();
       _readReceiptRetryTimer = null;
-    } catch (error) {
+    } catch (_) {
       debugPrint('Could not update Link Chat read status: $error');
       if (!mounted ||
           _readReceiptRetryTimer != null ||
@@ -978,13 +1002,13 @@ class _ChatScreenState extends State<ChatScreen> {
             'deng_link_${message['id'] ?? DateTime.now().millisecondsSinceEpoch}',
         album: 'Deng Link Chats',
       );
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
               'Could not save the received photo: '
-              '${error is ApiException ? error.message : error}',
+              '${_safeErrorMessage(error)}',
             ),
           ),
         );
@@ -1017,7 +1041,7 @@ class _ChatScreenState extends State<ChatScreen> {
         'to_user_id': _friendId,
         'is_typing': isTyping,
       });
-    } on ApiException catch (error) {
+    } on ApiException catch (_) {
       _sentTypingState = false;
       debugPrint('Could not send Link Chat typing status: $error');
     }
@@ -1127,11 +1151,9 @@ class _ChatScreenState extends State<ChatScreen> {
               result['unsent_after_window'] == true,
         );
       }
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     }
   }
@@ -1221,11 +1243,9 @@ class _ChatScreenState extends State<ChatScreen> {
         'pinned_message_ids': pinnedIds,
       });
       _applyChatSettings(settings);
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     }
   }
@@ -1273,11 +1293,9 @@ class _ChatScreenState extends State<ChatScreen> {
       final message = await widget.api.sendMessage(_friendId, content);
       _upsertMessage(message);
       _messageController.clear();
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     } finally {
       if (mounted) {
@@ -1404,11 +1422,9 @@ class _ChatScreenState extends State<ChatScreen> {
         mediaStream: mediaStream,
         bytes: mediaStream == null ? bytes : null,
       );
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     } finally {
       if (mounted) {
@@ -1468,11 +1484,9 @@ class _ChatScreenState extends State<ChatScreen> {
         choice.messageText,
       );
       _upsertMessage(message);
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     } finally {
       if (mounted) setState(() => _sending = false);
@@ -1501,7 +1515,9 @@ class _ChatScreenState extends State<ChatScreen> {
       _recordingSubscription = audioStream.listen(
         _recordedBytes!.add,
         onError: (Object error) {
-          if (mounted) setState(() => _error = 'Recording failed: $error');
+          if (mounted) {
+            setState(() => _error = 'Recording failed. Please try again.');
+          }
         },
       );
       if (mounted) {
@@ -1510,11 +1526,9 @@ class _ChatScreenState extends State<ChatScreen> {
           _error = null;
         });
       }
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     }
   }
@@ -1565,11 +1579,9 @@ class _ChatScreenState extends State<ChatScreen> {
         _wrapPcmAsWav(pcmBytes),
       );
       _upsertMessage(message);
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     } finally {
       if (mounted) setState(() => _sending = false);
@@ -1640,7 +1652,7 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
       );
       if (mounted) FocusManager.instance.primaryFocus?.unfocus();
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -1944,9 +1956,9 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
       });
       widget.onSettingsChanged(_settings);
       widget.onTimerChanged(_timerSeconds);
-    } catch (error) {
+    } catch (_) {
       if (!mounted) return;
-      setState(() => _error = error is ApiException ? error.message : '$error');
+      setState(() => _error = _safeErrorMessage(error));
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -1962,11 +1974,9 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
       if (!mounted) return;
       setState(() => _settings = settings);
       widget.onSettingsChanged(settings);
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -1995,11 +2005,9 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
       if (!mounted) return;
       setState(() => _timerSeconds = duration);
       widget.onTimerChanged(duration);
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -2092,11 +2100,9 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
       widget.onSettingsChanged(_settings);
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('Chat lock enabled.')));
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     } finally {
       passcode.dispose();
@@ -2126,11 +2132,9 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
       widget.onSettingsChanged(_settings);
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('Chat lock removed.')));
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -2146,11 +2150,9 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
             'No biometric unlock method is enrolled on this device.',
           );
         }
-      } catch (error) {
+      } catch (_) {
         if (mounted) {
-          setState(
-            () => _error = error is ApiException ? error.message : '$error',
-          );
+          setState(() => _error = _safeErrorMessage(error));
         }
         return;
       }
@@ -2172,11 +2174,9 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
     try {
       await widget.api.blockUser(_friendId);
       if (mounted) Navigator.of(context).pop(true);
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -2197,11 +2197,9 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
     try {
       await widget.api.deleteConversation(_friendId);
       if (mounted) Navigator.of(context).pop(true);
-    } catch (error) {
+    } catch (_) {
       if (mounted) {
-        setState(
-          () => _error = error is ApiException ? error.message : '$error',
-        );
+        setState(() => _error = _safeErrorMessage(error));
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -2790,10 +2788,10 @@ Future<void> _openChatMedia(BuildContext context, String url) async {
         const SnackBar(content: Text('Could not open this attachment.')),
       );
     }
-  } on Object catch (error) {
+  } on Object {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not open this attachment: $error')),
+        const SnackBar(content: Text('Could not open this attachment.')),
       );
     }
   }
@@ -3023,8 +3021,10 @@ class _VoiceNotePlayerState extends State<_VoiceNotePlayer> {
         }
         unawaited(_playAudio());
       }
-    } catch (error) {
-      if (mounted) setState(() => _error = '$error');
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = 'Could not load this voice note.');
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -3033,8 +3033,10 @@ class _VoiceNotePlayerState extends State<_VoiceNotePlayer> {
   Future<void> _playAudio() async {
     try {
       await _player.play();
-    } on Object catch (error) {
-      if (mounted) setState(() => _error = '$error');
+    } on Object {
+      if (mounted) {
+        setState(() => _error = 'Could not play this voice note.');
+      }
     }
   }
 

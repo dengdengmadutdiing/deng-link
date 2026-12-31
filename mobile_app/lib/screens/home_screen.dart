@@ -29,6 +29,11 @@ import '../utils/media_session.dart';
 
 import '../widgets/responsive_app_frame.dart';
 
+String _safeHomeError(Object error) {
+  if (error is ApiException) return error.message;
+  return 'Something went wrong. Please try again.';
+}
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
     required this.api,
@@ -157,7 +162,7 @@ class _HomeScreenState extends State<HomeScreen> {
         (_) => unawaited(_pollLiveData()),
       );
       _incomingCallPollTimer = Timer.periodic(
-        const Duration(milliseconds: 1500),
+        const Duration(seconds: 2),
         (_) => unawaited(_pollIncomingCalls()),
       );
       unawaited(_pollIncomingCalls());
@@ -349,7 +354,7 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(
         () => _unreadMessagesError = error is ApiException
             ? error.message
-            : '$error',
+            : 'Could not refresh messages. Check your connection and try again.',
       );
     }
   }
@@ -359,7 +364,7 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       final timedResponse = await widget.api
           .getNotifications()
-          .timeout(const Duration(seconds: 5));
+          .timeout(const Duration(seconds: 25));
       final notifications = timedResponse['notifications'];
       if (notifications is! List || timedResponse['unread_count'] is! int) {
         throw const ApiException(
@@ -473,7 +478,7 @@ class _HomeScreenState extends State<HomeScreen> {
         widget.api.getFriends(),
         widget.api.getFriendRequests(),
         widget.api.getConnectionSuggestions(),
-      ]).timeout(const Duration(seconds: 5));
+      ]).timeout(const Duration(seconds: 25));
       if (!mounted) return;
       setState(() {
         _friends = result[0];
@@ -493,7 +498,9 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       setState(() {
         _isLoadingFriends = false;
-        _friendsError = error is ApiException ? error.message : '$error';
+        _friendsError = error is ApiException
+            ? error.message
+            : 'Could not load connections. Check your connection and try again.';
       });
     }
   }
@@ -517,7 +524,9 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        _friendsError = error is ApiException ? error.message : '$error';
+        _friendsError = error is ApiException
+            ? error.message
+            : 'Could not search members. Check your connection and try again.';
         _isSearchingUsers = false;
       });
     }
@@ -642,7 +651,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _pollingIncomingCalls = true;
     try {
       final calls = await widget.api.getIncomingCalls().timeout(
-        const Duration(seconds: 5),
+        const Duration(seconds: 15),
       );
       for (final call in calls) {
         unawaited(_handleIncomingCall(call));
@@ -686,7 +695,7 @@ class _HomeScreenState extends State<HomeScreen> {
         widget.api.getPosts(postType: 'story'),
         widget.api.getClips(),
         widget.api.getPosts(postType: 'event'),
-      ]).timeout(const Duration(seconds: 5));
+      ]).timeout(const Duration(seconds: 25));
       if (!mounted) return;
       setState(() {
         _posts =
@@ -718,7 +727,9 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       setState(() {
         _isLoadingFeed = false;
-        _feedError = error is ApiException ? error.message : error.toString();
+        _feedError = error is ApiException
+            ? error.message
+            : 'Could not load the feed. Check your connection and try again.';
       });
     }
   }
@@ -1570,9 +1581,15 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _showMessage(String message) {
+    final visibleMessage =
+        RegExp(r'\b[A-Za-z][A-Za-z0-9_]*(?:Exception|Error)\b').hasMatch(
+          message,
+        )
+        ? 'Something went wrong. Please try again.'
+        : message;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+      ..showSnackBar(SnackBar(content: Text(visibleMessage)));
   }
 
   Future<void> _showSearch() async {
@@ -4804,7 +4821,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = error is ApiException ? error.message : '$error';
+        _error = _safeHomeError(error);
       });
     }
   }
@@ -4908,7 +4925,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
     } catch (error) {
       if (mounted) {
         setState(
-          () => _error = error is ApiException ? error.message : '$error',
+          () => _error = _safeHomeError(error),
         );
       }
     }
@@ -4941,7 +4958,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
     } catch (error) {
       if (mounted) {
         setState(
-          () => _error = error is ApiException ? error.message : '$error',
+          () => _error = _safeHomeError(error),
         );
       }
     }
@@ -4993,7 +5010,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
     } catch (error) {
       if (mounted) {
         setState(
-          () => _error = error is ApiException ? error.message : '$error',
+          () => _error = _safeHomeError(error),
         );
       }
     } finally {
@@ -5024,7 +5041,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
     } catch (error) {
       if (mounted) {
         setState(
-          () => _error = error is ApiException ? error.message : '$error',
+          () => _error = _safeHomeError(error),
         );
       }
     }
@@ -5052,7 +5069,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
     } catch (error) {
       if (mounted) {
         setState(
-          () => _error = error is ApiException ? error.message : '$error',
+          () => _error = _safeHomeError(error),
         );
       }
     }
@@ -5072,7 +5089,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
     } catch (error) {
       if (mounted) {
         setState(
-          () => _error = error is ApiException ? error.message : '$error',
+          () => _error = _safeHomeError(error),
         );
       }
     }
@@ -5540,7 +5557,9 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
       }
       await _playVisibleController(controller);
     } catch (error) {
-      if (mounted) setState(() => _videoError = '$error');
+      if (mounted) {
+        setState(() => _videoError = 'Unable to play this clip. Please retry.');
+      }
     }
   }
 
@@ -5611,7 +5630,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
       if (mounted) setState(() {});
     } catch (error) {
       if (mounted && identical(controller, _controller)) {
-        setState(() => _videoError = '$error');
+        setState(() => _videoError = 'Unable to load this clip. Please retry.');
       }
     }
   }
@@ -5630,7 +5649,9 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
       }
       if (mounted) setState(() {});
     } catch (error) {
-      if (mounted) setState(() => _videoError = '$error');
+      if (mounted) {
+        setState(() => _videoError = 'Unable to play this clip. Please retry.');
+      }
     }
   }
 
@@ -5643,7 +5664,9 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
       clearBrowserMediaSession();
       if (mounted) setState(() => _isMuted = muted);
     } catch (error) {
-      if (mounted) setState(() => _videoError = '$error');
+      if (mounted) {
+        setState(() => _videoError = 'Unable to update clip audio.');
+      }
     }
   }
 
@@ -6296,7 +6319,7 @@ class _AdminCenterScreenState extends State<_AdminCenterScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(error is ApiException ? error.message : '$error'),
+            content: Text(_safeHomeError(error)),
           ),
         );
       }
@@ -6471,7 +6494,7 @@ class _AdminUsersTabState extends State<_AdminUsersTab> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = error is ApiException ? error.message : '$error';
+        _error = _safeHomeError(error);
       });
     }
   }
@@ -6498,7 +6521,7 @@ class _AdminUsersTabState extends State<_AdminUsersTab> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(error is ApiException ? error.message : '$error'),
+            content: Text(_safeHomeError(error)),
           ),
         );
       }

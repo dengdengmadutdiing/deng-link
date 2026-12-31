@@ -227,7 +227,11 @@ class _CallScreenState extends State<CallScreen> {
     } catch (error) {
       await _releaseMedia();
       if (!_ended) {
-        _showError(error is ApiException ? error.message : '$error');
+        _showError(
+          error is ApiException
+              ? error.message
+              : 'Could not set up the call. Check your connection and permissions.',
+        );
       }
     } finally {
       _preparing = false;
@@ -480,7 +484,7 @@ class _CallScreenState extends State<CallScreen> {
         await _applyPendingCandidates();
       }
     } catch (error) {
-      _showError('Call setup failed: $error');
+      _showError('Call setup failed. Please check your connection and retry.');
     }
   }
 
@@ -718,7 +722,7 @@ class _CallScreenState extends State<CallScreen> {
           debugPrint('Could not end the call: $error');
           if (messenger?.mounted == true) {
             messenger!.showSnackBar(
-              SnackBar(content: Text('Could not end the call: $error')),
+              const SnackBar(content: Text('Could not end the call.')),
             );
           }
         }

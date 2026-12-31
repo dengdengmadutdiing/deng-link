@@ -2993,7 +2993,7 @@ async def start_call(
                     request.to_user_id,
                     request.call_type,
                     "ringing",
-                    45,
+                    60,
                 ),
             )
         connection.commit()
@@ -3026,10 +3026,9 @@ async def get_incoming_calls(
                 LEFT JOIN users u ON u.id = c.caller_id
                 WHERE c.recipient_id = %s
                   AND c.status = 'ringing'
-                  AND c.created_at >= NOW() - INTERVAL 45 SECOND
+                  AND c.created_at >= NOW() - INTERVAL 60 SECOND
                   AND c.expires_at > NOW()
                 ORDER BY c.created_at DESC
-                LIMIT 10
                 """,
                 (user_id,),
             )
@@ -3047,6 +3046,7 @@ async def get_incoming_calls(
                 )
                 offer = cursor.fetchone()
             call["sender_id"] = int(call.pop("caller_id"))
+            call["recipient_id"] = int(user_id)
             call["status"] = "ringing"
             call["created_at"] = _serialize_message_timestamp(call["created_at"])
             if offer is not None:
@@ -13357,7 +13357,7 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                                     (call_id, caller_id, recipient_id, call_type,
                                      status, expires_at)
                                 VALUES (%s, %s, %s, %s, 'ringing',
-                                        TIMESTAMPADD(SECOND, 45, NOW()))
+                                        TIMESTAMPADD(SECOND, 60, NOW()))
                                 """,
                                 (call_id, user_id, recipient_id, call_type),
                             )

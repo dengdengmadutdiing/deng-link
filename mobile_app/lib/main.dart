@@ -1,9 +1,12 @@
 import 'dart:async';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:visibility_detector/visibility_detector.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import 'app_version.dart';
 import 'services/api_service.dart';
@@ -25,7 +28,159 @@ void main() {
   } on Object catch (error) {
     debugPrint('Could not configure visibility detection: $error');
   }
-  runApp(const DengLinkApp());
+  runApp(
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+        ? const AndroidSiteApp()
+        : const DengLinkApp(),
+  );
+}
+
+class AndroidSiteApp extends StatefulWidget {
+  const AndroidSiteApp({super.key});
+
+  @override
+  State<AndroidSiteApp> createState() => _AndroidSiteAppState();
+}
+
+class _AndroidSiteAppState extends State<AndroidSiteApp> {
+  late final WebViewController _controller;
+  bool _ready = false;
+  bool _failed = false;
+  static const MethodChannel _webPermissionsChannel = MethodChannel(
+    'deng_link/webview_permissions',
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _controller = WebViewController();
+    unawaited(_configureAndLoad());
+  }
+
+  Future<void> _configureAndLoad() async {
+    try {
+      await _controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+      await _controller.setNavigationDelegate(
+        NavigationDelegate(
+          onPageFinished: (_) {
+            if (mounted) setState(() => _ready = true);
+          },
+        ),
+      );
+      final platformController = _controller.platform;
+      if (platformController is AndroidWebViewController) {
+        await platformController.setMediaPlaybackRequiresUserGesture(false);
+        await platformController.setOnShowFileSelector(_selectFiles);
+        await platformController.setOnPlatformPermissionRequest((request) {
+          if (request is AndroidWebViewPermissionRequest) {
+            unawaited(_handleWebPermissionRequest(request));
+          } else {
+            unawaited(request.deny());
+          }
+        });
+      }
+      await _controller.loadRequest(Uri.parse('https://pages.dev'));
+    } on Object {
+      if (mounted) setState(() => _failed = true);
+    }
+  }
+
+  Future<List<String>> _selectFiles(FileSelectorParams params) async {
+    final result = await FilePicker.platform.pickFiles(
+      allowMultiple: params.mode == FileSelectorMode.openMultiple,
+    );
+    return result?.files
+            .where((file) => file.path != null)
+            .map((file) => Uri.file(file.path!).toString())
+            .toList() ??
+        const [];
+  }
+
+  Future<void> _handleWebPermissionRequest(
+    AndroidWebViewPermissionRequest request,
+  ) async {
+    const mediaResources = {
+      'android.webkit.resource.AUDIO_CAPTURE',
+      'android.webkit.resource.VIDEO_CAPTURE',
+    };
+    final requestedResources = request.types.map((type) => type.name).toSet();
+    if (requestedResources.isEmpty ||
+        !mediaResources.containsAll(requestedResources)) {
+      await request.deny();
+      return;
+    }
+
+    try {
+      final granted =
+          await _webPermissionsChannel.invokeMethod<bool>(
+            'requestMediaPermissions',
+            {
+              'camera': requestedResources.contains(
+                'android.webkit.resource.VIDEO_CAPTURE',
+              ),
+              'microphone': requestedResources.contains(
+                'android.webkit.resource.AUDIO_CAPTURE',
+              ),
+            },
+          ) ??
+          false;
+      if (granted) {
+        await request.grant();
+      } else {
+        await request.deny();
+      }
+    } on Object catch (error) {
+      debugPrint('WebView media permission request failed: $error');
+      await request.deny();
+    }
+  }
+
+  @override
+  void dispose() {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: Scaffold(
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            WebViewWidget(controller: _controller),
+            if (!_ready && !_failed)
+              const Center(child: CircularProgressIndicator()),
+            if (_failed)
+              Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      'Could not load Deng Link. Check your connection and try again.',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton(
+                      onPressed: () {
+                        setState(() {
+                          _failed = false;
+                          _ready = false;
+                        });
+                        unawaited(_configureAndLoad());
+                      },
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class DengLinkApp extends StatefulWidget {
@@ -221,7 +376,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
         }
       }
     } catch (error) {
-      _sessionRestoreError = '$error';
+      _sessionRestoreError = error is ApiException ? error.message : 'Could not restore your session. Check your connection and try again.';
     } finally {
       if (mounted) setState(() => _isRestoringSession = false);
     }
@@ -239,9 +394,9 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   Future<void> _checkAppVersion() async {
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     try {
-      final appInfo = await _api
-          .getAppVersion()
-          .timeout(const Duration(seconds: 5));
+      final appInfo = await _api.getAppVersion().timeout(
+        const Duration(seconds: 25),
+      );
       if (!mounted) return;
       if (!await _api.isUpdateAvailable(appInfo, currentAppVersion)) {
         return;
@@ -310,7 +465,13 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
         }
       } catch (error) {
         _messengerKey.currentState?.showSnackBar(
-          SnackBar(content: Text('Could not load language preference: $error')),
+          SnackBar(
+            content: Text(
+              error is ApiException
+                  ? error.message
+                  : 'Could not load your language preference.',
+            ),
+          ),
         );
       }
     }
@@ -410,7 +571,13 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
       if (mounted) setState(() => _profile?.addAll(profile));
     } catch (error) {
       _messengerKey.currentState?.showSnackBar(
-        SnackBar(content: Text('Could not save appearance: $error')),
+        SnackBar(
+          content: Text(
+            error is ApiException
+                ? error.message
+                : 'Could not save your appearance settings.',
+          ),
+        ),
       );
     }
   }

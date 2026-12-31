@@ -2018,7 +2018,7 @@ class ApiService {
   Future<void> pingHealth() async {
     final response = await _client
         .get(Uri.parse('$baseUrl/health'))
-        .timeout(const Duration(seconds: 5));
+        .timeout(const Duration(seconds: 25));
     _decodeResponse(response);
   }
 
@@ -2790,7 +2790,7 @@ class ApiService {
       await _client.get(
         Uri.parse('$baseUrl/calls/incoming'),
         headers: _authorizedHeaders(),
-      ),
+      ).timeout(const Duration(seconds: 15)),
       'calls',
     );
   }

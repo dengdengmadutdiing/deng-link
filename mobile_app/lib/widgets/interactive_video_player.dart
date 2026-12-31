@@ -110,7 +110,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
       }
     } catch (error) {
       if (mounted && identical(controller, _controller)) {
-        setState(() => _error = 'Unable to load this video: $error');
+        setState(() => _error = 'Unable to load this video. Please try again.');
       }
     }
   }
@@ -178,7 +178,9 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
         clearBrowserMediaSession();
       }
     } catch (error) {
-      if (mounted) setState(() => _error = 'Unable to play this video: $error');
+      if (mounted) {
+        setState(() => _error = 'Unable to play this video. Please try again.');
+      }
     }
   }
 
@@ -189,7 +191,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
       clearBrowserMediaSession();
     } catch (error) {
       if (mounted) {
-        setState(() => _error = 'Unable to change video volume: $error');
+        setState(() => _error = 'Unable to change video volume.');
       }
     }
   }

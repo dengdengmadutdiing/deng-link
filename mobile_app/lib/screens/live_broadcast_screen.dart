@@ -535,7 +535,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
             replayBytes: replay,
             replayName: kIsWeb ? 'live_replay.webm' : 'live_replay.mp4',
           )
-          .timeout(const Duration(seconds: 5));
+          .timeout(const Duration(seconds: 25));
     } catch (error) {
       replayWarning ??=
           'The broadcast ended on this device, but the server could not be updated: $error';

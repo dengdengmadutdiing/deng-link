@@ -1,10 +1,12 @@
 package com.example.mobile_app
 
+import android.Manifest
 import android.app.DownloadManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.view.WindowManager
@@ -15,6 +17,10 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterFragmentActivity() {
     private val updaterChannel = "deng_link/apk_updater"
     private val chatPrivacyChannel = "deng_link/chat_privacy"
+    private val webPermissionsChannel = "deng_link/webview_permissions"
+    private val mediaPermissionRequestCode = 7412
+    private var pendingMediaPermissionResult: MethodChannel.Result? = null
+    private var pendingMediaPermissions: List<String> = emptyList()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -77,6 +83,66 @@ class MainActivity : FlutterFragmentActivity() {
                     else -> result.notImplemented()
                 }
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, webPermissionsChannel)
+            .setMethodCallHandler { call, result ->
+                if (call.method != "requestMediaPermissions") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                if (pendingMediaPermissionResult != null) {
+                    result.error(
+                        "permission_request_in_progress",
+                        "A media permission request is already in progress.",
+                        null,
+                    )
+                    return@setMethodCallHandler
+                }
+                val permissions = mutableListOf<String>()
+                if (call.argument<Boolean>("camera") == true) {
+                    permissions.add(Manifest.permission.CAMERA)
+                }
+                if (call.argument<Boolean>("microphone") == true) {
+                    permissions.add(Manifest.permission.RECORD_AUDIO)
+                }
+                if (permissions.isEmpty()) {
+                    result.error(
+                        "missing_media_permission",
+                        "A camera or microphone permission is required.",
+                        null,
+                    )
+                    return@setMethodCallHandler
+                }
+                val missingPermissions = permissions.filter {
+                    checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+                }
+                if (missingPermissions.isEmpty()) {
+                    result.success(true)
+                } else {
+                    pendingMediaPermissions = permissions
+                    pendingMediaPermissionResult = result
+                    requestPermissions(
+                        missingPermissions.toTypedArray(),
+                        mediaPermissionRequestCode,
+                    )
+                }
+            }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (requestCode == mediaPermissionRequestCode) {
+            val granted = pendingMediaPermissions.all {
+                checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+            }
+            pendingMediaPermissionResult?.success(granted)
+            pendingMediaPermissionResult = null
+            pendingMediaPermissions = emptyList()
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     private fun downloadAndInstall(url: String, result: MethodChannel.Result) {
