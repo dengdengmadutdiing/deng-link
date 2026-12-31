@@ -79,24 +79,68 @@
     (() => {
       if (!('serviceWorker' in navigator)) return;
 
-      let hadController = Boolean(navigator.serviceWorker.controller);
-      navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (hadController) window.location.reload();
-        hadController = true;
-      });
+      const reloadGuardKey = 'deng-link-service-worker-reload-pending';
+      let reloadPending = false;
+      try {
+        reloadPending = sessionStorage.getItem(reloadGuardKey) === 'true';
+      } catch (_) {}
+
+      const clearReloadGuard = () => {
+        window.setTimeout(() => {
+          reloadPending = false;
+          try {
+            sessionStorage.removeItem(reloadGuardKey);
+          } catch (_) {}
+        }, 1000);
+      };
+      if (reloadPending) {
+        window.addEventListener('load', clearReloadGuard, { once: true });
+      }
+
+      const activateWaitingWorker = (registration) => {
+        if (registration.waiting) {
+          registration.waiting.postMessage({ type: 'SKIP_WAITING' });
+        }
+      };
 
       const checkForUpdate = () => {
         if (document.visibilityState !== 'visible') return;
-        navigator.serviceWorker
-          .getRegistration()
+        navigator.serviceWorker.ready
           .then((registration) => {
-            if (registration) return registration.update();
+            activateWaitingWorker(registration);
+            return registration.update().then(() => {
+              activateWaitingWorker(registration);
+            });
           })
           .catch(() => {});
       };
 
-      window.addEventListener('load', checkForUpdate);
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (reloadPending) return;
+        reloadPending = true;
+        try {
+          sessionStorage.setItem(reloadGuardKey, 'true');
+        } catch (_) {}
+        window.location.reload();
+      });
+
+      window.addEventListener('load', checkForUpdate, { once: true });
       document.addEventListener('visibilitychange', checkForUpdate);
+
+      navigator.serviceWorker.ready
+        .then((registration) => {
+          registration.addEventListener('updatefound', () => {
+            const installing = registration.installing;
+            if (!installing) return;
+            installing.addEventListener('statechange', () => {
+              if (installing.state === 'installed') {
+                activateWaitingWorker(registration);
+              }
+            });
+          });
+          if (document.readyState === 'complete') checkForUpdate();
+        })
+        .catch(() => {});
     })();
   </script>
 </head>

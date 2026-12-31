@@ -5744,27 +5744,6 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
               ),
             ),
             Positioned(
-              top: 8,
-              right: 12,
-              child: SafeArea(
-                child: Material(
-                  color: Colors.black.withOpacity(0.55),
-                  shape: const CircleBorder(),
-                  clipBehavior: Clip.antiAlias,
-                  child: InkResponse(
-                    onTap: () => unawaited(_showOptions()),
-                    containedInkWell: true,
-                    customBorder: const CircleBorder(),
-                    child: const SizedBox(
-                      width: 48,
-                      height: 48,
-                      child: Icon(Icons.more_vert, color: Colors.white),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
               left: 18,
               right: 76,
               bottom: 20,
@@ -5846,9 +5825,9 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
                   ),
                   const SizedBox(height: 18),
                   _ReelAction(
-                    icon: Icons.campaign_rounded,
-                    label: 'Spread',
-                    onTap: widget.onShare,
+                    icon: Icons.more_vert,
+                    label: 'More',
+                    onTap: () => unawaited(_showOptions()),
                   ),
                   const SizedBox(height: 18),
                   _ReelAction(
@@ -5952,31 +5931,40 @@ class _ReelAction extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onLongPress: onLongPress,
-      child: IconButton(
-        onPressed: onTap,
-        color: Colors.white,
-        iconSize: 29,
-        tooltip: label,
-        icon: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              icon,
-              shadows: const [Shadow(blurRadius: 6, color: Colors.black87)],
-            ),
-            const SizedBox(height: 3),
-            Text(
-              label,
-              style: const TextStyle(
-                fontSize: 11,
-                shadows: [Shadow(blurRadius: 6, color: Colors.black87)],
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Tooltip(
+          message: label,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onTap,
+            onLongPress: onLongPress,
+            child: Material(
+              color: Colors.transparent,
+              child: Container(
+                width: 44,
+                height: 44,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.65),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(icon, size: 24, color: Colors.white),
               ),
             ),
-          ],
+          ),
         ),
-      ),
+        const SizedBox(height: 3),
+        Text(
+          label,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 11,
+            shadows: [Shadow(blurRadius: 6, color: Colors.black87)],
+          ),
+        ),
+      ],
     );
   }
 }
