@@ -38,6 +38,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   String? _recordingPath;
   Uint8List? _recordedReplay;
   Timer? _durationTimer;
+  Timer? _broadcastHeartbeatTimer;
   DateTime? _startedAt;
   int? _broadcastId;
   int _viewerCount = 0;
@@ -64,6 +65,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   void dispose() {
     _eventSubscription.cancel();
     _durationTimer?.cancel();
+    _broadcastHeartbeatTimer?.cancel();
     _commentController.dispose();
     for (final connection in _viewerConnections.values.toList()) {
       unawaited(_closeAndDisposePeerConnection(connection));
@@ -339,6 +341,10 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
       _durationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
         if (mounted) setState(() {});
       });
+      _broadcastHeartbeatTimer = Timer.periodic(
+        const Duration(seconds: 30),
+        (_) => unawaited(_heartbeatBroadcast(id)),
+      );
       unawaited(_loadComments(id));
       unawaited(_loadViewerCount(id));
       if (recordingNotice != null) {
@@ -406,6 +412,14 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
       if (count != null) setState(() => _viewerCount = count);
     } catch (error) {
       debugPrint('Could not refresh live viewer count: $error');
+    }
+  }
+
+  Future<void> _heartbeatBroadcast(int broadcastId) async {
+    try {
+      await widget.api.heartbeatLiveBroadcast(broadcastId);
+    } on Object catch (error) {
+      debugPrint('Live broadcast heartbeat failed; retrying: $error');
     }
   }
 
@@ -486,6 +500,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     if (broadcastId == null || _isEnding) return;
     clearBrowserMediaSession();
     _durationTimer?.cancel();
+    _broadcastHeartbeatTimer?.cancel();
     setState(() {
       _isEnding = true;
       _isLive = false;

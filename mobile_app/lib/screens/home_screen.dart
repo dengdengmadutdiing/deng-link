@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
@@ -64,7 +65,6 @@ class _HomeScreenState extends State<HomeScreen> {
   final List<Map<String, dynamic>> _notifications = [];
   final List<Map<String, dynamic>> _messages = [];
   final Map<String, List<Map<String, dynamic>>> _incomingCallCandidates = {};
-  final Set<String> _cancelledIncomingCalls = {};
   final Set<String> _seenIncomingCalls = {};
   final Set<int> _mutedPostIds = {};
   List<Map<String, dynamic>> _posts = [];
@@ -220,15 +220,7 @@ class _HomeScreenState extends State<HomeScreen> {
               action == 'busy' ||
               action == 'hangup') &&
           callId != null) {
-        if (_incomingCallCandidates.containsKey(callId)) {
-          _incomingCallCandidates.remove(callId);
-          _cancelledIncomingCalls.add(callId);
-          if (_pendingIncomingCallDialog == callId) {
-            _pendingIncomingCallDialog = null;
-            Navigator.of(context, rootNavigator: true).pop();
-            _showMessage('The caller ended the call.');
-          }
-        }
+        _incomingCallCandidates.remove(callId);
       }
       return;
     }
@@ -406,19 +398,31 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _loadActiveLiveBroadcasts() async {
     try {
       final broadcasts = await widget.api.getActiveLiveBroadcasts();
-      final currentUserId = int.tryParse('${widget.profile['id']}');
       if (mounted) {
-        setState(
-          () => _activeLiveBroadcasts = broadcasts
-              .where(
-                (broadcast) =>
-                    int.tryParse('${broadcast['host_id']}') != currentUserId,
-              )
-              .toList(),
-        );
+        setState(() => _activeLiveBroadcasts = broadcasts);
       }
     } catch (error) {
       debugPrint('Could not load active live broadcasts: $error');
+    }
+  }
+
+  Future<void> _endLiveBroadcastFromCard(
+    Map<String, dynamic> broadcast,
+  ) async {
+    final broadcastId = int.tryParse('${broadcast['id']}');
+    if (broadcastId == null) return;
+    try {
+      await widget.api.deleteLiveBroadcast(broadcastId);
+      if (!mounted) return;
+      setState(
+        () => _activeLiveBroadcasts.removeWhere(
+          (item) => int.tryParse('${item['id']}') == broadcastId,
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        _showMessage(error is ApiException ? error.message : '$error');
+      }
     }
   }
 
@@ -595,63 +599,32 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     final name = friend?['full_name']?.toString() ?? 'Deng Link friend';
     final isVideo = event['call_type'] == 'video';
-    final accept = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Incoming ${isVideo ? 'video' : 'audio'} call'),
-        content: Text('$name is calling you.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Decline'),
-          ),
-          FilledButton.icon(
-            onPressed: () => Navigator.pop(context, true),
-            icon: Icon(isVideo ? Icons.videocam : Icons.call),
-            label: const Text('Accept'),
-          ),
-        ],
-      ),
-    );
     if (!mounted) return;
-    _pendingIncomingCallDialog = null;
-    final cancelled = _cancelledIncomingCalls.remove(callId);
-    if (cancelled) {
-      _incomingCallCandidates.remove(callId);
-      return;
-    }
-    if (accept == true) {
-      try {
-        await Navigator.of(context).push<void>(
-          MaterialPageRoute(
-            builder: (context) => CallScreen(
-              api: widget.api,
-              otherUserId: otherUserId,
-              otherUserName: name,
-              otherUserProfilePhoto:
-                  friend?['profile_photo']?.toString() ??
-                  friend?['avatar_url']?.toString(),
-              callId: callId,
-              isVideo: isVideo,
-              isIncoming: true,
-              initialSignal: event,
-              initialCandidates: candidates,
-              onSignalingReady: () {
-                _incomingCallCandidates.remove(callId);
-              },
-            ),
+    try {
+      await Navigator.of(context, rootNavigator: true).push<void>(
+        MaterialPageRoute(
+          fullscreenDialog: true,
+          builder: (context) => CallScreen(
+            api: widget.api,
+            otherUserId: otherUserId,
+            otherUserName: name,
+            otherUserProfilePhoto:
+                friend?['profile_photo']?.toString() ??
+                friend?['avatar_url']?.toString(),
+            callId: callId,
+            isVideo: isVideo,
+            isIncoming: true,
+            initialSignal: event,
+            initialCandidates: candidates,
+            onSignalingReady: () {
+              _incomingCallCandidates.remove(callId);
+            },
           ),
-        );
-      } finally {
-        _incomingCallCandidates.remove(callId);
-      }
-    } else {
+        ),
+      );
+    } finally {
+      _pendingIncomingCallDialog = null;
       _incomingCallCandidates.remove(callId);
-      try {
-        await widget.api.endCall(callId, action: 'reject');
-      } catch (error) {
-        debugPrint('Could not decline the incoming call: $error');
-      }
     }
   }
 
@@ -2784,6 +2757,9 @@ class _HomeScreenState extends State<HomeScreen> {
               itemCount: _activeLiveBroadcasts.length,
               itemBuilder: (context, index) {
                 final broadcast = _activeLiveBroadcasts[index];
+                final isOwner =
+                    int.tryParse('${broadcast['host_id']}') ==
+                    int.tryParse('${widget.profile['id']}');
                 return SizedBox(
                   width: 300,
                   child: Card(
@@ -2802,7 +2778,15 @@ class _HomeScreenState extends State<HomeScreen> {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
-                      trailing: const Icon(Icons.play_circle_outline),
+                      trailing: isOwner
+                          ? IconButton(
+                              tooltip: 'End and remove live stream',
+                              onPressed: () => unawaited(
+                                _endLiveBroadcastFromCard(broadcast),
+                              ),
+                              icon: const Icon(Icons.close),
+                            )
+                          : const Icon(Icons.play_circle_outline),
                       onTap: () => _openLiveViewer(broadcast),
                     ),
                   ),
@@ -4556,7 +4540,7 @@ class _InlinePostVideo extends StatelessWidget {
     return InteractiveVideoPlayer(
       url: url,
       height: height,
-      autoPlayMuted: true,
+      autoPlay: true,
     );
   }
 }
@@ -5477,16 +5461,20 @@ class _ReelPage extends StatefulWidget {
 class _ReelPageState extends State<_ReelPage> with RouteAware {
   VideoPlayerController? _controller;
   String? _videoError;
-  bool _isMuted = true;
+  bool _isMuted = false;
   bool _isVisible = false;
   double _visibleFraction = 0;
   int _visibilityGeneration = 0;
   final Key _visibilityKey = UniqueKey();
   ModalRoute<dynamic>? _route;
+  StreamSubscription<bool>? _userGestureSubscription;
 
   @override
   void initState() {
     super.initState();
+    _userGestureSubscription = FeedVideoPlayback.userGestures.listen((_) {
+      unawaited(_enableAudiblePlayback());
+    });
     _initializeVideo();
   }
 
@@ -5525,10 +5513,40 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
       if (!mounted || generation != _visibilityGeneration || !_isVisible) {
         return;
       }
-      await controller.play();
-      clearBrowserMediaSession();
+      await _playVisibleController(controller);
     } catch (error) {
       if (mounted) setState(() => _videoError = '$error');
+    }
+  }
+
+  Future<void> _playVisibleController(
+    VideoPlayerController controller,
+  ) async {
+    try {
+      await controller.play();
+    } catch (error) {
+      if (!kIsWeb || FeedVideoPlayback.hasUserGesture || _isMuted) rethrow;
+      await controller.setVolume(0.0);
+      await controller.play();
+      if (mounted) setState(() => _isMuted = true);
+    }
+    clearBrowserMediaSession();
+  }
+
+  Future<void> _enableAudiblePlayback() async {
+    final controller = _controller;
+    if (!_isVisible ||
+        controller == null ||
+        !controller.value.isInitialized) {
+      return;
+    }
+    try {
+      await controller.setVolume(1.0);
+      if (!controller.value.isPlaying) await controller.play();
+      if (mounted) setState(() => _isMuted = false);
+      clearBrowserMediaSession();
+    } on Object catch (error) {
+      debugPrint('Could not unmute the visible Link Clip: $error');
     }
   }
 
@@ -5544,7 +5562,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
         unawaited(previousController.dispose());
       }
       _videoError = null;
-      _isMuted = true;
+      _isMuted = false;
       _initializeVideo();
     }
   }
@@ -5563,8 +5581,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
       await controller.setVolume(_isMuted ? 0.0 : 1.0);
       if (!mounted || !identical(controller, _controller)) return;
       if (_isVisible) {
-        await controller.play();
-        clearBrowserMediaSession();
+        await _playVisibleController(controller);
       }
       if (mounted) setState(() {});
     } catch (error) {
@@ -5613,6 +5630,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
       FeedVideoPlayback.unregister(controller);
       unawaited(controller.dispose());
     }
+    unawaited(_userGestureSubscription?.cancel());
     super.dispose();
   }
 

@@ -1869,6 +1869,24 @@ class ApiService {
     );
   }
 
+  Future<void> heartbeatLiveBroadcast(int broadcastId) async {
+    _decodeResponse(
+      await _client.post(
+        Uri.parse('$baseUrl/live/$broadcastId/heartbeat'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
+  Future<void> deleteLiveBroadcast(int broadcastId) async {
+    _decodeResponse(
+      await _client.delete(
+        Uri.parse('$baseUrl/live/$broadcastId'),
+        headers: _authorizedHeaders(),
+      ),
+    );
+  }
+
   Future<List<Map<String, dynamic>>> getLiveComments(int broadcastId) async {
     return _listFromResponse(
       await _client.get(
@@ -3425,10 +3443,31 @@ class ApiService {
 
   void _startIncomingCallPolling() {
     _incomingCallPollingTimer?.cancel();
-    _incomingCallPollingTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      if (_channel == null) unawaited(_pollIncomingCalls());
-    });
+    _incomingCallPollingTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(_pollIncomingCalls()),
+    );
     unawaited(_pollIncomingCalls());
+  }
+
+  bool _queueIncomingCall(Map<String, dynamic> call) {
+    final callId = call['call_id']?.toString();
+    final senderId = int.tryParse('${call['sender_id']}');
+    if (callId == null ||
+        callId.isEmpty ||
+        senderId == null ||
+        !_deliveredIncomingCallIds.add(callId)) {
+      return false;
+    }
+    final event = <String, dynamic>{
+      ...call,
+      'type': 'call_signal',
+      'action': 'offer',
+      'sender_id': senderId,
+    };
+    _pendingIncomingCallEvents.add(event);
+    _events.add(event);
+    return true;
   }
 
   Future<void> _pollIncomingCalls() async {
@@ -3437,21 +3476,7 @@ class ApiService {
     try {
       final calls = await getIncomingCalls();
       for (final call in calls) {
-        final callId = call['call_id']?.toString();
-        final senderId = int.tryParse('${call['sender_id']}');
-        if (callId == null ||
-            senderId == null ||
-            !_deliveredIncomingCallIds.add(callId)) {
-          continue;
-        }
-        final event = <String, dynamic>{
-          ...call,
-          'type': 'call_signal',
-          'action': 'offer',
-          'sender_id': senderId,
-        };
-        _pendingIncomingCallEvents.add(event);
-        _events.add(event);
+        _queueIncomingCall(call);
       }
     } on Object catch (error) {
       debugPrint('Incoming call refresh failed: $error');
@@ -3497,6 +3522,11 @@ class ApiService {
       final decoded = jsonDecode(event as String);
       if (decoded is Map<String, dynamic>) {
         if (decoded['type'] == 'pong') return;
+        if (decoded['type'] == 'call_signal' &&
+            decoded['action'] == 'offer') {
+          _queueIncomingCall(decoded);
+          return;
+        }
         _events.add(decoded);
       }
     } on FormatException {

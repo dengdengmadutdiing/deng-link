@@ -102,12 +102,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
   final TextEditingController _searchController = TextEditingController();
   List<Map<String, dynamic>> _conversations = [];
   List<Map<String, dynamic>> _activeUsers = [];
-  bool _refreshing = false;
-  bool _loadingActiveUsers = true;
   bool _hasLoadedConversations = false;
+  bool _refreshingConversations = false;
+  bool _refreshingActiveUsers = false;
   Timer? _fallbackRefreshTimer;
-  String? _conversationError;
-  String? _activeUsersError;
 
   @override
   void initState() {
@@ -116,11 +114,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
     _conversations = widget.api.cachedConversations
         .map((conversation) => Map<String, dynamic>.of(conversation))
         .toList();
-    _activeUsers = widget.api.cachedActiveUsers
-        .map((user) => Map<String, dynamic>.of(user))
-        .toList();
-    _loadingActiveUsers = false;
-    _refreshing = false;
+    _activeUsers = _mergeActiveUsers(
+      widget.api.cachedActiveUsers,
+      widget.api.cachedFriends,
+    );
     _eventSubscription = widget.api.events.listen(_handleEvent);
     unawaited(_loadConversations());
     unawaited(_loadActiveUsers());
@@ -185,78 +182,28 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _loadConversations() async {
-    if (!_hasLoadedConversations) await _loadCachedConversations();
-    if (!mounted) return;
-    if (mounted) setState(() => _refreshing = true);
-    List<Map<String, dynamic>> conversations = [];
+    if (_refreshingConversations) return;
+    _refreshingConversations = true;
     try {
-      conversations = await widget.api.getConversations();
-    } catch (error) {
-      debugPrint('Conversation refresh failed; loading friend history: $error');
-    }
-
-    if (conversations.isEmpty) {
+      if (!_hasLoadedConversations) await _loadCachedConversations();
+      if (!mounted) return;
       try {
-        final friends = await widget.api.getFriends();
-        conversations = await _loadFriendConversationsWithHistory(friends);
-      } catch (error) {
-        debugPrint(
-          'Could not load accepted-friend conversation history: $error',
-        );
-      }
-    }
-
-    if (!mounted) return;
-    if (conversations.isEmpty && _conversations.isNotEmpty) {
-      conversations = _conversations;
-    }
-    setState(() {
-      _conversations = conversations;
-      _conversationError = null;
-      _refreshing = false;
-      _hasLoadedConversations = true;
-    });
-  }
-
-  Future<List<Map<String, dynamic>>> _loadFriendConversationsWithHistory(
-    List<Map<String, dynamic>> friends,
-  ) async {
-    final conversations = <Map<String, dynamic>>[];
-    for (final friend in friends) {
-      final friendId = int.tryParse('${friend['id']}');
-      if (friendId == null) continue;
-      try {
-        final messages = await widget.api.getMessages(friendId);
-        if (messages.isEmpty) continue;
-        final latest = messages.last;
-        final name = friend['full_name'] ?? 'Deng Link member';
-        final avatar = friend['profile_photo'] ?? friend['avatar_url'];
-        final preview =
-            latest['content'] ??
-            (latest['message_type'] == 'voice' ? 'Voice note' : 'Attachment');
-        conversations.add({
-          ...friend,
-          'id': friendId,
-          'peer_id': friendId,
-          'user_id': friendId,
-          'peer_name': name,
-          'full_name': name,
-          'peer_avatar': avatar,
-          'avatar_url': avatar,
-          'profile_photo': avatar,
-          'last_message': preview,
-          'last_message_preview': preview,
-          'updated_at': latest['created_at'],
-          'last_message_at': latest['created_at'],
-          'unread_count': 0,
+        final conversations = await widget.api
+            .getConversations()
+            .timeout(const Duration(seconds: 5));
+        if (!mounted) return;
+        setState(() {
+          _conversations = conversations;
+          _hasLoadedConversations = true;
         });
-      } catch (error) {
-        debugPrint(
-          'Could not load message history for accepted friend $friendId: $error',
-        );
+      } on TimeoutException {
+        debugPrint('Conversation refresh timed out; keeping cached messages.');
+      } on Object catch (error) {
+        debugPrint('Conversation refresh failed; keeping cached messages: $error');
       }
+    } finally {
+      _refreshingConversations = false;
     }
-    return conversations;
   }
 
   Future<void> _loadCachedConversations() async {
@@ -266,66 +213,73 @@ class _MessengerScreenState extends State<MessengerScreen> {
       setState(() {
         if (_conversations.isEmpty) _conversations = conversations;
       });
+      _hasLoadedConversations = true;
     } on Object catch (error) {
       debugPrint('Could not load cached conversations: $error');
+      _hasLoadedConversations = true;
     }
   }
 
-  Future<void> _loadActiveUsers() async {
-    if (mounted) {
-      setState(() {
-        _loadingActiveUsers = _activeUsers.isEmpty;
-        _activeUsersError = null;
-      });
-    }
-    List<Map<String, dynamic>> users = [];
-    Object? activeUsersError;
+  Future<List<Map<String, dynamic>>> _getCachedOnFailure(
+    Future<List<Map<String, dynamic>>> request, {
+    required List<Map<String, dynamic>> fallback,
+    required String label,
+  }) async {
     try {
-      users = await widget.api.getActiveUsers();
-    } catch (error) {
-      activeUsersError = error;
-      debugPrint(
-        'Active-user refresh failed; showing accepted friends: $error',
-      );
+      return await request.timeout(const Duration(seconds: 5));
+    } on TimeoutException {
+      debugPrint('$label refresh timed out; keeping cached data.');
+    } on Object catch (error) {
+      debugPrint('$label refresh failed; keeping cached data: $error');
     }
+    return fallback;
+  }
 
-    List<Map<String, dynamic>> friends = [];
-    try {
-      friends = await widget.api.getFriends();
-    } catch (error) {
-      debugPrint('Could not load accepted friends for Active Now: $error');
-      activeUsersError ??= error;
-    }
-
-    final liveUsers = <String, Map<String, dynamic>>{
+  List<Map<String, dynamic>> _mergeActiveUsers(
+    List<Map<String, dynamic>> users,
+    List<Map<String, dynamic>> friends,
+  ) {
+    final merged = <String, Map<String, dynamic>>{
       for (final user in users)
-        if (user['id'] != null) '${user['id']}': user,
+        if (user['id'] != null) '${user['id']}': Map.of(user),
     };
-    final mergedUsers = <String, Map<String, dynamic>>{...liveUsers};
     for (final friend in friends) {
       final id = friend['id'];
       if (id == null) continue;
-      final key = '$id';
-      mergedUsers.putIfAbsent(
-        key,
+      merged.putIfAbsent(
+        '$id',
         () => {
           ...friend,
-          'is_online': activeUsersError == null
-              ? false
-              : friend['is_online'] == true,
+          'is_online': friend['is_online'] == true,
         },
       );
     }
-    if (!mounted) return;
-    setState(() {
-      _activeUsers = mergedUsers.values.toList();
-      _loadingActiveUsers = false;
-      _activeUsersError = activeUsersError == null
-          ? null
-          : activeUsersError is ApiException
-          ? activeUsersError.message
-          : '$activeUsersError';
-    });
+    return merged.values.toList();
+  }
+
+  Future<void> _loadActiveUsers() async {
+    if (_refreshingActiveUsers) return;
+    _refreshingActiveUsers = true;
+    try {
+      final results = await Future.wait([
+        _getCachedOnFailure(
+          widget.api.getActiveUsers(),
+          fallback: widget.api.cachedActiveUsers,
+          label: 'Online status',
+        ),
+        _getCachedOnFailure(
+          widget.api.getFriends(),
+          fallback: widget.api.cachedFriends,
+          label: 'Connections',
+        ),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _activeUsers = _mergeActiveUsers(results[0], results[1]);
+      });
+    } finally {
+      _refreshingActiveUsers = false;
+    }
   }
 
   Future<void> _openConversation(Map<String, dynamic> friend) async {
@@ -432,9 +386,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                     child: Align(
                       alignment: Alignment.centerLeft,
                       child: Text(
-                        _loadingActiveUsers
-                            ? 'Checking who is online...'
-                            : 'No connections online right now',
+                        'No connections online right now',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ),
@@ -481,15 +433,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
   Widget _buildConversationResults() {
     if (_filteredConversations.isEmpty) {
-      if (_conversationError != null) {
-        return _SimpleError(
-          message: _conversationError!,
-          onRetry: _loadConversations,
-        );
-      }
-      if (_refreshing && _conversations.isEmpty) {
-        return const SizedBox.shrink();
-      }
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(28),
@@ -542,23 +485,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                _loadingActiveUsers
-                    ? 'Checking who is online...'
-                    : 'No connections online right now',
+              'No connections yet. Your online connections will appear here.',
                 textAlign: TextAlign.center,
               ),
-              if (_activeUsersError != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  _activeUsersError!,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
-                ),
-                TextButton(
-                  onPressed: _loadActiveUsers,
-                  child: const Text('Retry'),
-                ),
-              ],
             ],
           ),
         ),
@@ -566,14 +495,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
     }
     return Column(
       children: [
-        if (_activeUsersError != null)
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Text(
-              'Live status is unavailable. Showing accepted connections.',
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
-          ),
         Expanded(
           child: ListView.separated(
             itemCount: _filteredActiveUsers.length,
@@ -636,11 +557,19 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
   List<Map<String, dynamic>> get _filteredActiveUsers {
     final query = _searchController.text.trim().toLowerCase();
-    return _activeUsers.where((friend) {
-      return friend['is_online'] == true &&
-          (query.isEmpty ||
-              '${friend['full_name'] ?? ''}'.toLowerCase().contains(query));
+    final users = _activeUsers.where((friend) {
+      return query.isEmpty ||
+          '${friend['full_name'] ?? ''}'.toLowerCase().contains(query);
     }).toList();
+    users.sort((first, second) {
+      final firstOnline = first['is_online'] == true;
+      final secondOnline = second['is_online'] == true;
+      if (firstOnline != secondOnline) return firstOnline ? -1 : 1;
+      return '${first['full_name'] ?? ''}'.compareTo(
+        '${second['full_name'] ?? ''}',
+      );
+    });
+    return users;
   }
 }
 
@@ -696,9 +625,10 @@ class _ChatScreenState extends State<ChatScreen> {
   Timer? _expiryTimer;
   Timer? _typingTimer;
   Timer? _remoteTypingTimer;
+  Timer? _readReceiptRetryTimer;
+  int _readReceiptRetryAttempt = 0;
   String? _error;
   String? _loadError;
-  String? _readError;
 
   int get _friendId => widget.friend['id'] as int;
 
@@ -706,6 +636,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void initState() {
     super.initState();
     _messages.addAll(widget.api.cachedMessagesFor(_friendId));
+    _sortMessagesLatestLast();
     _friendIsOnline = widget.friend['is_online'] == true;
     _friendLastActive =
         widget.friend['last_active_at']?.toString() ??
@@ -734,6 +665,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _expiryTimer?.cancel();
     _typingTimer?.cancel();
     _remoteTypingTimer?.cancel();
+    _readReceiptRetryTimer?.cancel();
     if (_sentTypingState) unawaited(_sendTypingState(false));
     _messageScrollController.dispose();
     _recordingSubscription?.cancel();
@@ -765,7 +697,9 @@ class _ChatScreenState extends State<ChatScreen> {
       });
     }
     try {
-      final response = await widget.api.getChatSettings(_friendId);
+      final response = await widget.api
+          .getChatSettings(_friendId)
+          .timeout(const Duration(seconds: 5));
       final settings = response['settings'] as Map<String, dynamic>;
       var isUnlocked = response['has_chat_lock'] != true;
       if (!isUnlocked && mounted) {
@@ -851,16 +785,18 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() {
       _loading = _messages.isEmpty;
       _loadError = null;
-      _readError = null;
       _error = null;
     });
     try {
-      final messages = await widget.api.getMessages(_friendId);
+      final messages = await widget.api
+          .getMessages(_friendId)
+          .timeout(const Duration(seconds: 5));
       if (!mounted) return;
       setState(() {
         _messages
           ..clear()
           ..addAll(messages);
+        _sortMessagesLatestLast();
         _loading = false;
         _loadError = null;
       });
@@ -971,13 +907,24 @@ class _ChatScreenState extends State<ChatScreen> {
     if (_chatSettings['read_receipts'] != true) return;
     try {
       await widget.api.markMessagesRead(_friendId);
-      if (mounted) setState(() => _readError = null);
+      _readReceiptRetryAttempt = 0;
+      _readReceiptRetryTimer?.cancel();
+      _readReceiptRetryTimer = null;
     } catch (error) {
-      if (mounted) {
-        setState(
-          () => _readError = error is ApiException ? error.message : '$error',
-        );
+      debugPrint('Could not update Link Chat read status: $error');
+      if (!mounted ||
+          _readReceiptRetryTimer != null ||
+          _readReceiptRetryAttempt >= 2) {
+        return;
       }
+      _readReceiptRetryAttempt++;
+      _readReceiptRetryTimer = Timer(
+        Duration(seconds: 2 * _readReceiptRetryAttempt),
+        () {
+          _readReceiptRetryTimer = null;
+          if (mounted) unawaited(_markCurrentChatRead());
+        },
+      );
     }
   }
 
@@ -991,6 +938,7 @@ class _ChatScreenState extends State<ChatScreen> {
       } else {
         _messages.add(message);
       }
+      _sortMessagesLatestLast();
     });
     if (isNew) {
       _scrollToLatest();
@@ -1094,6 +1042,27 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
+  void _sortMessagesLatestLast() {
+    _messages.sort(_compareMessageOrder);
+  }
+
+  int _compareMessageOrder(
+    Map<String, dynamic> first,
+    Map<String, dynamic> second,
+  ) {
+    final firstCreated = DateTime.tryParse('${first['created_at'] ?? ''}');
+    final secondCreated = DateTime.tryParse('${second['created_at'] ?? ''}');
+    if (firstCreated == null && secondCreated != null) return -1;
+    if (secondCreated == null && firstCreated != null) return 1;
+    if (firstCreated != null && secondCreated != null) {
+      final byCreated = firstCreated.compareTo(secondCreated);
+      if (byCreated != 0) return byCreated;
+    }
+    return (int.tryParse('${first['id']}') ?? 0).compareTo(
+      int.tryParse('${second['id']}') ?? 0,
+    );
+  }
+
   void _scheduleExpiry() {
     _expiryTimer?.cancel();
     final now = DateTime.now();
@@ -1113,11 +1082,13 @@ class _ChatScreenState extends State<ChatScreen> {
 
   List<Map<String, dynamic>> get _visibleMessages {
     final now = DateTime.now();
-    return _messages.where((message) {
+    final visible = _messages.where((message) {
       if (message['unsent_after_window'] == true) return true;
       final expiry = DateTime.tryParse('${message['expires_at']}');
       return expiry == null || expiry.isAfter(now);
     }).toList();
+    visible.sort(_compareMessageOrder);
+    return visible;
   }
 
   void _applyMessageDeletion(int messageId, {required bool unsent}) {
@@ -1700,12 +1671,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final friendName = '${widget.friend['full_name'] ?? 'Deng Link member'}';
-    final statusError =
-        _error ??
-        (_readError == null
-            ? null
-            : 'Could not update read status: $_readError') ??
-        _loadError;
+    final statusError = _error ?? _loadError;
     return ResponsiveAppFrame(
       child: Scaffold(
         appBar: AppBar(

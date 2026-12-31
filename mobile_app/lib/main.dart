@@ -13,6 +13,7 @@ import 'l10n/deng_link_strings.dart';
 import 'widgets/responsive_app_frame.dart';
 import 'widgets/feed_video_route_observer.dart';
 import 'utils/apk_download_visibility.dart';
+import 'utils/call_tone.dart';
 import 'utils/media_session.dart';
 
 void main() {
@@ -90,6 +91,12 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
       _sessionRestoreError = null;
       _isRestoringSession = false;
     });
+  }
+
+  void _registerFirstUserGesture() {
+    final alreadyRegistered = FeedVideoPlayback.hasUserGesture;
+    FeedVideoPlayback.registerUserGesture();
+    if (!alreadyRegistered) CallTonePlayer.prepareFromUserGesture();
   }
 
   @override
@@ -554,9 +561,13 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
         final isRtl = DengLinkLanguages.isRtl(_language);
         return DengLinkLocale(
           language: _language,
-          child: Directionality(
-            textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
-            child: child!,
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: (_) => _registerFirstUserGesture(),
+            child: Directionality(
+              textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
+              child: child!,
+            ),
           ),
         );
       },

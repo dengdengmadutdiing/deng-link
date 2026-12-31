@@ -10,6 +10,18 @@ final RouteObserver<ModalRoute<dynamic>> feedVideoRouteObserver =
 
 class FeedVideoPlayback {
   static final Set<VideoPlayerController> _controllers = {};
+  static final StreamController<bool> _userGestureController =
+      StreamController<bool>.broadcast(sync: true);
+  static bool _hasUserGesture = false;
+
+  static bool get hasUserGesture => _hasUserGesture;
+  static Stream<bool> get userGestures => _userGestureController.stream;
+
+  static void registerUserGesture() {
+    if (_hasUserGesture) return;
+    _hasUserGesture = true;
+    _userGestureController.add(true);
+  }
 
   static void register(VideoPlayerController controller) {
     _controllers.add(controller);

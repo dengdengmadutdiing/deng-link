@@ -1372,8 +1372,11 @@ def initialize_database() -> None:
                     status ENUM('live', 'ended') NOT NULL DEFAULT 'live',
                     replay_post_id BIGINT UNSIGNED NULL,
                     started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    last_heartbeat_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
                     ended_at TIMESTAMP NULL,
-                    INDEX idx_deng_link_live_status_started (status, started_at)
+                    INDEX idx_deng_link_live_status_started (status, started_at),
+                    INDEX idx_deng_link_live_status_heartbeat
+                        (status, last_heartbeat_at)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """
             )
@@ -1395,6 +1398,7 @@ def initialize_database() -> None:
                     "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
                 ),
                 ("ended_at", "TIMESTAMP NULL"),
+                ("last_heartbeat_at", "TIMESTAMP NULL"),
             ):
                 if column_name not in live_broadcast_columns:
                     add_column_if_missing(
@@ -1403,6 +1407,14 @@ def initialize_database() -> None:
                         column_name,
                         definition,
                     )
+            if "last_heartbeat_at" not in live_broadcast_columns:
+                cursor.execute(
+                    """
+                    UPDATE deng_link_live_broadcasts
+                    SET last_heartbeat_at = started_at
+                    WHERE last_heartbeat_at IS NULL
+                    """
+                )
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS deng_link_live_comments (
@@ -2939,7 +2951,7 @@ async def _refresh_call_state(
                 WHERE call_id = %s AND status IN ('calling', 'ringing')
                   AND expires_at > NOW()
                 """,
-                (expected_status, 25 if expected_status == "ringing" else 8, call_id),
+                (expected_status, 60, call_id),
             )
         connection.commit()
     return _call_for_participant(connection, call_id, user_id)
@@ -3014,7 +3026,7 @@ async def start_call(
                     request.to_user_id,
                     request.call_type,
                     initial_status,
-                    25 if recipient_online else 8,
+                    60,
                 ),
             )
         connection.commit()
@@ -3047,7 +3059,6 @@ async def get_incoming_calls(
                 LEFT JOIN users u ON u.id = c.caller_id
                 WHERE c.recipient_id = %s
                   AND c.status IN ('calling', 'ringing')
-                  AND c.incoming_notified_at IS NULL
                   AND c.expires_at > NOW()
                   AND EXISTS (
                       SELECT 1 FROM deng_link_call_signals s
@@ -3066,7 +3077,7 @@ async def get_incoming_calls(
                 str(call["call_id"]),
                 user_id,
             )
-            if current_call["status"] != "ringing":
+            if current_call["status"] not in {"calling", "ringing"}:
                 continue
             with connection.cursor(pymysql.cursors.DictCursor) as cursor:
                 cursor.execute(
@@ -3088,14 +3099,6 @@ async def get_incoming_calls(
             call["sdp"] = payload.get("sdp")
             call["status"] = "ringing"
             calls.append(call)
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    UPDATE deng_link_calls SET incoming_notified_at = NOW()
-                    WHERE call_id = %s AND incoming_notified_at IS NULL
-                    """,
-                    (call["call_id"],),
-                )
         connection.commit()
     except (pymysql.MySQLError, json.JSONDecodeError) as exc:
         connection.rollback()
@@ -3212,7 +3215,7 @@ async def respond_to_call(
         next_status = "answered"
         signal_action = "answer"
         payload = {"sdp": request.sdp}
-        allowed_status = "'ringing'"
+        allowed_status = "'calling', 'ringing'"
         expiry_condition = "expires_at > NOW()"
     elif action == "decline":
         if user_id != call["recipient_id"]:
@@ -8468,8 +8471,9 @@ async def start_live_broadcast(
                 )
             cursor.execute(
                 """
-                INSERT INTO deng_link_live_broadcasts (host_id, title)
-                VALUES (%s, %s)
+                INSERT INTO deng_link_live_broadcasts
+                    (host_id, title, last_heartbeat_at)
+                VALUES (%s, %s, CURRENT_TIMESTAMP)
                 """,
                 (user_id, title),
             )
@@ -8509,8 +8513,30 @@ async def get_active_live_broadcasts(
     user_id: int = Depends(current_user_id),
     connection: pymysql.Connection = Depends(get_db),
 ):
+    stale_broadcasts: list[dict[str, Any]] = []
     try:
         with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT id, host_id
+                FROM deng_link_live_broadcasts
+                WHERE status = 'live'
+                  AND COALESCE(last_heartbeat_at, started_at) <
+                      CURRENT_TIMESTAMP - INTERVAL 2 MINUTE
+                FOR UPDATE
+                """
+            )
+            stale_broadcasts = cursor.fetchall()
+            if stale_broadcasts:
+                cursor.execute(
+                    """
+                    UPDATE deng_link_live_broadcasts
+                    SET status = 'ended', ended_at = CURRENT_TIMESTAMP
+                    WHERE status = 'live'
+                      AND COALESCE(last_heartbeat_at, started_at) <
+                          CURRENT_TIMESTAMP - INTERVAL 2 MINUTE
+                    """
+                )
             cursor.execute(
                 """
                 SELECT b.id, b.host_id, u.full_name AS host_name,
@@ -8524,16 +8550,151 @@ async def get_active_live_broadcasts(
                 """
             )
             broadcasts = cursor.fetchall()
-    except pymysql.MySQLError:
+        connection.commit()
+    except pymysql.MySQLError as exc:
         connection.rollback()
         logger.exception("Unable to load active live broadcasts")
-        return {"broadcasts": []}
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load active live broadcasts",
+        ) from exc
+    for stale_broadcast in stale_broadcasts:
+        broadcast_id = stale_broadcast["id"]
+        viewer_count = await connection_manager.clear_live_viewers(broadcast_id)
+        await connection_manager.broadcast(
+            {
+                "type": "live_ended",
+                "broadcast_id": broadcast_id,
+                "host_id": stale_broadcast["host_id"],
+                "viewer_count": viewer_count,
+            }
+        )
     for broadcast in broadcasts:
         broadcast["started_at"] = broadcast["started_at"].isoformat()
         broadcast["viewer_count"] = await connection_manager.viewer_count(
             broadcast["id"]
         )
     return {"broadcasts": broadcasts}
+
+
+@app.post("/live/{broadcast_id}/heartbeat")
+def heartbeat_live_broadcast(
+    broadcast_id: int,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT host_id, status FROM deng_link_live_broadcasts
+                WHERE id = %s FOR UPDATE
+                """,
+                (broadcast_id,),
+            )
+            broadcast = cursor.fetchone()
+            if broadcast is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Live broadcast not found",
+                )
+            if broadcast["host_id"] != user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Only the host can update this live broadcast",
+                )
+            if broadcast["status"] != "live":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Live broadcast has already ended",
+                )
+            cursor.execute(
+                """
+                UPDATE deng_link_live_broadcasts
+                SET last_heartbeat_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND status = 'live'
+                """,
+                (broadcast_id,),
+            )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to update live broadcast heartbeat")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to update live broadcast heartbeat",
+        ) from exc
+    return {"broadcast_id": broadcast_id, "status": "live"}
+
+
+@app.delete("/live/{broadcast_id}")
+async def delete_live_broadcast(
+    broadcast_id: int,
+    user_id: int = Depends(current_user_id),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    was_live = False
+    try:
+        with connection.cursor(pymysql.cursors.DictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT host_id, status FROM deng_link_live_broadcasts
+                WHERE id = %s FOR UPDATE
+                """,
+                (broadcast_id,),
+            )
+            broadcast = cursor.fetchone()
+            if broadcast is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Live broadcast not found",
+                )
+            if broadcast["host_id"] != user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Only the host can delete this live broadcast",
+                )
+            was_live = broadcast["status"] == "live"
+            if was_live:
+                cursor.execute(
+                    """
+                    UPDATE deng_link_live_broadcasts
+                    SET status = 'ended', ended_at = CURRENT_TIMESTAMP
+                    WHERE id = %s AND status = 'live'
+                    """,
+                    (broadcast_id,),
+                )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except pymysql.MySQLError as exc:
+        connection.rollback()
+        logger.exception("Unable to delete live broadcast")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to delete live broadcast",
+        ) from exc
+
+    viewer_count = 0
+    if was_live:
+        viewer_count = await connection_manager.clear_live_viewers(broadcast_id)
+        await connection_manager.broadcast(
+            {
+                "type": "live_ended",
+                "broadcast_id": broadcast_id,
+                "host_id": user_id,
+                "viewer_count": viewer_count,
+            }
+        )
+    return {
+        "broadcast_id": broadcast_id,
+        "status": "ended",
+        "viewer_count": viewer_count,
+    }
 
 
 @app.post("/admin/live/{broadcast_id}/end")

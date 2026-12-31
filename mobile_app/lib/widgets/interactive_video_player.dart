@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 import 'package:visibility_detector/visibility_detector.dart';
@@ -11,13 +12,13 @@ class InteractiveVideoPlayer extends StatefulWidget {
   const InteractiveVideoPlayer({
     required this.url,
     required this.height,
-    this.autoPlayMuted = false,
+    this.autoPlay = false,
     super.key,
   });
 
   final String url;
   final double height;
-  final bool autoPlayMuted;
+  final bool autoPlay;
 
   @override
   State<InteractiveVideoPlayer> createState() => _InteractiveVideoPlayerState();
@@ -32,6 +33,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
   bool _isVisible = false;
   bool _readyForAutoPlay = false;
   VideoPlayerController? _autoPlayInProgress;
+  StreamSubscription<bool>? _userGestureSubscription;
 
   @override
   bool get wantKeepAlive => true;
@@ -67,6 +69,9 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
   @override
   void initState() {
     super.initState();
+    _userGestureSubscription = FeedVideoPlayback.userGestures.listen((_) {
+      unawaited(_enableAudiblePlayback());
+    });
     _initialize();
   }
 
@@ -84,6 +89,8 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
         unawaited(previous.dispose());
       }
       _initialize();
+    } else if (!oldWidget.autoPlay && widget.autoPlay && _isVisible) {
+      unawaited(_autoPlayIfVisible());
     }
   }
 
@@ -94,11 +101,11 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     FeedVideoPlayback.register(controller);
     try {
       await controller.initialize();
-      if (widget.autoPlayMuted) await controller.setVolume(0.0);
+      await controller.setVolume(1.0);
       if (!mounted || !identical(controller, _controller)) return;
       _readyForAutoPlay = true;
       setState(() {});
-      if (widget.autoPlayMuted && _isVisible) {
+      if (widget.autoPlay && _isVisible) {
         await _autoPlayIfVisible();
       }
     } catch (error) {
@@ -110,7 +117,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
 
   Future<void> _autoPlayIfVisible() async {
     final controller = _controller;
-    if (!widget.autoPlayMuted ||
+    if (!widget.autoPlay ||
         !_isVisible ||
         !_readyForAutoPlay ||
         controller == null ||
@@ -121,14 +128,43 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     }
     _autoPlayInProgress = controller;
     try {
+      await controller.setVolume(1.0);
       await controller.play();
       clearBrowserMediaSession();
     } catch (error) {
-      debugPrint('Muted feed video autoplay failed: $error');
+      if (kIsWeb && !FeedVideoPlayback.hasUserGesture) {
+        try {
+          await controller.setVolume(0.0);
+          await controller.play();
+          clearBrowserMediaSession();
+        } on Object catch (fallbackError) {
+          debugPrint('Feed video autoplay failed: $fallbackError');
+        }
+      } else {
+        debugPrint('Feed video autoplay failed: $error');
+      }
     } finally {
       if (identical(_autoPlayInProgress, controller)) {
         _autoPlayInProgress = null;
       }
+    }
+  }
+
+  Future<void> _enableAudiblePlayback() async {
+    final controller = _controller;
+    if (!widget.autoPlay ||
+        !_isVisible ||
+        !_readyForAutoPlay ||
+        controller == null ||
+        !controller.value.isInitialized) {
+      return;
+    }
+    try {
+      await controller.setVolume(1.0);
+      if (!controller.value.isPlaying) await controller.play();
+      clearBrowserMediaSession();
+    } on Object catch (error) {
+      debugPrint('Could not unmute the visible feed video: $error');
     }
   }
 
@@ -187,6 +223,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
   @override
   void dispose() {
     feedVideoRouteObserver.unsubscribe(this);
+    unawaited(_userGestureSubscription?.cancel());
     final controller = _controller;
     if (controller != null) {
       controller.removeListener(_handleVideoValue);

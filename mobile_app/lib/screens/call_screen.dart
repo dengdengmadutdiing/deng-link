@@ -65,6 +65,8 @@ class _CallScreenState extends State<CallScreen> {
   bool _remoteRendererInitialized = false;
   bool _remoteDescriptionSet = false;
   bool _connected = false;
+  bool _accepted = false;
+  bool _preparing = false;
   bool _muted = false;
   bool _speaker = false;
   bool _cameraEnabled = true;
@@ -81,6 +83,7 @@ class _CallScreenState extends State<CallScreen> {
     super.initState();
     _subscription = widget.api.events.listen(_handleEvent);
     _callStatus = widget.initialStatus;
+    _accepted = !widget.isIncoming;
     if (widget.initialError != null) {
       _ended = true;
       _error = widget.initialError;
@@ -95,14 +98,12 @@ class _CallScreenState extends State<CallScreen> {
       const Duration(seconds: 2),
       (_) => unawaited(_pollCallSignals()),
     );
-    if (!widget.isIncoming) {
-      _callStatusPollingTimer = Timer.periodic(
-        const Duration(seconds: 1),
-        (_) => unawaited(_pollCallStatus()),
-      );
-      unawaited(_updateCallTone());
-    }
-    unawaited(_prepareCall());
+    _callStatusPollingTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => unawaited(_pollCallStatus()),
+    );
+    unawaited(_updateCallTone());
+    if (_accepted) unawaited(_prepareCall());
   }
 
   @override
@@ -128,6 +129,8 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   Future<void> _prepareCall() async {
+    if (_preparing || !_accepted || _ended) return;
+    _preparing = true;
     try {
       await _localRenderer.initialize();
       _localRendererInitialized = true;
@@ -223,6 +226,8 @@ class _CallScreenState extends State<CallScreen> {
       if (!_ended) {
         _showError(error is ApiException ? error.message : '$error');
       }
+    } finally {
+      _preparing = false;
     }
   }
 
@@ -234,13 +239,18 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   Future<void> _updateCallTone() async {
-    final tone = !widget.isIncoming && !_connected && !_ended
-        ? switch (_callStatus) {
-            'calling' => 'calling',
-            'ringing' => 'ringing',
-            _ => null,
-          }
-        : null;
+    String? tone;
+    if (!_connected && !_ended) {
+      if (widget.isIncoming) {
+        if (!_accepted) tone = 'ringing';
+      } else {
+        tone = switch (_callStatus) {
+          'calling' => 'calling',
+          'ringing' => 'ringing',
+          _ => null,
+        };
+      }
+    }
     final generation = ++_toneGeneration;
     try {
       if (!_callToneDisposed) await _callTonePlayer.stop();
@@ -253,16 +263,20 @@ class _CallScreenState extends State<CallScreen> {
         return;
       }
       await _callTonePlayer.start(recipientOnline: tone == 'ringing');
-      if (!mounted ||
-          generation != _toneGeneration ||
-          _ended ||
-          _connected) {
+      if (!mounted || generation != _toneGeneration || _ended || _connected) {
         await _callTonePlayer.stop();
         return;
       }
     } on Object catch (error) {
       debugPrint('Could not play call status tone: $error');
     }
+  }
+
+  Future<void> _acceptIncomingCall() async {
+    if (!widget.isIncoming || _accepted || _ended || _preparing) return;
+    setState(() => _accepted = true);
+    unawaited(_updateCallTone());
+    await _prepareCall();
   }
 
   Future<void> _pollCallStatus() async {
@@ -621,7 +635,7 @@ class _CallScreenState extends State<CallScreen> {
     final endRequest = shouldSendEndRequest
         ? widget.api.endCall(
             widget.callId,
-            action: widget.isIncoming && !_connected ? 'reject' : 'hangup',
+            action: widget.isIncoming && !_accepted ? 'reject' : 'hangup',
           )
         : null;
     if (mounted) Navigator.pop(context);
@@ -779,7 +793,9 @@ class _CallScreenState extends State<CallScreen> {
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        _status,
+                        widget.isIncoming && !_accepted
+                            ? 'Incoming ${widget.isVideo ? 'video' : 'audio'} call'
+                            : _status,
                         style: TextStyle(
                           color: _terminalStatus != null
                               ? Colors.redAccent
@@ -820,41 +836,64 @@ class _CallScreenState extends State<CallScreen> {
                   alignment: Alignment.bottomCenter,
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      children: [
-                        _CallControl(
-                          icon: _muted ? Icons.mic_off : Icons.mic,
-                          label: _muted ? 'Unmute' : 'Mute',
-                          selected: _muted,
-                          onTap: _toggleMute,
-                        ),
-                        if (kIsWeb ||
-                            defaultTargetPlatform == TargetPlatform.android ||
-                            defaultTargetPlatform == TargetPlatform.iOS)
-                          _CallControl(
-                            icon: Icons.volume_up,
-                            label: _speaker ? 'Speaker On' : 'Speaker',
-                            selected: _speaker,
-                            onTap: _toggleSpeaker,
+                    child: widget.isIncoming && !_accepted
+                        ? Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                            children: [
+                              _CallControl(
+                                icon: Icons.call_end,
+                                label: 'Decline',
+                                background: const Color(0xFFE53935),
+                                onTap: _closeCall,
+                              ),
+                              _CallControl(
+                                icon: widget.isVideo
+                                    ? Icons.videocam
+                                    : Icons.call,
+                                label: 'Accept',
+                                background: const Color(0xFF2E7D32),
+                                onTap: () => unawaited(_acceptIncomingCall()),
+                              ),
+                            ],
+                          )
+                        : Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                            children: [
+                              _CallControl(
+                                icon: _muted ? Icons.mic_off : Icons.mic,
+                                label: _muted ? 'Unmute' : 'Mute',
+                                selected: _muted,
+                                onTap: _toggleMute,
+                              ),
+                              if (kIsWeb ||
+                                  defaultTargetPlatform ==
+                                      TargetPlatform.android ||
+                                  defaultTargetPlatform == TargetPlatform.iOS)
+                                _CallControl(
+                                  icon: Icons.volume_up,
+                                  label: _speaker ? 'Speaker On' : 'Speaker',
+                                  selected: _speaker,
+                                  onTap: _toggleSpeaker,
+                                ),
+                              if (widget.isVideo)
+                                _CallControl(
+                                  icon: _cameraEnabled
+                                      ? Icons.videocam
+                                      : Icons.videocam_off,
+                                  label: _cameraEnabled
+                                      ? 'Camera'
+                                      : 'Camera off',
+                                  selected: !_cameraEnabled,
+                                  onTap: _toggleCamera,
+                                ),
+                              _CallControl(
+                                icon: Icons.call_end,
+                                label: 'End',
+                                background: const Color(0xFFE53935),
+                                onTap: _closeCall,
+                              ),
+                            ],
                           ),
-                        if (widget.isVideo)
-                          _CallControl(
-                            icon: _cameraEnabled
-                                ? Icons.videocam
-                                : Icons.videocam_off,
-                            label: _cameraEnabled ? 'Camera' : 'Camera off',
-                            selected: !_cameraEnabled,
-                            onTap: _toggleCamera,
-                          ),
-                        _CallControl(
-                          icon: Icons.call_end,
-                          label: 'End',
-                          background: const Color(0xFFE53935),
-                          onTap: _closeCall,
-                        ),
-                      ],
-                    ),
                   ),
                 ),
               ],
