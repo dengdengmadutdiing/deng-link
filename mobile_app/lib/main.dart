@@ -45,7 +45,8 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   ThemeMode _themeMode = ThemeMode.light;
   String? _connectionError;
   Map<String, String>? _availableUpdate;
-  bool _updatePromptShown = false;
+  bool _updateBannerShown = false;
+  bool _isApplyingUpdate = false;
   String _language = 'English';
   bool _isRestoringSession = true;
   String? _sessionRestoreError;
@@ -53,11 +54,13 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   Future<void>? _heartbeatRequest;
   Timer? _healthPingTimer;
   Future<void>? _healthPingRequest;
+  StreamSubscription<Map<String, dynamic>>? _apiEventSubscription;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _apiEventSubscription = _api.events.listen(_handleApiEvent);
     if (kIsWeb) {
       try {
         clearBrowserMediaSession();
@@ -75,6 +78,18 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
     _startHealthPings();
     unawaited(_restoreSession());
     unawaited(_checkAppVersion());
+  }
+
+  void _handleApiEvent(Map<String, dynamic> event) {
+    if (event['type'] != 'session_expired' || !mounted) return;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+    setState(() {
+      _profile = null;
+      _connectionError = null;
+      _sessionRestoreError = null;
+      _isRestoringSession = false;
+    });
   }
 
   @override
@@ -225,7 +240,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
       }
       _availableUpdate = appInfo;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        unawaited(_showUpdatePrompt());
+        _showUpdateBanner();
       });
       WidgetsBinding.instance.scheduleFrame();
     } catch (error) {
@@ -233,48 +248,62 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _showUpdatePrompt() async {
+  void _showUpdateBanner() {
     final appInfo = _availableUpdate;
     final context = _navigatorKey.currentContext;
-    if (!mounted || _updatePromptShown || appInfo == null || context == null) {
+    final messenger = _messengerKey.currentState;
+    if (!mounted ||
+        _updateBannerShown ||
+        appInfo == null ||
+        context == null ||
+        messenger == null) {
       return;
     }
-    _updatePromptShown = true;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Update Available'),
-        content: SingleChildScrollView(
-          child: Text(
-            'Deng Link ${appInfo['latest_version']} is available.\n\n'
-            '${appInfo['release_notes']!.trim().isEmpty ? 'Install the latest version to get the newest improvements.' : appInfo['release_notes']!}',
-          ),
-        ),
+    _updateBannerShown = true;
+    final colors = Theme.of(context).colorScheme;
+    messenger.showMaterialBanner(
+      MaterialBanner(
+        leading: Icon(Icons.system_update_alt, color: colors.primary),
+        content: const Text('New update ready — Tap to apply'),
+        backgroundColor: colors.surface,
+        elevation: 2,
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
+            onPressed: () => messenger.hideCurrentMaterialBanner(),
             child: const Text('Later'),
           ),
           FilledButton(
-            onPressed: () async {
-              Navigator.pop(dialogContext);
-              try {
-                await _api.downloadAndInstallUpdate(appInfo['apk_url']!);
-                await _api.recordInstalledRelease(appInfo);
-                _messengerKey.currentState?.showSnackBar(
-                  const SnackBar(content: Text('Update download started.')),
-                );
-              } catch (error) {
-                _messengerKey.currentState?.showSnackBar(
-                  SnackBar(content: Text('$error')),
-                );
-              }
-            },
-            child: const Text('Update Now'),
+            onPressed: _isApplyingUpdate
+                ? null
+                : () => unawaited(_applyAvailableUpdate(appInfo)),
+            child: const Text('Apply'),
           ),
         ],
       ),
     );
+  }
+
+  Future<void> _applyAvailableUpdate(Map<String, String> appInfo) async {
+    if (_isApplyingUpdate) return;
+    setState(() => _isApplyingUpdate = true);
+    _messengerKey.currentState?.hideCurrentMaterialBanner();
+    try {
+      await _api.downloadAndInstallUpdate(appInfo['apk_url']!);
+      await _api.recordInstalledRelease(appInfo);
+      _messengerKey.currentState?.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Update download started. Follow Android’s installer prompt.',
+          ),
+        ),
+      ),
+    } catch (error) {
+      _messengerKey.currentState?.showSnackBar(
+        SnackBar(content: Text('$error')),
+      );
+    } finally {
+      if (mounted) setState(() => _isApplyingUpdate = false);
+    }
   }
 
   Future<void> _handleAuthenticated(Map<String, dynamic> profile) async {
@@ -420,6 +449,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_apiEventSubscription?.cancel());
     _heartbeatTimer?.cancel();
     _healthPingTimer?.cancel();
     unawaited(_api.dispose());

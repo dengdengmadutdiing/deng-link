@@ -98,7 +98,8 @@ JWT_SECRET = (
     or secrets.token_urlsafe(32)
 )
 JWT_ALGORITHM = "HS256"
-JWT_EXPIRATION_HOURS = 24
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 90
+ACCESS_TOKEN_REFRESH_GRACE = timedelta(days=7)
 FOUNDER_EMAIL = os.getenv(
     "FOUNDER_EMAIL",
     "dengdengmadutdiing@gmail.com",
@@ -2262,7 +2263,7 @@ def create_access_token(
             "sub": str(user_id),
             "sid": session_id,
             "iat": now,
-            "exp": now + timedelta(hours=JWT_EXPIRATION_HOURS),
+            "exp": now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
         },
         JWT_SECRET,
         algorithm=JWT_ALGORITHM,
@@ -2313,6 +2314,83 @@ def decode_access_token_claims(token: str) -> tuple[int, str]:
             detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+
+
+def refresh_access_token(token: str, connection: pymysql.Connection) -> str:
+    try:
+        payload = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM],
+            options={"verify_exp": False},
+        )
+        subject = payload.get("sub")
+        session_id = payload.get("sid")
+        expiration = payload.get("exp")
+        issued_at = payload.get("iat")
+        now = datetime.now(timezone.utc)
+        now_timestamp = now.timestamp()
+        if (
+            not isinstance(subject, str)
+            or not subject.isdigit()
+            or not isinstance(session_id, str)
+            or not isinstance(expiration, (int, float))
+            or not isinstance(issued_at, (int, float))
+            or issued_at > now_timestamp
+            or expiration > now_timestamp + ACCESS_TOKEN_EXPIRE_MINUTES * 60
+            or expiration < now_timestamp - ACCESS_TOKEN_REFRESH_GRACE.total_seconds()
+        ):
+            raise ValueError("Invalid token claims")
+        user_id = int(subject)
+    except (jwt.PyJWTError, ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT u.is_suspended
+            FROM deng_link_sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.session_id = %s AND s.user_id = %s AND s.revoked_at IS NULL
+            """,
+            (session_id, user_id),
+        )
+        session = cursor.fetchone()
+        if session is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="This login session has been revoked. Please sign in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if session[0]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account is suspended for a Community Standards "
+                "violation. Contact Help & Support to appeal.",
+            )
+        cursor.execute(
+            """
+            UPDATE deng_link_sessions SET last_active_at = NOW()
+            WHERE session_id = %s AND user_id = %s
+            """,
+            (session_id, user_id),
+        )
+    connection.commit()
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            "sub": str(user_id),
+            "sid": session_id,
+            "iat": now,
+            "exp": now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+        },
+        JWT_SECRET,
+        algorithm=JWT_ALGORITHM,
+    )
 
 
 def current_user_id(
@@ -3520,6 +3598,23 @@ def login(
     return {
         "token": create_access_token(user_id, connection, request=request),
         "user": profile_response(user),
+    }
+
+
+@app.post("/auth/refresh")
+def auth_refresh(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    connection: pymysql.Connection = Depends(get_db),
+) -> dict[str, str]:
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Bearer token required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return {
+        "token": refresh_access_token(credentials.credentials, connection),
+        "token_type": "bearer",
     }
 
 

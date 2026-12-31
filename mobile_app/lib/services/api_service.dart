@@ -19,6 +19,56 @@ class ApiException implements Exception {
   String toString() => message;
 }
 
+class _RefreshingHttpClient extends http.BaseClient {
+  _RefreshingHttpClient(this._inner, this._refreshAccessToken);
+
+  final http.Client _inner;
+  final Future<String?> Function() _refreshAccessToken;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final authorization = request.headers['Authorization'];
+    final retryRequest = request is http.Request
+        ? http.Request(request.method, request.url)
+          ..headers.addAll(request.headers)
+          ..body = request.body
+          ..encoding = request.encoding
+          ..followRedirects = request.followRedirects
+          ..maxRedirects = request.maxRedirects
+          ..persistentConnection = request.persistentConnection
+        : null;
+    final response = await _inner.send(request);
+    if (response.statusCode != 401 || authorization == null) {
+      return response;
+    }
+
+    final unauthorized = await http.Response.fromStream(response);
+    final refreshedToken = await _refreshAccessToken();
+    if (refreshedToken == null || retryRequest == null) {
+      return _streamedResponse(unauthorized);
+    }
+
+    retryRequest.headers['Authorization'] = 'Bearer $refreshedToken';
+    return _inner.send(retryRequest);
+  }
+
+  http.StreamedResponse _streamedResponse(http.Response response) {
+    return http.StreamedResponse(
+      Stream<List<int>>.value(response.bodyBytes),
+      response.statusCode,
+      contentLength: response.contentLength,
+      request: response.request,
+      headers: response.headers,
+      isRedirect: response.isRedirect,
+      persistentConnection: response.persistentConnection,
+      reasonPhrase: response.reasonPhrase,
+    );
+  }
+
+  @override
+  void close() => _inner.close();
+}
+
 class ApiService {
   static const _authTokenPreferenceKey = 'deng_link_auth_token_v1';
   static const _userProfilePreferenceKey = 'deng_link_user_profile_v1';
@@ -45,13 +95,18 @@ class ApiService {
 
   ApiService.forCurrentPlatform({http.Client? client})
     : baseUrl = 'https://deng-link-api.onrender.com',
-      _client = client ?? http.Client();
+      _transport = client ?? http.Client() {
+    _client = _RefreshingHttpClient(_transport, _refreshAccessToken);
+  }
 
   ApiService({required this.baseUrl, http.Client? client})
-    : _client = client ?? http.Client();
+    : _transport = client ?? http.Client() {
+    _client = _RefreshingHttpClient(_transport, _refreshAccessToken);
+  }
 
   final String baseUrl;
-  final http.Client _client;
+  final http.Client _transport;
+  late final http.Client _client;
   final StreamController<Map<String, dynamic>> _events =
       StreamController<Map<String, dynamic>>.broadcast();
   String? _token;
@@ -78,6 +133,7 @@ class ApiService {
   bool _shouldReconnect = false;
   bool _pollingIncomingCalls = false;
   Future<void>? _conversationPrefetchRequest;
+  Future<String?>? _tokenRefreshRequest;
   final Set<String> _deliveredIncomingCallIds = {};
   final List<Map<String, dynamic>> _pendingIncomingCallEvents = [];
 
@@ -731,6 +787,66 @@ class ApiService {
     _token = value;
   }
 
+  Future<String?> _refreshAccessToken() {
+    final pending = _tokenRefreshRequest;
+    if (pending != null) return pending;
+
+    late final Future<String?> refresh;
+    refresh = _performAccessTokenRefresh().whenComplete(() {
+      if (identical(_tokenRefreshRequest, refresh)) {
+        _tokenRefreshRequest = null;
+      }
+    });
+    _tokenRefreshRequest = refresh;
+    return refresh;
+  }
+
+  Future<String?> _performAccessTokenRefresh() async {
+    final token = _token;
+    if (token == null) return null;
+    try {
+      final response = await _transport
+          .post(
+            Uri.parse('$baseUrl/auth/refresh'),
+            headers: {'Authorization': 'Bearer $token'},
+          )
+          .timeout(const Duration(seconds: 15));
+      if (response.statusCode == 401) {
+        await clearStoredSession();
+        _events.add({'type': 'session_expired'});
+        return null;
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        debugPrint(
+          'Token refresh failed with HTTP ${response.statusCode}; keeping the saved session.',
+        );
+        return null;
+      }
+      final decoded = jsonDecode(response.body);
+      final refreshedToken = decoded is Map<String, dynamic>
+          ? decoded['token']
+          : null;
+      if (refreshedToken is! String || refreshedToken.isEmpty) {
+        debugPrint('Token refresh returned no usable access token.');
+        return null;
+      }
+      final preferences = await SharedPreferences.getInstance();
+      final saved = await preferences.setString(
+        _authTokenPreferenceKey,
+        refreshedToken,
+      );
+      if (!saved) {
+        debugPrint('Could not persist the refreshed access token.');
+        return null;
+      }
+      _token = refreshedToken;
+      return refreshedToken;
+    } on Object catch (error) {
+      debugPrint('Could not refresh the Deng Link session: $error');
+      return null;
+    }
+  }
+
   Future<void> _storeCachedUserProfile(Map<String, dynamic> profile) async {
     final preferences = await SharedPreferences.getInstance();
     final previousUserId = _cachedUserProfile?['id'];
@@ -1175,8 +1291,12 @@ class ApiService {
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       final detail = decoded is Map ? decoded['detail'] : null;
+      final message = detail is String ? detail : null;
       throw ApiException(
-        detail is String ? detail : 'Request failed (${response.statusCode}).',
+        message != null &&
+                message.toLowerCase().contains('invalid or expired token')
+            ? 'Please sign in again to continue.'
+            : message ?? 'Request failed (${response.statusCode}).',
         statusCode: response.statusCode,
       );
     }

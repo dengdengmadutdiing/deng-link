@@ -5747,17 +5747,19 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
               top: 8,
               right: 12,
               child: SafeArea(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => unawaited(_showOptions()),
-                  child: Container(
-                    width: 48,
-                    height: 48,
-                    decoration: const BoxDecoration(
-                      color: Colors.black45,
-                      shape: BoxShape.circle,
+                child: Material(
+                  color: Colors.black.withOpacity(0.55),
+                  shape: const CircleBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkResponse(
+                    onTap: () => unawaited(_showOptions()),
+                    containedInkWell: true,
+                    customBorder: const CircleBorder(),
+                    child: const SizedBox(
+                      width: 48,
+                      height: 48,
+                      child: Icon(Icons.more_vert, color: Colors.white),
                     ),
-                    child: const Icon(Icons.more_vert, color: Colors.white),
                   ),
                 ),
               ),

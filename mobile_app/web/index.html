@@ -75,6 +75,30 @@
       }
     })();
   </script>
+  <script>
+    (() => {
+      if (!('serviceWorker' in navigator)) return;
+
+      let hadController = Boolean(navigator.serviceWorker.controller);
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (hadController) window.location.reload();
+        hadController = true;
+      });
+
+      const checkForUpdate = () => {
+        if (document.visibilityState !== 'visible') return;
+        navigator.serviceWorker
+          .getRegistration()
+          .then((registration) => {
+            if (registration) return registration.update();
+          })
+          .catch(() => {});
+      };
+
+      window.addEventListener('load', checkForUpdate);
+      document.addEventListener('visibilitychange', checkForUpdate);
+    })();
+  </script>
 </head>
 <body>
   <a

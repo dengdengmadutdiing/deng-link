@@ -65,6 +65,47 @@ void main() {
     await restoredApi.dispose();
   });
 
+  test('refreshes an expired token and retries the original API request', () async {
+    var profileRequests = 0;
+    final client = MockClient((request) async {
+      if (request.url.path == '/login') {
+        return http.Response(
+          jsonEncode({
+            'token': 'old-token',
+            'user': {'id': 42, 'full_name': 'Test User'},
+          }),
+          200,
+        );
+      }
+      if (request.url.path == '/me' && profileRequests++ == 0) {
+        expect(request.headers['Authorization'], 'Bearer old-token');
+        return http.Response(
+          jsonEncode({'detail': 'Invalid or expired token'}),
+          401,
+        );
+      }
+      if (request.url.path == '/auth/refresh') {
+        expect(request.headers['Authorization'], 'Bearer old-token');
+        return http.Response(jsonEncode({'token': 'new-token'}), 200);
+      }
+      if (request.url.path == '/me') {
+        expect(request.headers['Authorization'], 'Bearer new-token');
+        return http.Response(
+          jsonEncode({'id': 42, 'full_name': 'Test User'}),
+          200,
+        );
+      }
+      return http.Response('Not found', 404);
+    });
+    final api = ApiService(baseUrl: 'http://127.0.0.1:8000', client: client);
+    await api.logIn(phoneOrEmail: 'test@example.test', password: 'password');
+
+    expect((await api.getCurrentUser())['id'], 42);
+    final preferences = await SharedPreferences.getInstance();
+    expect(preferences.getString('deng_link_auth_token_v1'), 'new-token');
+    await api.dispose();
+  });
+
   test(
     'persists friends, notifications, feeds and profile snapshots',
     () async {
