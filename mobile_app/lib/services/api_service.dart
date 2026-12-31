@@ -28,15 +28,7 @@ class _RefreshingHttpClient extends http.BaseClient {
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final authorization = request.headers['Authorization'];
-    final retryRequest = request is http.Request
-        ? http.Request(request.method, request.url)
-          ..headers.addAll(request.headers)
-          ..body = request.body
-          ..encoding = request.encoding
-          ..followRedirects = request.followRedirects
-          ..maxRedirects = request.maxRedirects
-          ..persistentConnection = request.persistentConnection
-        : null;
+    final retryRequest = _copyRequest(request);
     final response = await _inner.send(request);
     if (response.statusCode != 401 || authorization == null) {
       return response;
@@ -50,6 +42,17 @@ class _RefreshingHttpClient extends http.BaseClient {
 
     retryRequest.headers['Authorization'] = 'Bearer $refreshedToken';
     return _inner.send(retryRequest);
+  }
+
+  http.Request? _copyRequest(http.BaseRequest request) {
+    if (request is! http.Request) return null;
+    return http.Request(request.method, request.url)
+      ..headers.addAll(request.headers)
+      ..body = request.body
+      ..encoding = request.encoding
+      ..followRedirects = request.followRedirects
+      ..maxRedirects = request.maxRedirects
+      ..persistentConnection = request.persistentConnection;
   }
 
   http.StreamedResponse _streamedResponse(http.Response response) {

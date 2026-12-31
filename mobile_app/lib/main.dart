@@ -296,7 +296,7 @@ class _DengLinkAppState extends State<DengLinkApp> with WidgetsBindingObserver {
             'Update download started. Follow Android’s installer prompt.',
           ),
         ),
-      ),
+      );
     } catch (error) {
       _messengerKey.currentState?.showSnackBar(
         SnackBar(content: Text('$error')),
