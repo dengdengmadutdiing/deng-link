@@ -441,6 +441,8 @@ def ensure_call_status_values(cursor: Any) -> None:
             "'answered'",
             "'cancelled'",
             "'no_answer'",
+            "'not_picked'",
+            "'user_offline'",
             "'ended'",
         )
     ) and "'starting'" not in column_type:
@@ -451,7 +453,8 @@ def ensure_call_status_values(cursor: Any) -> None:
         ALTER TABLE deng_link_calls
         MODIFY COLUMN status ENUM(
             'starting', 'calling', 'ringing', 'accepted', 'declined',
-            'answered', 'ended', 'cancelled', 'no_answer'
+            'answered', 'ended', 'cancelled', 'no_answer', 'not_picked',
+            'user_offline'
         ) NOT NULL DEFAULT 'calling'
         """
     )
@@ -463,7 +466,7 @@ def ensure_call_status_values(cursor: Any) -> None:
         ALTER TABLE deng_link_calls
         MODIFY COLUMN status ENUM(
             'calling', 'ringing', 'accepted', 'declined', 'answered',
-            'cancelled', 'no_answer', 'ended'
+            'cancelled', 'no_answer', 'not_picked', 'user_offline', 'ended'
         ) NOT NULL DEFAULT 'calling'
         """
     )
@@ -810,7 +813,8 @@ def initialize_database() -> None:
                     recipient_id BIGINT UNSIGNED NOT NULL,
                     call_type ENUM('audio', 'video') NOT NULL,
                     status ENUM('calling', 'ringing', 'accepted', 'declined',
-                                'answered', 'cancelled', 'no_answer', 'ended')
+                                'answered', 'cancelled', 'no_answer', 'not_picked',
+                                'user_offline', 'ended')
                         NOT NULL DEFAULT 'calling',
                     incoming_notified_at DATETIME NULL DEFAULT NULL,
                     answered_at TIMESTAMP NULL DEFAULT NULL,
@@ -2800,6 +2804,19 @@ class CallEndRequest(BaseModel):
     action: Literal["reject", "busy", "hangup"] = "hangup"
 
 
+def _is_user_online(connection: pymysql.Connection, user_id: int) -> bool:
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT last_seen_at >= NOW() - INTERVAL 30 SECOND
+            FROM users WHERE id = %s
+            """,
+            (user_id,),
+        )
+        result = cursor.fetchone()
+    return result is not None and bool(result[0])
+
+
 def _call_for_participant(
     connection: pymysql.Connection,
     call_id: str,
@@ -2905,7 +2922,7 @@ async def _refresh_call_state(
     with connection.cursor() as cursor:
         cursor.execute(
             """
-            UPDATE deng_link_calls SET status = 'no_answer'
+            UPDATE deng_link_calls SET status = 'not_picked'
             WHERE call_id = %s AND status IN ('calling', 'ringing')
               AND expires_at <= NOW()
             """,
@@ -2977,6 +2994,8 @@ async def start_call(
     _require_message_user(connection, user_id, request.to_user_id)
     _require_friendship(connection, user_id, request.to_user_id)
     call_id = uuid4().hex
+    recipient_online = _is_user_online(connection, request.to_user_id)
+    initial_status = "ringing" if recipient_online else "user_offline"
     try:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -2992,8 +3011,8 @@ async def start_call(
                     user_id,
                     request.to_user_id,
                     request.call_type,
-                    "ringing",
-                    60,
+                    initial_status,
+                    35,
                 ),
             )
         connection.commit()
@@ -3007,7 +3026,7 @@ async def start_call(
     return {
         "call_id": call_id,
         "call_type": request.call_type,
-        "status": "ringing",
+        "status": initial_status,
     }
 
 
@@ -3026,7 +3045,7 @@ async def get_incoming_calls(
                 LEFT JOIN users u ON u.id = c.caller_id
                 WHERE c.recipient_id = %s
                   AND c.status = 'ringing'
-                  AND c.created_at >= NOW() - INTERVAL 60 SECOND
+                  AND c.created_at >= NOW() - INTERVAL 45 SECOND
                   AND c.expires_at > NOW()
                 ORDER BY c.created_at DESC
                 """,
@@ -3147,7 +3166,14 @@ async def send_call_signal(
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     call = await _refresh_call_state(connection, call_id, user_id)
-    if call["status"] in {"declined", "cancelled", "no_answer", "ended"}:
+    if call["status"] in {
+        "declined",
+        "cancelled",
+        "no_answer",
+        "not_picked",
+        "user_offline",
+        "ended",
+    }:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This call has already ended",
@@ -3204,7 +3230,14 @@ async def respond_to_call(
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     call = await _refresh_call_state(connection, call_id, user_id)
-    if call["status"] in {"declined", "cancelled", "no_answer", "ended"}:
+    if call["status"] in {
+        "declined",
+        "cancelled",
+        "no_answer",
+        "not_picked",
+        "user_offline",
+        "ended",
+    }:
         return {"status": call["status"]}
 
     action = request.action
@@ -3257,7 +3290,7 @@ async def respond_to_call(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only the caller can report a missed call",
             )
-        next_status = "no_answer"
+        next_status = "not_picked"
         signal_action = "hangup"
         payload = {}
         allowed_status = "'calling', 'ringing'"
@@ -3286,11 +3319,11 @@ async def respond_to_call(
                 action == "answer" and call["status"] == "accepted"
             )
             if updated:
-                if next_status in {"declined", "no_answer"}:
+                if next_status in {"declined", "not_picked"}:
                     call_log_id = _record_call_log(
                         cursor,
                         call,
-                        "missed" if next_status == "no_answer" else "cancelled",
+                        "missed" if next_status == "not_picked" else "cancelled",
                     )
                 signal_id = _insert_call_signal(
                     cursor,
@@ -3342,7 +3375,14 @@ async def end_call(
     connection: pymysql.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     call = await _refresh_call_state(connection, call_id, user_id)
-    if call["status"] in {"declined", "cancelled", "no_answer", "ended"}:
+    if call["status"] in {
+        "declined",
+        "cancelled",
+        "no_answer",
+        "not_picked",
+        "user_offline",
+        "ended",
+    }:
         return {"status": call["status"]}
     if request.action in {"reject", "busy"} and user_id != call["recipient_id"]:
         raise HTTPException(
@@ -3352,9 +3392,7 @@ async def end_call(
     recipient_id = (
         call["recipient_id"] if user_id == call["caller_id"] else call["caller_id"]
     )
-    next_status = (
-        "declined" if request.action in {"reject", "busy"} else "ended"
-    )
+    next_status = "declined" if request.action == "reject" else "ended"
     call_log_id: int | None = None
     try:
         with connection.cursor() as cursor:
@@ -3362,7 +3400,8 @@ async def end_call(
                 """
                 UPDATE deng_link_calls SET status = %s
                 WHERE call_id = %s AND status NOT IN
-                    ('declined', 'cancelled', 'no_answer', 'ended')
+                    ('declined', 'cancelled', 'no_answer', 'not_picked',
+                     'user_offline', 'ended')
                 """,
                 (next_status, call_id),
             )
@@ -13332,6 +13371,7 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                     continue
                 call_log_id: int | None = None
                 signal_id: int
+                offline_recipient = False
                 try:
                     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
                         cursor.execute(
@@ -13351,22 +13391,36 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                                     status_code=status.HTTP_404_NOT_FOUND,
                                     detail="Call not found",
                                 )
+                            recipient_online = _is_user_online(
+                                connection,
+                                recipient_id,
+                            )
+                            call_status = (
+                                "ringing" if recipient_online else "user_offline"
+                            )
+                            offline_recipient = not recipient_online
                             cursor.execute(
                                 """
                                 INSERT INTO deng_link_calls
                                     (call_id, caller_id, recipient_id, call_type,
                                      status, expires_at)
-                                VALUES (%s, %s, %s, %s, 'ringing',
-                                        TIMESTAMPADD(SECOND, 60, NOW()))
+                                VALUES (%s, %s, %s, %s, %s,
+                                        TIMESTAMPADD(SECOND, 35, NOW()))
                                 """,
-                                (call_id, user_id, recipient_id, call_type),
+                                (
+                                    call_id,
+                                    user_id,
+                                    recipient_id,
+                                    call_type,
+                                    call_status,
+                                ),
                             )
                             call = {
                                 "call_id": call_id,
                                 "caller_id": user_id,
                                 "recipient_id": recipient_id,
                                 "call_type": call_type,
-                                "status": "ringing",
+                                "status": call_status,
                                 "answered_at": None,
                             }
                         elif (
@@ -13378,7 +13432,25 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                                 status_code=status.HTTP_403_FORBIDDEN,
                                 detail="Call participants do not match",
                             )
-                        if call["status"] not in {"calling", "ringing", "accepted", "answered"}:
+                        if offline_recipient:
+                            connection.commit()
+                            await websocket.send_json(
+                                {
+                                    "type": "call_signal",
+                                    "call_id": call_id,
+                                    "call_type": call_type,
+                                    "sender_id": recipient_id,
+                                    "action": "unavailable",
+                                    "status": "user_offline",
+                                }
+                            )
+                            continue
+                        if call["status"] not in {
+                            "calling",
+                            "ringing",
+                            "accepted",
+                            "answered",
+                        }:
                             raise HTTPException(
                                 status_code=status.HTTP_409_CONFLICT,
                                 detail="This call has already ended",
@@ -13419,21 +13491,24 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int):
                                     status_code=status.HTTP_403_FORBIDDEN,
                                     detail="Only the recipient can decline this call",
                                 )
+                            response_status = (
+                                "declined" if action == "reject" else "ended"
+                            )
                             cursor.execute(
                                 """
-                                UPDATE deng_link_calls SET status = 'declined'
+                                UPDATE deng_link_calls SET status = %s
                                 WHERE call_id = %s
                                   AND status IN ('calling', 'ringing')
                                   AND expires_at > NOW()
                                 """,
-                                (call_id,),
+                                (response_status, call_id),
                             )
                             if cursor.rowcount == 0:
                                 raise HTTPException(
                                     status_code=status.HTTP_409_CONFLICT,
                                     detail="This call can no longer be declined",
                                 )
-                            call["status"] = "declined"
+                            call["status"] = response_status
                             call_log_id = _record_call_log(
                                 cursor,
                                 call,

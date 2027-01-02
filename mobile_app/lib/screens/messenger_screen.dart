@@ -22,6 +22,21 @@ import '../widgets/input_language_picker.dart';
 import '../widgets/responsive_app_frame.dart';
 import 'call_screen.dart';
 
+String _safeMessengerError(Object error) {
+  if (error is ApiException) return _safeMessengerMessage(error.message);
+  if (error is TimeoutException) {
+    return 'The request timed out. Please try again.';
+  }
+  return 'Something went wrong. Please try again.';
+}
+
+String _safeMessengerMessage(String message) {
+  if (message.contains('TimeoutException')) {
+    return 'The request timed out. Please try again.';
+  }
+  return message;
+}
+
 enum _ChatAttachmentSource {
   galleryPhoto,
   galleryVideo,
@@ -190,7 +205,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
       try {
         final conversations = await widget.api
             .getConversations()
-            .timeout(const Duration(seconds: 5));
+            .timeout(const Duration(seconds: 25));
         if (!mounted) return;
         setState(() {
           _conversations = conversations;
@@ -226,7 +241,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     required String label,
   }) async {
     try {
-      return await request.timeout(const Duration(seconds: 5));
+      return await request.timeout(const Duration(seconds: 25));
     } on TimeoutException {
       debugPrint('$label refresh timed out; keeping cached data.');
     } on Object catch (error) {
@@ -699,7 +714,7 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final response = await widget.api
           .getChatSettings(_friendId)
-          .timeout(const Duration(seconds: 5));
+          .timeout(const Duration(seconds: 25));
       final settings = response['settings'] as Map<String, dynamic>;
       var isUnlocked = response['has_chat_lock'] != true;
       if (!isUnlocked && mounted) {
@@ -743,9 +758,7 @@ class _ChatScreenState extends State<ChatScreen> {
       setState(() {
         _loading = false;
         _loadError = _messages.isEmpty
-            ? error is ApiException
-                  ? error.message
-                  : '$error'
+            ? _safeMessengerError(error)
             : null;
       });
     }
@@ -790,7 +803,7 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final messages = await widget.api
           .getMessages(_friendId)
-          .timeout(const Duration(seconds: 5));
+          .timeout(const Duration(seconds: 25));
       if (!mounted) return;
       setState(() {
         _messages
@@ -807,7 +820,7 @@ class _ChatScreenState extends State<ChatScreen> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _loadError = error is ApiException ? error.message : '$error';
+        _loadError = _safeMessengerError(error);
       });
       if (_messages.isNotEmpty) _scrollToLatest(animate: false);
     }
@@ -1027,7 +1040,7 @@ class _ChatScreenState extends State<ChatScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_messageScrollController.hasClients) return;
       final position = _messageScrollController.position;
-      final target = position.maxScrollExtent;
+      final target = position.minScrollExtent;
       if (animate) {
         unawaited(
           _messageScrollController.animateTo(
@@ -1755,22 +1768,28 @@ class _ChatScreenState extends State<ChatScreen> {
               child: _isLocked
                   ? _loadError != null
                         ? _SimpleError(
-                            message: _loadError!,
+                            message: _safeMessengerMessage(_loadError!),
                             onRetry: _prepareConversation,
                           )
                         : const Center(child: CircularProgressIndicator())
                   : _loading
                   ? const Center(child: CircularProgressIndicator())
                   : _loadError != null && _messages.isEmpty
-                  ? _SimpleError(message: _loadError!, onRetry: _loadMessages)
+                  ? _SimpleError(
+                      message: _safeMessengerMessage(_loadError!),
+                      onRetry: _loadMessages,
+                    )
                   : _visibleMessages.isEmpty
                   ? const Center(child: Text('Say hello to start chatting.'))
                   : ListView.builder(
                       controller: _messageScrollController,
+                      reverse: true,
                       padding: const EdgeInsets.all(14),
                       itemCount: _visibleMessages.length,
                       itemBuilder: (context, index) {
-                        final message = _visibleMessages[index];
+                        final message = _visibleMessages[
+                          _visibleMessages.length - index - 1
+                        ];
                         final mine =
                             message['sender_id'] == widget.currentUserId;
                         return _MessageBubble(
@@ -1797,7 +1816,7 @@ class _ChatScreenState extends State<ChatScreen> {
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 14),
                 child: Text(
-                  statusError,
+                  _safeMessengerMessage(statusError),
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
               ),
@@ -2246,7 +2265,7 @@ class _ChatSettingsScreenState extends State<ChatSettingsScreen> {
                 children: [
                   if (_error != null)
                     MaterialBanner(
-                      content: Text(_error!),
+                      content: Text(_safeMessengerMessage(_error!)),
                       actions: [
                         TextButton(
                           onPressed: _loadSettings,
@@ -2793,7 +2812,11 @@ Future<void> _openChatMedia(BuildContext context, String url) async {
   } on Object catch (error) {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not open this attachment: $error')),
+        SnackBar(
+          content: Text(
+            'Could not open this attachment: ${_safeMessengerError(error)}',
+          ),
+        ),
       );
     }
   }

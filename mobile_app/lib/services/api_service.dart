@@ -2790,7 +2790,7 @@ class ApiService {
       await _client.get(
         Uri.parse('$baseUrl/calls/incoming'),
         headers: _authorizedHeaders(),
-      ).timeout(const Duration(seconds: 15)),
+      ).timeout(const Duration(seconds: 25)),
       'calls',
     );
   }

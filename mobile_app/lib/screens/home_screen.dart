@@ -162,7 +162,7 @@ class _HomeScreenState extends State<HomeScreen> {
         (_) => unawaited(_pollLiveData()),
       );
       _incomingCallPollTimer = Timer.periodic(
-        const Duration(seconds: 2),
+        const Duration(milliseconds: 1500),
         (_) => unawaited(_pollIncomingCalls()),
       );
       unawaited(_pollIncomingCalls());
@@ -651,13 +651,13 @@ class _HomeScreenState extends State<HomeScreen> {
     _pollingIncomingCalls = true;
     try {
       final calls = await widget.api.getIncomingCalls().timeout(
-        const Duration(seconds: 15),
+        const Duration(seconds: 25),
       );
       for (final call in calls) {
         unawaited(_handleIncomingCall(call));
       }
-    } on Object {
-      // Socket delivery remains active; the next poll retries silently.
+    } on Object catch (error) {
+      debugPrint('Incoming call poll failed; the next poll will retry: $error');
     } finally {
       _pollingIncomingCalls = false;
     }
@@ -2905,7 +2905,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               Positioned(
                 top: 4,
-                right: 12,
+                left: 64,
                 child: SafeArea(
                   child: FilledButton.icon(
                     onPressed: () =>
@@ -5503,7 +5503,7 @@ class _ReelPage extends StatefulWidget {
 class _ReelPageState extends State<_ReelPage> with RouteAware {
   VideoPlayerController? _controller;
   String? _videoError;
-  bool _isMuted = false;
+  bool _isMuted = true;
   bool _isVisible = false;
   double _visibleFraction = 0;
   int _visibilityGeneration = 0;
@@ -5606,7 +5606,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
         unawaited(previousController.dispose());
       }
       _videoError = null;
-      _isMuted = false;
+      _isMuted = true;
       _initializeVideo();
     }
   }
@@ -5614,22 +5614,36 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
   Future<void> _initializeVideo() async {
     final mediaUrl = widget.post['media_url'] as String?;
     if (mediaUrl == null || widget.post['media_type'] != 'video') return;
-    final controller = VideoPlayerController.networkUrl(
-      Uri.parse(_absoluteMediaUrl(widget.baseUrl, mediaUrl)),
-    );
+    final videoUrl = _absoluteMediaUrl(widget.baseUrl, mediaUrl);
+    final uri = Uri.tryParse(videoUrl);
+    if (uri == null || !uri.hasScheme) {
+      if (mounted) {
+        setState(() => _videoError = 'Unable to load this clip. Please retry.');
+      }
+      return;
+    }
+    final controller = VideoPlayerController.networkUrl(uri);
     _controller = controller;
     FeedVideoPlayback.register(controller);
     try {
-      await controller.initialize();
+      await controller
+          .initialize()
+          .timeout(const Duration(seconds: 25));
       await controller.setLooping(true);
-      await controller.setVolume(_isMuted ? 0.0 : 1.0);
+      await controller.setVolume(0.0);
       if (!mounted || !identical(controller, _controller)) return;
       if (_isVisible) {
         await _playVisibleController(controller);
+        if (FeedVideoPlayback.hasUserGesture) {
+          await _enableAudiblePlayback();
+        }
       }
       if (mounted) setState(() {});
     } catch (error) {
       if (mounted && identical(controller, _controller)) {
+        FeedVideoPlayback.unregister(controller);
+        await controller.dispose();
+        _controller = null;
         setState(() => _videoError = 'Unable to load this clip. Please retry.');
       }
     }
@@ -5643,9 +5657,11 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
         await controller.pause();
         clearBrowserMediaSession();
       } else {
-        await controller.setVolume(_isMuted ? 0.0 : 1.0);
+        final unmute = FeedVideoPlayback.hasUserGesture;
+        await controller.setVolume(unmute || !_isMuted ? 1.0 : 0.0);
         await controller.play();
         clearBrowserMediaSession();
+        if (unmute && mounted) setState(() => _isMuted = false);
       }
       if (mounted) setState(() {});
     } catch (error) {
@@ -5674,6 +5690,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
   void dispose() {
     feedVideoRouteObserver.unsubscribe(this);
     final controller = _controller;
+    _controller = null;
     if (controller != null) {
       FeedVideoPlayback.unregister(controller);
       unawaited(controller.dispose());
@@ -5713,26 +5730,50 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
         ),
       );
     }
+    final posterUrl = cloudinaryVideoPosterUrl(
+      _absoluteMediaUrl(widget.baseUrl, mediaUrl),
+    );
+    final poster = posterUrl == null
+        ? const SizedBox.expand()
+        : Image.network(
+            posterUrl,
+            fit: BoxFit.cover,
+            errorBuilder: (context, error, stackTrace) =>
+                const SizedBox.expand(),
+          );
     if (_videoError != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Text(
-            'Unable to play this reel: $_videoError',
-            style: const TextStyle(color: Colors.white),
-            textAlign: TextAlign.center,
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          poster,
+          Center(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Text(
+                'Unable to play this reel: $_videoError',
+                style: const TextStyle(color: Colors.white),
+                textAlign: TextAlign.center,
+              ),
+            ),
           ),
-        ),
+        ],
       );
     }
     if (controller == null || !controller.value.isInitialized) {
-      return const Center(child: CircularProgressIndicator());
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          poster,
+          const Center(child: CircularProgressIndicator()),
+        ],
+      );
     }
     return GestureDetector(
       onTap: () => unawaited(_togglePlayback()),
       child: Stack(
         fit: StackFit.expand,
         children: [
+          poster,
           Center(
             child: FittedBox(
               fit: BoxFit.cover,

@@ -1102,7 +1102,7 @@ void main() {
 
     final listView = tester.widget<ListView>(find.byType(ListView));
     final position = listView.controller!.position;
-    expect(position.pixels, closeTo(position.maxScrollExtent, 1));
+    expect(position.pixels, closeTo(position.minScrollExtent, 1));
     expect(find.text('Cached chat message 39'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());

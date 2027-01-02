@@ -21,6 +21,20 @@ class FeedVideoPlayback {
     if (_hasUserGesture) return;
     _hasUserGesture = true;
     _userGestureController.add(true);
+    unawaited(_unlockActiveVideoAudio());
+  }
+
+  static Future<void> _unlockActiveVideoAudio() async {
+    for (final controller in _controllers.toList()) {
+      if (!controller.value.isInitialized || !controller.value.isPlaying) {
+        continue;
+      }
+      try {
+        await controller.setVolume(1.0);
+      } on Object catch (error) {
+        debugPrint('Could not unlock active video audio: $error');
+      }
+    }
   }
 
   static void register(VideoPlayerController controller) {

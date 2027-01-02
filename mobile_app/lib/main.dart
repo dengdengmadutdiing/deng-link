@@ -80,7 +80,7 @@ class _AndroidSiteAppState extends State<AndroidSiteApp> {
           }
         });
       }
-      await _controller.loadRequest(Uri.parse('https://pages.dev'));
+      await _controller.loadRequest(Uri.parse('https://deng-link.pages.dev'));
     } on Object {
       if (mounted) setState(() => _failed = true);
     }

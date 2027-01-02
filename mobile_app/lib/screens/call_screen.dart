@@ -90,6 +90,12 @@ class _CallScreenState extends State<CallScreen> {
       _error = widget.initialError;
       return;
     }
+    if (widget.initialStatus == 'user_offline') {
+      _ended = true;
+      _callStatus = 'user_offline';
+      _terminalStatus = 'User is not Online';
+      return;
+    }
     final initialSignalId = int.tryParse(
       '${widget.initialSignal?['signal_id']}',
     );
@@ -314,11 +320,17 @@ class _CallScreenState extends State<CallScreen> {
           }
           break;
         case 'declined':
-        case 'cancelled':
           await _finishWithStatus('Call Declined');
           break;
+        case 'cancelled':
+          await _finishWithStatus('Call ended');
+          break;
+        case 'user_offline':
+          await _finishWithStatus('User is not Online');
+          break;
+        case 'not_picked':
         case 'no_answer':
-          await _finishWithStatus('Call Not Answered');
+          await _finishWithStatus('Call not Picked');
           break;
         case 'ended':
           await _finishWithStatus('Call ended');
@@ -341,7 +353,8 @@ class _CallScreenState extends State<CallScreen> {
         _terminalStatus = message;
         _callStatus = switch (message) {
           'Call Declined' => 'declined',
-          'Call Not Answered' => 'no_answer',
+          'Call not Picked' => 'not_picked',
+          'User is not Online' => 'user_offline',
           _ => 'ended',
         };
       });
@@ -443,11 +456,15 @@ class _CallScreenState extends State<CallScreen> {
         if (!_handledSignalIds.add(signalId)) return;
       }
       if (event['action'] == 'unavailable') {
-        await _finishWithStatus('Call Not Answered');
+        await _finishWithStatus('User is not Online');
         return;
       }
-      if (event['action'] == 'reject' || event['action'] == 'busy') {
+      if (event['action'] == 'reject') {
         await _finishWithStatus('Call Declined');
+        return;
+      }
+      if (event['action'] == 'busy') {
+        await _finishWithStatus('Call ended');
         return;
       }
       if (event['action'] == 'hangup') {
@@ -652,6 +669,7 @@ class _CallScreenState extends State<CallScreen> {
     if (_callStatus == 'calling') return 'Calling...';
     if (_callStatus == 'ringing') return 'Ringing...';
     if (_callStatus == 'answered') return 'Connecting...';
+    if (_callStatus == 'user_offline') return 'User is not Online';
     return widget.isIncoming ? 'Connecting...' : 'Calling...';
   }
 

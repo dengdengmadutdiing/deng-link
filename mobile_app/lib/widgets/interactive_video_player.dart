@@ -8,6 +8,20 @@ import 'package:visibility_detector/visibility_detector.dart';
 import 'feed_video_route_observer.dart';
 import '../utils/media_session.dart';
 
+String? cloudinaryVideoPosterUrl(String videoUrl) {
+  final uri = Uri.tryParse(videoUrl);
+  if (uri == null ||
+      (uri.host != 'cloudinary.com' &&
+          !uri.host.endsWith('.cloudinary.com')) ||
+      !uri.path.contains('/video/upload/')) {
+    return null;
+  }
+  final path = uri.path
+      .replaceFirst('/video/upload/', '/video/upload/so_0/')
+      .replaceFirst(RegExp(r'\.[^./]+$'), '.jpg');
+  return uri.replace(path: path).toString();
+}
+
 class InteractiveVideoPlayer extends StatefulWidget {
   const InteractiveVideoPlayer({
     required this.url,
@@ -95,13 +109,22 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
   }
 
   Future<void> _initialize() async {
-    final controller = VideoPlayerController.networkUrl(Uri.parse(widget.url));
+    final uri = Uri.tryParse(widget.url);
+    if (uri == null || !uri.hasScheme) {
+      if (mounted) {
+        setState(() => _error = 'Unable to load this video. Please try again.');
+      }
+      return;
+    }
+    final controller = VideoPlayerController.networkUrl(uri);
     _controller = controller;
     controller.addListener(_handleVideoValue);
     FeedVideoPlayback.register(controller);
     try {
-      await controller.initialize();
-      await controller.setVolume(1.0);
+      await controller
+          .initialize()
+          .timeout(const Duration(seconds: 25));
+      await controller.setVolume(0.0);
       if (!mounted || !identical(controller, _controller)) return;
       _readyForAutoPlay = true;
       setState(() {});
@@ -109,6 +132,11 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
         await _autoPlayIfVisible();
       }
     } catch (error) {
+      if (identical(controller, _controller)) {
+        FeedVideoPlayback.unregister(controller);
+        controller.removeListener(_handleVideoValue);
+        await controller.dispose();
+      }
       if (mounted && identical(controller, _controller)) {
         setState(() => _error = 'Unable to load this video. Please try again.');
       }
@@ -128,9 +156,12 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     }
     _autoPlayInProgress = controller;
     try {
-      await controller.setVolume(1.0);
+      await controller.setVolume(0.0);
       await controller.play();
       clearBrowserMediaSession();
+      if (FeedVideoPlayback.hasUserGesture) {
+        await controller.setVolume(1.0);
+      }
     } catch (error) {
       if (kIsWeb && !FeedVideoPlayback.hasUserGesture) {
         try {
@@ -174,6 +205,9 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
         await controller.pause();
         clearBrowserMediaSession();
       } else {
+        if (FeedVideoPlayback.hasUserGesture) {
+          await controller.setVolume(1.0);
+        }
         await controller.play();
         clearBrowserMediaSession();
       }
@@ -227,6 +261,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     feedVideoRouteObserver.unsubscribe(this);
     unawaited(_userGestureSubscription?.cancel());
     final controller = _controller;
+    _controller = null;
     if (controller != null) {
       controller.removeListener(_handleVideoValue);
       FeedVideoPlayback.unregister(controller);
@@ -238,7 +273,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final poster = _cloudinaryPosterUrl(widget.url);
+    final poster = cloudinaryVideoPosterUrl(widget.url);
     late final Widget content;
     if (_error != null) {
       content = ClipRRect(
@@ -322,19 +357,6 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
     );
   }
 
-  String? _cloudinaryPosterUrl(String videoUrl) {
-    final uri = Uri.tryParse(videoUrl);
-    if (uri == null ||
-        !uri.host.endsWith('cloudinary.com') ||
-        !uri.path.contains('/video/upload/')) {
-      return null;
-    }
-    final path = uri.path
-        .replaceFirst('/video/upload/', '/video/upload/so_0/')
-        .replaceFirst(RegExp(r'\.[^./]+$'), '.jpg');
-    return uri.replace(path: path).toString();
-  }
-
   Widget _buildControls(
     VideoPlayerController controller, {
     bool fullscreen = false,
@@ -344,7 +366,7 @@ class _InteractiveVideoPlayerState extends State<InteractiveVideoPlayer>
       builder: (context, value, _) => Stack(
         fit: StackFit.expand,
         children: [
-          _posterBackground(_cloudinaryPosterUrl(widget.url)),
+          _posterBackground(cloudinaryVideoPosterUrl(widget.url)),
           FittedBox(
             fit: fullscreen ? BoxFit.contain : BoxFit.cover,
             child: SizedBox(
