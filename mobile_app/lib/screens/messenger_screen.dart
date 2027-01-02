@@ -47,9 +47,7 @@ enum _ChatAttachmentSource {
 }
 
 class _ChatPrivacyProtection {
-  static const MethodChannel _channel = MethodChannel(
-    'deng_link/chat_privacy',
-  );
+  static const MethodChannel _channel = MethodChannel('deng_link/chat_privacy');
   static int _activeScreens = 0;
   static Future<void> _pendingTransition = Future<void>.value();
 
@@ -79,8 +77,7 @@ class _ChatPrivacyProtection {
   static Future<void> _setEnabled(bool enabled) async {
     try {
       if (enabled) {
-      } else {
-      }
+      } else {}
     } on Object catch (error) {
       debugPrint('Could not update ScreenProtector for Link Chat: $error');
     }
@@ -126,9 +123,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
   void initState() {
     super.initState();
     unawaited(_ChatPrivacyProtection.enter());
-    _conversations = widget.api.cachedConversations
-        .map((conversation) => Map<String, dynamic>.of(conversation))
-        .toList();
+    _conversations = _mergeConversationUsers(
+      widget.api.cachedConversations,
+      widget.api.cachedFriends,
+    );
     _activeUsers = _mergeActiveUsers(
       widget.api.cachedActiveUsers,
       widget.api.cachedFriends,
@@ -203,18 +201,23 @@ class _MessengerScreenState extends State<MessengerScreen> {
       if (!_hasLoadedConversations) await _loadCachedConversations();
       if (!mounted) return;
       try {
-        final conversations = await widget.api
-            .getConversations()
-            .timeout(const Duration(seconds: 25));
+        final conversations = await widget.api.getConversations().timeout(
+          const Duration(seconds: 25),
+        );
         if (!mounted) return;
         setState(() {
-          _conversations = conversations;
+          _conversations = _mergeConversationUsers(conversations, [
+            ...widget.api.cachedFriends,
+            ..._activeUsers,
+          ]);
           _hasLoadedConversations = true;
         });
       } on TimeoutException {
         debugPrint('Conversation refresh timed out; keeping cached messages.');
       } on Object catch (error) {
-        debugPrint('Conversation refresh failed; keeping cached messages: $error');
+        debugPrint(
+          'Conversation refresh failed; keeping cached messages: $error',
+        );
       }
     } finally {
       _refreshingConversations = false;
@@ -250,6 +253,33 @@ class _MessengerScreenState extends State<MessengerScreen> {
     return fallback;
   }
 
+  Map<String, dynamic> _mergeUserPresence(
+    Map<String, dynamic> existing,
+    Map<String, dynamic> other,
+  ) {
+    final existingLastActive =
+        existing['last_active_at'] ?? existing['last_seen_at'];
+    final otherLastActive = other['last_active_at'] ?? other['last_seen_at'];
+    final existingActiveTime = _parseTimestamp(existingLastActive);
+    final otherActiveTime = _parseTimestamp(otherLastActive);
+    final lastActive =
+        otherActiveTime != null &&
+            (existingActiveTime == null ||
+                otherActiveTime.isAfter(existingActiveTime))
+        ? otherLastActive
+        : existingLastActive;
+    final merged = {
+      ...other,
+      ...existing,
+      'last_active_at': lastActive,
+      'is_online': existing['is_online'] ?? other['is_online'],
+    };
+    if (lastActive != null) {
+      merged['is_online'] = _isOnline(merged);
+    }
+    return merged;
+  }
+
   List<Map<String, dynamic>> _mergeActiveUsers(
     List<Map<String, dynamic>> users,
     List<Map<String, dynamic>> friends,
@@ -261,15 +291,101 @@ class _MessengerScreenState extends State<MessengerScreen> {
     for (final friend in friends) {
       final id = friend['id'];
       if (id == null) continue;
-      merged.putIfAbsent(
-        '$id',
-        () => {
-          ...friend,
-          'is_online': friend['is_online'] == true,
-        },
-      );
+      final existing = merged['$id'];
+      if (existing == null) {
+        merged['$id'] = {...friend, 'is_online': friend['is_online'] == true};
+        continue;
+      }
+      merged['$id'] = _mergeUserPresence(existing, friend);
     }
     return merged.values.toList();
+  }
+
+  List<Map<String, dynamic>> _mergeConversationUsers(
+    List<Map<String, dynamic>> conversations,
+    List<Map<String, dynamic>> friends,
+  ) {
+    final merged = <String, Map<String, dynamic>>{
+      for (final conversation in conversations)
+        if (conversation['id'] != null || conversation['peer_id'] != null)
+          '${conversation['peer_id'] ?? conversation['id']}':
+              Map<String, dynamic>.of(conversation),
+    };
+    for (final friend in friends) {
+      final id = friend['id'];
+      if (id == null) continue;
+      final existing = merged['$id'];
+      if (existing == null) {
+        merged['$id'] = {
+          ...friend,
+          'peer_id': id,
+          'last_message_preview':
+              friend['last_message_preview'] ?? 'Start a conversation',
+          'last_message_at': friend['last_message_at'],
+          'unread_count': friend['unread_count'] ?? 0,
+        };
+        continue;
+      }
+      merged['$id'] = _mergeUserPresence(existing, friend);
+    }
+    return merged.values.toList();
+  }
+
+  DateTime? _parseTimestamp(Object? value) {
+    if (value == null) return null;
+    final raw = '$value';
+    final parsed = DateTime.tryParse(raw);
+    if (parsed == null) return null;
+    if (RegExp(r'(?:Z|[+-]\d{2}:\d{2})$', caseSensitive: false).hasMatch(raw)) {
+      return parsed.toLocal();
+    }
+    return DateTime.utc(
+      parsed.year,
+      parsed.month,
+      parsed.day,
+      parsed.hour,
+      parsed.minute,
+      parsed.second,
+      parsed.millisecond,
+      parsed.microsecond,
+    ).toLocal();
+  }
+
+  bool _isOnline(Map<String, dynamic> user) {
+    final lastActive = _parseTimestamp(
+      user['last_active_at'] ?? user['last_seen_at'],
+    );
+    if (lastActive == null) return user['is_online'] == true;
+    final elapsed = DateTime.now().difference(lastActive.toLocal());
+    return elapsed <= const Duration(minutes: 2);
+  }
+
+  String _activeStatus(Map<String, dynamic> user) {
+    if (_isOnline(user)) return 'Online';
+    final lastActive = _parseTimestamp(
+      user['last_active_at'] ?? user['last_seen_at'],
+    );
+    if (lastActive == null) return 'Last active unavailable';
+    final elapsed = DateTime.now().difference(lastActive.toLocal());
+    if (elapsed.inMinutes < 1) return 'Active just now';
+    if (elapsed.inHours < 1) return 'Active ${elapsed.inMinutes}m ago';
+    if (elapsed.inDays < 1) return 'Active ${elapsed.inHours}h ago';
+    return 'Active ${elapsed.inDays}d ago';
+  }
+
+  String? _conversationTimestamp(Map<String, dynamic> conversation) {
+    final timestamp = _parseTimestamp(
+      conversation['last_message_at'] ?? conversation['updated_at'],
+    );
+    if (timestamp == null) return null;
+    final now = DateTime.now();
+    if (timestamp.year == now.year &&
+        timestamp.month == now.month &&
+        timestamp.day == now.day) {
+      return '${timestamp.hour.toString().padLeft(2, '0')}:'
+          '${timestamp.minute.toString().padLeft(2, '0')}';
+    }
+    return '${timestamp.day}/${timestamp.month}';
   }
 
   Future<void> _loadActiveUsers() async {
@@ -291,6 +407,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
       if (!mounted) return;
       setState(() {
         _activeUsers = _mergeActiveUsers(results[0], results[1]);
+        _conversations = _mergeConversationUsers(_conversations, results[1]);
       });
     } finally {
       _refreshingActiveUsers = false;
@@ -378,11 +495,17 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Widget _buildOnlineConnectionsStrip() {
-    final onlineUsers = _activeUsers
-        .where((user) => user['is_online'] == true)
-        .toList();
+    final connections = [..._activeUsers]
+      ..sort((first, second) {
+        final firstOnline = _isOnline(first);
+        final secondOnline = _isOnline(second);
+        if (firstOnline != secondOnline) return firstOnline ? -1 : 1;
+        return '${first['full_name'] ?? ''}'.compareTo(
+          '${second['full_name'] ?? ''}',
+        );
+      });
     return SizedBox(
-      height: 110,
+      height: 124,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -395,13 +518,13 @@ class _MessengerScreenState extends State<MessengerScreen> {
             ),
           ),
           Expanded(
-            child: onlineUsers.isEmpty
+            child: connections.isEmpty
                 ? Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     child: Align(
                       alignment: Alignment.centerLeft,
                       child: Text(
-                        'No connections online right now',
+                        'No connections yet.',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ),
@@ -409,27 +532,49 @@ class _MessengerScreenState extends State<MessengerScreen> {
                 : ListView.separated(
                     scrollDirection: Axis.horizontal,
                     padding: const EdgeInsets.symmetric(horizontal: 12),
-                    itemCount: onlineUsers.length,
+                    itemCount: connections.length,
                     separatorBuilder: (_, _) => const SizedBox(width: 8),
                     itemBuilder: (context, index) {
-                      final friend = onlineUsers[index];
+                      final friend = connections[index];
+                      final isOnline = _isOnline(friend);
                       return SizedBox(
-                        width: 68,
+                        width: 92,
                         child: InkWell(
                           onTap: () => _openConversation(friend),
                           borderRadius: BorderRadius.circular(12),
                           child: Column(
                             children: [
-                              _OnlineAvatar(
-                                user: friend,
-                                baseUrl: widget.api.baseUrl,
-                                radius: 23,
+                              Stack(
+                                children: [
+                                  _OnlineAvatar(
+                                    user: friend,
+                                    baseUrl: widget.api.baseUrl,
+                                    radius: 23,
+                                  ),
+                                  Positioned(
+                                    right: 0,
+                                    bottom: 0,
+                                    child: Icon(
+                                      Icons.circle,
+                                      size: 12,
+                                      color: isOnline
+                                          ? Colors.green
+                                          : Colors.grey,
+                                    ),
+                                  ),
+                                ],
                               ),
                               const SizedBox(height: 4),
                               Text(
                                 '${friend['full_name'] ?? 'Connection'}'
                                     .split(' ')
                                     .first,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.labelSmall,
+                              ),
+                              Text(
+                                _activeStatus(friend),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: Theme.of(context).textTheme.labelSmall,
@@ -453,7 +598,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
           padding: const EdgeInsets.all(28),
           child: Text(
             _conversations.isEmpty
-                ? 'No messages yet.'
+                ? 'No conversations or connections yet.'
                 : 'No conversations match that search.',
             textAlign: TextAlign.center,
           ),
@@ -484,7 +629,34 @@ class _MessengerScreenState extends State<MessengerScreen> {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
-          trailing: const Icon(Icons.chevron_right),
+          trailing: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              if (_conversationTimestamp(friend) case final timestamp?)
+                Text(timestamp, style: Theme.of(context).textTheme.labelSmall),
+              if ((int.tryParse('${friend['unread_count'] ?? 0}') ?? 0) > 0)
+                Container(
+                  margin: const EdgeInsets.only(top: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.primary,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    (int.tryParse('${friend['unread_count']}') ?? 0) > 99
+                        ? '99+'
+                        : '${friend['unread_count']}',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onPrimary,
+                    ),
+                  ),
+                ),
+            ],
+          ),
           onTap: () => _openConversation(friend),
         );
       },
@@ -500,7 +672,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-              'No connections yet. Your online connections will appear here.',
+                _activeUsers.isEmpty
+                    ? 'No connections yet.'
+                    : 'No connections match that search.',
                 textAlign: TextAlign.center,
               ),
             ],
@@ -516,7 +690,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
             separatorBuilder: (_, _) => const Divider(height: 1),
             itemBuilder: (context, index) {
               final friend = _filteredActiveUsers[index];
-              final isOnline = friend['is_online'] == true;
+              final isOnline = _isOnline(friend);
               return ListTile(
                 leading: InkWell(
                   customBorder: const CircleBorder(),
@@ -542,7 +716,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                       color: isOnline ? Colors.green : Colors.grey,
                     ),
                     const SizedBox(width: 6),
-                    Text(isOnline ? 'Online' : 'Offline'),
+                    Text(_activeStatus(friend)),
                   ],
                 ),
                 trailing: IconButton(
@@ -577,8 +751,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
           '${friend['full_name'] ?? ''}'.toLowerCase().contains(query);
     }).toList();
     users.sort((first, second) {
-      final firstOnline = first['is_online'] == true;
-      final secondOnline = second['is_online'] == true;
+      final firstOnline = _isOnline(first);
+      final secondOnline = _isOnline(second);
       if (firstOnline != secondOnline) return firstOnline ? -1 : 1;
       return '${first['full_name'] ?? ''}'.compareTo(
         '${second['full_name'] ?? ''}',
@@ -757,9 +931,7 @@ class _ChatScreenState extends State<ChatScreen> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _loadError = _messages.isEmpty
-            ? _safeMessengerError(error)
-            : null;
+        _loadError = _messages.isEmpty ? _safeMessengerError(error) : null;
       });
     }
   }
@@ -1787,9 +1959,10 @@ class _ChatScreenState extends State<ChatScreen> {
                       padding: const EdgeInsets.all(14),
                       itemCount: _visibleMessages.length,
                       itemBuilder: (context, index) {
-                        final message = _visibleMessages[
-                          _visibleMessages.length - index - 1
-                        ];
+                        final message =
+                            _visibleMessages[_visibleMessages.length -
+                                index -
+                                1];
                         final mine =
                             message['sender_id'] == widget.currentUserId;
                         return _MessageBubble(

@@ -100,6 +100,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isPosting = false;
   double? _postUploadProgress;
   bool _isLoadingFeed = false;
+  bool _refreshingFeed = false;
   bool _isLoadingFriends = false;
   String? _feedError;
   String? _friendsError;
@@ -352,9 +353,7 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (error) {
       if (!mounted) return;
       setState(
-        () => _unreadMessagesError = error is ApiException
-            ? error.message
-            : 'Could not refresh messages. Check your connection and try again.',
+        () => _unreadMessagesError = error is ApiException ? error.message : 'Could not refresh messages. Check your connection and try again.',
       );
     }
   }
@@ -362,9 +361,9 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _loadNotifications() async {
     final request = ++_notificationsRequest;
     try {
-      final timedResponse = await widget.api
-          .getNotifications()
-          .timeout(const Duration(seconds: 25));
+      final timedResponse = await widget.api.getNotifications().timeout(
+        const Duration(seconds: 25),
+      );
       final notifications = timedResponse['notifications'];
       if (notifications is! List || timedResponse['unread_count'] is! int) {
         throw const ApiException(
@@ -410,9 +409,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _endLiveBroadcastFromCard(
-    Map<String, dynamic> broadcast,
-  ) async {
+  Future<void> _endLiveBroadcastFromCard(Map<String, dynamic> broadcast) async {
     final broadcastId = int.tryParse('${broadcast['id']}');
     if (broadcastId == null) return;
     try {
@@ -498,9 +495,7 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       setState(() {
         _isLoadingFriends = false;
-        _friendsError = error is ApiException
-            ? error.message
-            : 'Could not load connections. Check your connection and try again.';
+        _friendsError = error is ApiException ? error.message : 'Could not load connections. Check your connection and try again.';
       });
     }
   }
@@ -643,9 +638,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _pollIncomingCalls() async {
-    if (_pollingIncomingCalls ||
-        !mounted ||
-        !widget.api.isAuthenticated) {
+    if (_pollingIncomingCalls || !mounted || !widget.api.isAuthenticated) {
       return;
     }
     _pollingIncomingCalls = true;
@@ -664,6 +657,8 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _loadInitialContent({bool background = false}) async {
+    if (_refreshingFeed) return;
+    _refreshingFeed = true;
     try {
       final cached = await Future.wait([
         widget.api.getCachedPosts(postType: 'post'),
@@ -731,6 +726,8 @@ class _HomeScreenState extends State<HomeScreen> {
             ? error.message
             : 'Could not load the feed. Check your connection and try again.';
       });
+    } finally {
+      _refreshingFeed = false;
     }
   }
 
@@ -1582,9 +1579,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _showMessage(String message) {
     final visibleMessage =
-        RegExp(r'\b[A-Za-z][A-Za-z0-9_]*(?:Exception|Error)\b').hasMatch(
-          message,
-        )
+        RegExp(r'\b[A-Za-z][A-Za-z0-9_]*(?:Exception|Error)\b')
+            .hasMatch(message)
         ? 'Something went wrong. Please try again.'
         : message;
     ScaffoldMessenger.of(context)
@@ -3351,6 +3347,11 @@ class _HomeScreenState extends State<HomeScreen> {
   void _selectTab(int index) {
     if (_selectedTab != index) FeedVideoPlayback.pauseAll();
     setState(() => _selectedTab = index);
+    if (index == 0 || index == 2) {
+      unawaited(_loadInitialContent(background: true));
+    } else if (index == 3) {
+      unawaited(_loadNotifications());
+    }
   }
 
   Widget _headerAction({
@@ -4579,11 +4580,7 @@ class _InlinePostVideo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InteractiveVideoPlayer(
-      url: url,
-      height: height,
-      autoPlay: true,
-    );
+    return InteractiveVideoPlayer(url: url, height: height, autoPlay: true);
   }
 }
 
@@ -4924,9 +4921,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
       _replaceComment(updated);
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _error = _safeHomeError(error),
-        );
+        setState(() => _error = _safeHomeError(error));
       }
     }
   }
@@ -4957,9 +4952,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
       _removeComment(comment['id'], result['comments_count']);
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _error = _safeHomeError(error),
-        );
+        setState(() => _error = _safeHomeError(error));
       }
     }
   }
@@ -5009,9 +5002,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
       }
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _error = _safeHomeError(error),
-        );
+        setState(() => _error = _safeHomeError(error));
       }
     } finally {
       if (mounted) setState(() => _sending = false);
@@ -5040,9 +5031,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
       }
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _error = _safeHomeError(error),
-        );
+        setState(() => _error = _safeHomeError(error));
       }
     }
   }
@@ -5068,9 +5057,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
       }
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _error = _safeHomeError(error),
-        );
+        setState(() => _error = _safeHomeError(error));
       }
     }
   }
@@ -5088,9 +5075,7 @@ class _CommentsSheetState extends State<_CommentsSheet> {
       );
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _error = _safeHomeError(error),
-        );
+        setState(() => _error = _safeHomeError(error));
       }
     }
   }
@@ -5563,9 +5548,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
     }
   }
 
-  Future<void> _playVisibleController(
-    VideoPlayerController controller,
-  ) async {
+  Future<void> _playVisibleController(VideoPlayerController controller) async {
     try {
       await controller.play();
     } catch (error) {
@@ -5579,9 +5562,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
 
   Future<void> _enableAudiblePlayback() async {
     final controller = _controller;
-    if (!_isVisible ||
-        controller == null ||
-        !controller.value.isInitialized) {
+    if (!_isVisible || controller == null || !controller.value.isInitialized) {
       return;
     }
     try {
@@ -5626,9 +5607,7 @@ class _ReelPageState extends State<_ReelPage> with RouteAware {
     _controller = controller;
     FeedVideoPlayback.register(controller);
     try {
-      await controller
-          .initialize()
-          .timeout(const Duration(seconds: 25));
+      await controller.initialize().timeout(const Duration(seconds: 25));
       await controller.setLooping(true);
       await controller.setVolume(0.0);
       if (!mounted || !identical(controller, _controller)) return;
@@ -6358,11 +6337,8 @@ class _AdminCenterScreenState extends State<_AdminCenterScreen> {
       );
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(_safeHomeError(error)),
-          ),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(_safeHomeError(error))));
       }
     } finally {
       if (mounted) setState(() => _updatingIds.remove(requestId));
@@ -6560,11 +6536,8 @@ class _AdminUsersTabState extends State<_AdminUsersTab> {
       });
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(_safeHomeError(error)),
-          ),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(_safeHomeError(error))));
       }
     } finally {
       if (mounted) setState(() => _updatingIds.remove(userId));

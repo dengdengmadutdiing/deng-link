@@ -11372,26 +11372,32 @@ def get_active_users(
     with connection.cursor(pymysql.cursors.DictCursor) as cursor:
         cursor.execute(
             """
-            SELECT u.id, u.full_name, u.profile_photo, TRUE AS is_online,
+            SELECT u.id, u.full_name, u.profile_photo,
+                   (COALESCE(u.is_online, FALSE)
+                    AND u.last_seen_at >= NOW() - INTERVAL 2 MINUTE)
+                       AS is_online,
                    u.last_seen_at AS last_active_at
             FROM users u
-            LEFT JOIN deng_link_user_preferences pref ON pref.user_id = u.id
-            WHERE u.id != %s AND u.is_suspended = FALSE
-              AND u.is_online = TRUE
-              AND COALESCE(pref.show_online, TRUE) = TRUE
-              AND u.last_seen_at >= NOW() - INTERVAL 30 SECOND
+            JOIN deng_link_friendships f
+              ON (f.requester_id = %s AND f.addressee_id = u.id)
+              OR (f.addressee_id = %s AND f.requester_id = u.id)
+            WHERE f.status = 'accepted'
+              AND u.is_suspended = FALSE
               AND NOT EXISTS (
                   SELECT 1 FROM deng_link_user_blocks blocked
                   WHERE (blocked.blocker_id = %s AND blocked.blocked_id = u.id)
                      OR (blocked.blocker_id = u.id AND blocked.blocked_id = %s)
               )
-            ORDER BY u.last_seen_at DESC, u.full_name ASC, u.id ASC
+            ORDER BY is_online DESC, u.full_name ASC, u.id ASC
             """,
-            (user_id, user_id, user_id),
+            (user_id, user_id, user_id, user_id),
         )
         users = cursor.fetchall() or []
     for user in users:
         user["is_online"] = bool(user.get("is_online"))
+        user["last_active_at"] = _serialize_message_timestamp(
+            user.get("last_active_at")
+        )
     return {"users": users}
 
 
@@ -11405,7 +11411,7 @@ def get_friends(
             """
             SELECT u.id, u.full_name, u.phone_or_email, u.profile_photo,
                    (COALESCE(u.is_online, FALSE) AND
-                    u.last_seen_at >= NOW() - INTERVAL 30 SECOND) AS is_online,
+                    u.last_seen_at >= NOW() - INTERVAL 2 MINUTE) AS is_online,
                    u.last_seen_at AS last_active_at,
                    f.id AS friendship_id
             FROM deng_link_friendships f
@@ -11427,6 +11433,9 @@ def get_friends(
         friends = cursor.fetchall()
     for friend in friends:
         friend["is_online"] = bool(friend["is_online"])
+        friend["last_active_at"] = _serialize_message_timestamp(
+            friend.get("last_active_at")
+        )
     return {"friends": friends}
 
 
@@ -11736,7 +11745,7 @@ async def get_conversations(
                COALESCE(u.full_name, 'Deng Link member') AS full_name,
                u.phone_or_email, u.profile_photo,
                (COALESCE(u.is_online, FALSE) AND
-                u.last_seen_at >= NOW() - INTERVAL 30 SECOND) AS is_online,
+                u.last_seen_at >= NOW() - INTERVAL 2 MINUTE) AS is_online,
                u.last_seen_at AS last_active_at,
                m.id AS last_message_id,
                EXISTS (
@@ -11767,6 +11776,19 @@ async def get_conversations(
             UNION
             SELECT sender_id AS peer_id
             FROM deng_link_messages WHERE recipient_id = %s
+            UNION
+            SELECT addressee_id AS peer_id
+            FROM deng_link_friendships
+            WHERE requester_id = %s AND status = 'accepted'
+            UNION
+            SELECT requester_id AS peer_id
+            FROM deng_link_friendships
+            WHERE addressee_id = %s AND status = 'accepted'
+            UNION
+            SELECT CASE WHEN caller_id = %s THEN recipient_id ELSE caller_id END
+                AS peer_id
+            FROM deng_link_calls
+            WHERE caller_id = %s OR recipient_id = %s
         ) peers
         JOIN users u ON u.id = peers.peer_id AND u.is_suspended = FALSE
         LEFT JOIN deng_link_messages m ON m.id = (
@@ -11786,7 +11808,7 @@ async def get_conversations(
             ORDER BY latest.created_at DESC, latest.id DESC
             LIMIT 1
         )
-        WHERE m.id IS NOT NULL AND NOT EXISTS (
+        WHERE NOT EXISTS (
             SELECT 1 FROM deng_link_user_blocks blocked
             WHERE (blocked.blocker_id = %s AND blocked.blocked_id = peers.peer_id)
                OR (blocked.blocker_id = peers.peer_id AND blocked.blocked_id = %s)
@@ -11799,7 +11821,7 @@ async def get_conversations(
                COALESCE(u.full_name, 'Deng Link member') AS full_name,
                u.phone_or_email, u.profile_photo,
                (COALESCE(u.is_online, FALSE) AND
-                u.last_seen_at >= NOW() - INTERVAL 30 SECOND) AS is_online,
+                u.last_seen_at >= NOW() - INTERVAL 2 MINUTE) AS is_online,
                u.last_seen_at AS last_active_at,
                m.id AS last_message_id,
                EXISTS (
@@ -11821,6 +11843,19 @@ async def get_conversations(
             UNION
             SELECT sender_id AS peer_id
             FROM deng_link_messages WHERE recipient_id = %s
+            UNION
+            SELECT addressee_id AS peer_id
+            FROM deng_link_friendships
+            WHERE requester_id = %s AND status = 'accepted'
+            UNION
+            SELECT requester_id AS peer_id
+            FROM deng_link_friendships
+            WHERE addressee_id = %s AND status = 'accepted'
+            UNION
+            SELECT CASE WHEN caller_id = %s THEN recipient_id ELSE caller_id END
+                AS peer_id
+            FROM deng_link_calls
+            WHERE caller_id = %s OR recipient_id = %s
         ) peers
         JOIN users u ON u.id = peers.peer_id AND u.is_suspended = FALSE
         LEFT JOIN deng_link_messages m ON m.id = (
@@ -11831,7 +11866,7 @@ async def get_conversations(
             ORDER BY latest.created_at DESC, latest.id DESC
             LIMIT 1
         )
-        WHERE m.id IS NOT NULL AND NOT EXISTS (
+        WHERE NOT EXISTS (
             SELECT 1 FROM deng_link_user_blocks blocked
             WHERE (blocked.blocker_id = %s AND blocked.blocked_id = peers.peer_id)
                OR (blocked.blocker_id = peers.peer_id AND blocked.blocked_id = %s)
@@ -11839,7 +11874,7 @@ async def get_conversations(
         ORDER BY m.created_at DESC, m.id DESC
         """,
     )
-    parameters = ((user_id,) * 9, (user_id,) * 7)
+    parameters = ((user_id,) * 14, (user_id,) * 12)
     conversations: list[dict[str, Any]] = []
     for query_index, query in enumerate(conversation_queries):
         try:
@@ -11896,6 +11931,9 @@ async def get_conversations(
         conversation["profile_photo"] = conversation.get("profile_photo")
         conversation["is_online"] = _database_bool(
             conversation.get("is_online")
+        )
+        conversation["last_active_at"] = _serialize_message_timestamp(
+            conversation.get("last_active_at")
         )
         conversation["is_verification_contact"] = _database_bool(
             conversation.get("is_verification_contact")

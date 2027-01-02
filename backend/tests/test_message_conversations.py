@@ -346,6 +346,8 @@ def test_profile_image_upload_limit_allows_images_over_five_megabytes():
 
 def test_feed_query_excludes_blocked_and_unfollowed_users():
     class Cursor:
+        query = ""
+
         def __enter__(self):
             return self
 
@@ -767,7 +769,7 @@ def test_app_info_put_persists_apk_url_for_subsequent_get(monkeypatch):
     }
 
 
-def test_active_users_query_uses_30_second_online_window():
+def test_active_users_query_includes_all_connections_and_uses_two_minute_window():
     class Cursor:
         query = ""
 
@@ -777,8 +779,9 @@ def test_active_users_query_uses_30_second_online_window():
         def __exit__(self, *_):
             return None
 
-        def execute(self, query, _):
+        def execute(self, query, parameters):
             self.query = query
+            assert query.count("%s") == len(parameters)
 
         def fetchall(self):
             return []
@@ -795,8 +798,9 @@ def test_active_users_query_uses_30_second_online_window():
     assert main.get_active_users(user_id=1, connection=connection) == {
         "users": []
     }
-    assert "u.is_online = TRUE" in connection.fake_cursor.query
-    assert "INTERVAL 30 SECOND" in connection.fake_cursor.query
+    assert "f.status = 'accepted'" in connection.fake_cursor.query
+    assert "INTERVAL 2 MINUTE" in connection.fake_cursor.query
+    assert "u.is_online = TRUE" not in connection.fake_cursor.query
 
 
 @pytest.mark.parametrize("raise_database_error", [False, True])
@@ -1047,6 +1051,7 @@ def test_conversations_fall_back_when_optional_columns_are_missing(monkeypatch):
 
         def execute(self, query, parameters):
             assert query.count("%s") == len(parameters)
+            self.query = query
             self.query_count += 1
             if self.query_count == 1:
                 raise pymysql.err.OperationalError(1054, "Unknown column")
@@ -1120,13 +1125,17 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
 
         def execute(self, query, parameters):
             assert query.count("%s") == len(parameters)
+            self.query = query
 
         def fetchall(self):
             return [row, no_timestamp, newest]
 
     class Connection:
+        def __init__(self):
+            self.fake_cursor = Cursor()
+
         def cursor(self, *_):
-            return Cursor()
+            return self.fake_cursor
 
     async def skip_delivery_update(*_):
         return None
@@ -1162,6 +1171,9 @@ def test_conversations_endpoint_returns_200_for_existing_message(monkeypatch):
     assert conversations[-1]["updated_at"] is None
     assert conversations[-1]["unread_count"] == 0
     assert conversations[-1]["last_message_at"] is None
+    assert "f.status = 'accepted'" in connection.fake_cursor.query
+    assert "FROM deng_link_calls" in connection.fake_cursor.query
+    assert "WHERE m.id IS NOT NULL" not in connection.fake_cursor.query
     assert messages_response.status_code == 200, messages_response.text
     assert messages_response.json()["conversations"] == conversations
 
